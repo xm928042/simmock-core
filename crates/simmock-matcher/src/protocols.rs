@@ -38,10 +38,6 @@ fn has_known_target_prefix(target: &str) -> bool {
         || target.starts_with("metadata:")
         || target.starts_with("query:")
         || target.starts_with("path_param:")
-        || matches!(
-            target,
-            "method" | "path" | "status" | "grpc_status" | "body"
-        )
 }
 
 fn normalize_rule(rule: &PredicateRule, default_prefix: &str) -> PredicateRule {
@@ -177,12 +173,15 @@ impl GraphQlRequest {
     }
 
     fn effective_variables(&self) -> Option<&Value> {
-        self.variables.as_ref().or_else(|| {
-            self.body
-                .as_ref()
-                .and_then(|b| b.get("variables"))
-                .filter(|v| !v.is_null())
-        })
+        self.variables
+            .as_ref()
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                self.body
+                    .as_ref()
+                    .and_then(|b| b.get("variables"))
+                    .filter(|v| !v.is_null())
+            })
     }
 }
 
@@ -1364,5 +1363,124 @@ mod tests {
         );
         assert!(!mismatch_res.matched);
         assert_eq!(mismatch_res.grpc_status, "");
+    }
+
+    #[test]
+    fn bare_field_names_are_not_hijacked_by_request_target_keywords() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Status".to_owned(), "active".to_owned());
+
+        let gql_req = GraphQlRequest {
+            method: "POST".to_owned(),
+            path: "/graphql".to_owned(),
+            headers: headers.clone(),
+            variables: Some(Value::Null),
+            body: Some(json!({
+                "operationName": "UpdateOrder",
+                "variables": { "status": "PAID", "method": "card" }
+            })),
+            ..GraphQlRequest::default()
+        };
+        let gql_rule = GraphQlStubRule {
+            path: "/graphql".to_owned(),
+            operation_name: Some("UpdateOrder".to_owned()),
+            header_predicates: vec![PredicateRule {
+                target: "status".to_owned(),
+                operator: MatchOperator::EqualTo,
+                expected: Some(json!("active")),
+            }],
+            variable_predicates: vec![
+                PredicateRule {
+                    target: "status".to_owned(),
+                    operator: MatchOperator::EqualTo,
+                    expected: Some(json!("PAID")),
+                },
+                PredicateRule {
+                    target: "method".to_owned(),
+                    operator: MatchOperator::EqualTo,
+                    expected: Some(json!("card")),
+                },
+            ],
+            ..GraphQlStubRule::default()
+        };
+        assert!(match_graphql(&gql_req, &gql_rule).matched);
+
+        let mut sse_headers = headers.clone();
+        sse_headers.insert("Accept".to_owned(), "text/event-stream".to_owned());
+        let sse_rule = SseStubRule {
+            path: "/events".to_owned(),
+            header_predicates: vec![PredicateRule {
+                target: "status".to_owned(),
+                operator: MatchOperator::EqualTo,
+                expected: Some(json!("active")),
+            }],
+            ..SseStubRule::default()
+        };
+        assert!(
+            match_sse(
+                &SseRequest {
+                    method: "GET".to_owned(),
+                    path: "/events".to_owned(),
+                    headers: sse_headers,
+                    ..SseRequest::default()
+                },
+                &sse_rule
+            )
+            .matched
+        );
+
+        let mut ws_headers = headers;
+        ws_headers.insert("Upgrade".to_owned(), "websocket".to_owned());
+        let ws_rule = WsHandshakeRule {
+            path: "/ws".to_owned(),
+            header_predicates: vec![PredicateRule {
+                target: "status".to_owned(),
+                operator: MatchOperator::EqualTo,
+                expected: Some(json!("active")),
+            }],
+            ..WsHandshakeRule::default()
+        };
+        assert_eq!(
+            match_ws_handshake(
+                &WsHandshakeRequest {
+                    method: "GET".to_owned(),
+                    path: "/ws".to_owned(),
+                    headers: ws_headers,
+                },
+                &ws_rule
+            )
+            .status_code,
+            101
+        );
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("Status".to_owned(), "ready".to_owned());
+        let grpc_req = GrpcRequest {
+            path: "/orders.OrderService/Get".to_owned(),
+            metadata,
+            body_json: Some(json!({ "status": "CONFIRMED", "path": "/orders/get" })),
+        };
+        let grpc_rule = GrpcStubRule {
+            path: "/orders.OrderService/Get".to_owned(),
+            metadata_predicates: vec![PredicateRule {
+                target: "status".to_owned(),
+                operator: MatchOperator::EqualTo,
+                expected: Some(json!("ready")),
+            }],
+            body_predicates: vec![
+                PredicateRule {
+                    target: "status".to_owned(),
+                    operator: MatchOperator::EqualTo,
+                    expected: Some(json!("CONFIRMED")),
+                },
+                PredicateRule {
+                    target: "path".to_owned(),
+                    operator: MatchOperator::EqualTo,
+                    expected: Some(json!("/orders/get")),
+                },
+            ],
+            ..GrpcStubRule::default()
+        };
+        assert!(match_grpc(&grpc_req, &grpc_rule).matched);
     }
 }
