@@ -104,15 +104,33 @@ fn starts_with_curl_command(trimmed: &str) -> bool {
     first_token.eq_ignore_ascii_case("curl") || first_token.eq_ignore_ascii_case("curl.exe")
 }
 
+fn contains_proto_keyword(text: &str, keyword: &str, allow_equals_after: bool) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel_idx) = text[offset..].find(keyword) {
+        let start = offset + rel_idx;
+        let end = start + keyword.len();
+        let prev_ok = start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let next_ok = text[end..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || (allow_equals_after && ch == '='));
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = start + keyword.len();
+    }
+    false
+}
+
 fn looks_like_proto(trimmed: &str) -> bool {
     let clean = proto::strip_proto_comments(trimmed).unwrap_or_else(|_| trimmed.to_string());
-    let has_syntax = clean.contains("syntax") && clean.contains('=');
-    let has_package = clean.lines().any(|line| {
-        let l = line.trim_start();
-        l.starts_with("package ") && l.contains(';')
-    });
-    let has_service = clean.contains("service ") && clean.contains('{');
-    let has_rpc_or_msg = clean.contains("rpc ") || clean.contains("message ");
+    let has_syntax = contains_proto_keyword(&clean, "syntax", true) && clean.contains('=');
+    let has_package = contains_proto_keyword(&clean, "package", false) && clean.contains(';');
+    let has_service = contains_proto_keyword(&clean, "service", false) && clean.contains('{');
+    let has_rpc_or_msg = contains_proto_keyword(&clean, "rpc", false)
+        || contains_proto_keyword(&clean, "message", false);
     has_syntax || has_package || (has_service && has_rpc_or_msg)
 }
 
@@ -184,6 +202,18 @@ mod tests {
         let comment_proto = "// openapi: comment mention\nservice Bare { rpc Ping (Req) returns (Resp); }";
         assert_eq!(
             detect_import_format(comment_proto).unwrap(),
+            ImportFormat::Proto
+        );
+
+        let multiline_ws_proto = "service\nMultilineSvc\t{\n\trpc\tPing (Req) returns (Resp);\n}";
+        assert_eq!(
+            detect_import_format(multiline_ws_proto).unwrap(),
+            ImportFormat::Proto
+        );
+
+        let bom_proto = "\u{feff}syntax=\"proto3\";\nservice BomSvc { rpc Ping (Req) returns (Resp); }";
+        assert_eq!(
+            detect_import_format(bom_proto).unwrap(),
             ImportFormat::Proto
         );
 

@@ -103,7 +103,7 @@ pub fn import_proto(raw: &str, options: &ImportOptions) -> Result<ImportReport, 
         return Err(unsupported_jmx_error());
     }
 
-    let stripped = strip_proto_comments(raw)?;
+    let stripped = strip_proto_comments(trimmed)?;
     let tokens = tokenize_proto(&stripped)?;
     let ast = parse_proto_tokens(&tokens)?;
 
@@ -2105,5 +2105,29 @@ service LegacyOrderService {
         no_grpc.apis.clear();
         let err = export_proto(&no_grpc).expect_err("project without gRPC APIs must fail");
         assert_eq!(err.code, "protocol.no_grpc_apis");
+    }
+
+    #[test]
+    fn import_proto_handles_utf8_bom_prefix() {
+        let raw_body = "syntax = \"proto3\";\npackage bom.demo;\nmessage Ping { string ok = 1; }\nservice BomService { rpc Ping (Ping) returns (Ping); }\n";
+        let bom_proto = format!("\u{feff}{raw_body}");
+
+        let direct = import_proto(&bom_proto, &ImportOptions::default())
+            .expect("BOM-prefixed .proto must import directly");
+        assert_eq!(direct.project.apis.len(), 1);
+        assert_eq!(direct.project.apis[0].path, "/bom.demo.BomService/Ping");
+        assert_eq!(
+            direct.project.assets_manifest[0].sha256,
+            hex::encode(Sha256::digest(bom_proto.as_bytes()))
+        );
+        assert_eq!(
+            direct.project.assets_manifest[0].size_bytes,
+            bom_proto.len() as u64
+        );
+
+        let auto = crate::importers::import_auto(&bom_proto, &ImportOptions::default())
+            .expect("BOM-prefixed .proto must import via import_auto");
+        assert_eq!(auto.format, ImportFormat::Proto);
+        assert_eq!(auto.project.apis[0].path, "/bom.demo.BomService/Ping");
     }
 }
