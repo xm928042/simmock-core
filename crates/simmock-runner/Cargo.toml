@@ -38,3 +38,6 @@ percent-encoding = { workspace = true }
 protox = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true }
+rand = { workspace = true }
+chrono = { workspace = true }
+sha1 = { workspace = true }

@@ -4,6 +4,7 @@ pub mod error;
 pub mod graphql;
 pub mod grpc;
 pub mod http_client;
+pub mod mock_server;
 pub mod secrets;
 pub mod sse;
 pub mod websocket;
@@ -21,6 +22,9 @@ pub use http_client::{
     default_rustls_client_config, HttpTimingBreakdown, RunnerHttpClient, RunnerHttpRequest,
     RunnerHttpResponse, RunnerHttpTransport, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS,
     DEFAULT_MAX_RESPONSE_BYTES,
+};
+pub use mock_server::{
+    MockMatchSource, MockServerConfig, MockServerHandle, MockTrafficEvent, RecordedStubEntry,
 };
 pub use secrets::SecretProvider;
 pub use sse::{
