@@ -546,9 +546,12 @@ pub async fn connect_sql_pool(
                     SqliteTargetPath::Memory => {
                         let opts = SqliteConnectOptions::new()
                             .in_memory(true)
-                            .shared_cache(true);
+                            .shared_cache(false);
                         SqlitePoolOptions::new()
                             .max_connections(1)
+                            .min_connections(1)
+                            .idle_timeout(None)
+                            .max_lifetime(None)
                             .acquire_timeout(timeout_dur)
                             .connect_with(opts)
                             .await
@@ -967,18 +970,42 @@ fn bind_mysql_params<'q>(
     query
 }
 
+/// Zero-sized untyped PostgreSQL `NULL` marker emitting OID `0` (`UNKNOWN`) so PostgreSQL
+/// infers the target column type without forcing `TEXT` OID coercion.
+#[derive(Debug, Clone, Copy)]
+struct PgUntypedNull;
+
+impl sqlx::Type<sqlx::Postgres> for PgUntypedNull {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        sqlx::postgres::PgTypeInfo::with_oid(sqlx::postgres::types::Oid(0))
+    }
+
+    fn compatible(_ty: &sqlx::postgres::PgTypeInfo) -> bool {
+        true
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Postgres> for PgUntypedNull {
+    fn encode_by_ref(
+        &self,
+        _buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        Ok(sqlx::encode::IsNull::Yes)
+    }
+}
+
 fn bind_postgres_params<'q>(
     mut query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     params: &'q [SqlBindValue],
 ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
     for param in params {
         query = match param {
-            SqlBindValue::Null => query.bind(Option::<String>::None),
+            SqlBindValue::Null => query.bind(PgUntypedNull),
             SqlBindValue::Bool(v) => query.bind(*v),
             SqlBindValue::Int(v) => query.bind(*v),
             SqlBindValue::Float(v) => query.bind(*v),
             SqlBindValue::String(v) => query.bind(v.as_str()),
-            SqlBindValue::Json(v) => query.bind(v.to_string()),
+            SqlBindValue::Json(v) => query.bind(sqlx::types::Json(v)),
         };
     }
     query
@@ -2229,5 +2256,131 @@ mod tests {
         assert!(err.en.is_ascii());
 
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_memory_pools_are_strictly_isolated_across_datasources() {
+        let policy = DesktopLocalPolicy::default();
+        let ctx = SqlConnectContext {
+            outbound_policy: &policy,
+            caller: OutboundCaller::RunnerStep,
+            local_mock_port: None,
+            max_connections: 4,
+            timeout_ms: 5_000,
+            sqlite_root: None,
+        };
+        let mut ds_a = make_ds(DataSourceType::Sqlite, "", None, ":memory:");
+        ds_a.key = "mem_a".to_owned();
+        let mut ds_b = make_ds(DataSourceType::Sqlite, "", None, ":memory:");
+        ds_b.key = "mem_b".to_owned();
+
+        let (pool_a, pool_b) = tokio::try_join!(
+            connect_sql_pool(&ds_a, None, &ctx),
+            connect_sql_pool(&ds_b, None, &ctx),
+        )
+        .expect("connect two isolated in-memory sqlite pools");
+
+        let create = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "CREATE TABLE secret_notes (val TEXT NOT NULL)".to_owned(),
+            params: Vec::new(),
+        };
+        let insert_a = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "INSERT INTO secret_notes (val) VALUES (?)".to_owned(),
+            params: vec![SqlBindValue::String("only_in_a".to_owned())],
+        };
+        let insert_b = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "INSERT INTO secret_notes (val) VALUES (?)".to_owned(),
+            params: vec![SqlBindValue::String("only_in_b".to_owned())],
+        };
+        let select = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "SELECT val FROM secret_notes".to_owned(),
+            params: Vec::new(),
+        };
+
+        execute_sql_query(&pool_a, &create, SqlStatementKind::Write, None, 5_000, None)
+            .await
+            .expect("create table in pool_a");
+        execute_sql_query(&pool_a, &insert_a, SqlStatementKind::Write, None, 5_000, None)
+            .await
+            .expect("insert in pool_a");
+
+        // pool_b must NOT see pool_a's table
+        let err = execute_sql_query(&pool_b, &select, SqlStatementKind::ReadOnly, None, 5_000, None)
+            .await
+            .expect_err("pool_b must not see pool_a table");
+        assert_eq!(err.code, "runner.db_query_failed");
+
+        // Creating an identically named table in pool_b keeps rows completely separate
+        execute_sql_query(&pool_b, &create, SqlStatementKind::Write, None, 5_000, None)
+            .await
+            .expect("create table in pool_b");
+        execute_sql_query(&pool_b, &insert_b, SqlStatementKind::Write, None, 5_000, None)
+            .await
+            .expect("insert in pool_b");
+
+        let rows_a =
+            execute_sql_query(&pool_a, &select, SqlStatementKind::ReadOnly, None, 5_000, None)
+                .await
+                .expect("select pool_a");
+        let rows_b =
+            execute_sql_query(&pool_b, &select, SqlStatementKind::ReadOnly, None, 5_000, None)
+                .await
+                .expect("select pool_b");
+
+        assert_eq!(rows_a.row_count, 1);
+        assert_eq!(rows_a.rows[0].get("val"), Some(&json!("only_in_a")));
+        assert_eq!(rows_b.row_count, 1);
+        assert_eq!(rows_b.rows[0].get("val"), Some(&json!("only_in_b")));
+
+        pool_a.close().await;
+        pool_b.close().await;
+    }
+
+    #[test]
+    fn postgres_untyped_null_and_json_bind_emit_expected_oids_and_is_null() {
+        use sqlx::{Encode as _, Execute as _};
+
+        let null_type = <PgUntypedNull as sqlx::Type<sqlx::Postgres>>::type_info();
+        assert_eq!(
+            null_type,
+            sqlx::postgres::PgTypeInfo::with_oid(sqlx::postgres::types::Oid(0))
+        );
+        assert_eq!(
+            null_type.oid(),
+            Some(sqlx::postgres::types::Oid(0)),
+            "PgUntypedNull must emit UNKNOWN OID 0"
+        );
+
+        let mut buf = sqlx::postgres::PgArgumentBuffer::default();
+        let is_null = PgUntypedNull
+            .encode_by_ref(&mut buf)
+            .expect("encode PgUntypedNull");
+        assert!(matches!(is_null, sqlx::encode::IsNull::Yes));
+
+        let json_type =
+            <sqlx::types::Json<&serde_json::Value> as sqlx::Type<sqlx::Postgres>>::type_info();
+        assert_eq!(json_type.name(), "JSONB");
+
+        let params = vec![
+            SqlBindValue::Null,
+            SqlBindValue::Bool(true),
+            SqlBindValue::Int(42),
+            SqlBindValue::Float(3.5),
+            SqlBindValue::String("hello".to_owned()),
+            SqlBindValue::Json(json!({"k": "v"})),
+        ];
+        let mut query = bind_postgres_params(
+            sqlx::query("SELECT $1, $2, $3, $4, $5, $6"),
+            &params,
+        );
+        let args = query
+            .take_arguments()
+            .expect("take encoded postgres arguments")
+            .expect("arguments present");
+        let _ = args;
     }
 }
