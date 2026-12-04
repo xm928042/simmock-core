@@ -885,9 +885,11 @@ dependencies = [
 name = "simmock-matcher"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "schemars",
  "serde",
  "serde_json",
+ "simmock-faker",
  "simmock-template",
 ]
 

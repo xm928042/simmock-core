@@ -4,6 +4,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use simmock_template::BilingualError;
 
+pub mod error;
+pub mod route;
+
+pub use error::{
+    compile_linear_regex, invalid_jsonpath, invalid_regex, invalid_route, template_eval_failed,
+    REGEX_SIZE_LIMIT,
+};
+pub use route::{match_route, RouteCandidate, RouteMatchResult, RouteRequest};
+
 /// Route path matching strategy ordered by precedence (`Exact > Template > Contains > Regex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

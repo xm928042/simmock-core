@@ -14,6 +14,6 @@ workspace = true
 simmock-template = { workspace = true }
 serde = { workspace = true }
 schemars = { workspace = true }
-
-[dev-dependencies]
+simmock-faker = { workspace = true }
 serde_json = { workspace = true }
+regex = { workspace = true }
