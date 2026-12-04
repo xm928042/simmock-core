@@ -12,7 +12,8 @@ pub mod websocket;
 pub mod worker;
 
 pub use bank_guard::{
-    analyze_sql_statement, validate_redis_command, validate_sql_access, SqlAnalysis,
+    analyze_sql_statement, analyze_sql_statement_for_dialect, validate_redis_command,
+    validate_sql_access, validate_sql_access_for_dialect, SqlAnalysis, SqlDialect,
     SqlStatementKind,
 };
 pub use graphql::{

@@ -8,6 +8,18 @@ use sqlx as _;
 
 use crate::error::{self, BilingualError};
 
+/// Target SQL dialect for lexical analysis and read-only safety validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SqlDialect {
+    /// MySQL / MariaDB SQL dialect.
+    Mysql,
+    /// PostgreSQL SQL dialect.
+    Postgres,
+    /// SQLite SQL dialect.
+    Sqlite,
+}
+
 /// Classification of a single SQL statement as read-only or state-mutating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -27,20 +39,97 @@ pub struct SqlAnalysis {
     pub kind: SqlStatementKind,
 }
 
-/// Analyzes a single SQL statement lexically without executing it.
+/// Analyzes a single SQL statement conservatively across all supported SQL dialects.
 ///
-/// Rejects empty / comment-only SQL, unterminated comments or string literals,
-/// MySQL executable conditional comments (`/*! ... */`), and multi-statement SQL
-/// containing tokens after a `;` terminator.
+/// Uses fail-closed cross-dialect aggregation over PostgreSQL, MySQL (both backslash-enabled
+/// and `NO_BACKSLASH_ESCAPES` modes), and SQLite:
+/// - If any dialect detects multi-statement SQL -> returns `runner.sql_multi_statement_forbidden`.
+/// - If any dialect classifies the statement as `Write` -> returns `Ok(SqlStatementKind::Write)`.
+/// - If any dialect fails lexical parsing (empty, unclosed literal/comment, or executable
+///   conditional comment `/*!` / `/*M!`) -> returns `runner.sql_compile_failed`.
+/// - Only returns `Ok(SqlStatementKind::ReadOnly)` when every dialect parses it as read-only.
 pub fn analyze_sql_statement(sql: &str) -> Result<SqlAnalysis, BilingualError> {
-    let tokens = tokenize_sql(sql)?;
-    let stmt_tokens = extract_single_statement(&tokens)?;
-    Ok(classify_statement(stmt_tokens))
+    let dialects = [SqlDialect::Postgres, SqlDialect::Mysql, SqlDialect::Sqlite];
+    let mut first_write: Option<SqlAnalysis> = None;
+    let mut first_compile_err: Option<BilingualError> = None;
+    let mut first_read_only: Option<SqlAnalysis> = None;
+
+    for dialect in dialects {
+        match analyze_sql_statement_for_dialect(sql, dialect) {
+            Ok(analysis) if analysis.kind == SqlStatementKind::Write => {
+                if first_write.is_none() {
+                    first_write = Some(analysis);
+                }
+            }
+            Ok(analysis) => {
+                if first_read_only.is_none() {
+                    first_read_only = Some(analysis);
+                }
+            }
+            Err(err) if err.code == "runner.sql_multi_statement_forbidden" => {
+                return Err(err);
+            }
+            Err(err) => {
+                if first_compile_err.is_none() {
+                    first_compile_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if let Some(write) = first_write {
+        return Ok(write);
+    }
+    if let Some(err) = first_compile_err {
+        return Err(err);
+    }
+    first_read_only.ok_or_else(|| {
+        error::sql_compile_failed(
+            "SQL 语句为空或仅包含注释",
+            "SQL statement is empty or contains only comments",
+        )
+    })
 }
 
-/// Validates SQL syntax gate and enforces read-only access when `is_write == false`.
+/// Analyzes a single SQL statement using dialect-accurate lexical rules.
+///
+/// For `SqlDialect::Mysql`, validates under both backslash-enabled and `NO_BACKSLASH_ESCAPES`
+/// server modes and takes the fail-closed outcome so mode differentials cannot smuggle writes
+/// or stacked statements.
+pub fn analyze_sql_statement_for_dialect(
+    sql: &str,
+    dialect: SqlDialect,
+) -> Result<SqlAnalysis, BilingualError> {
+    match dialect {
+        SqlDialect::Postgres => analyze_with_profile(sql, POSTGRES_PROFILE).into_result(),
+        SqlDialect::Sqlite => analyze_with_profile(sql, SQLITE_PROFILE).into_result(),
+        SqlDialect::Mysql => combine_mysql_outcomes(
+            analyze_with_profile(sql, MYSQL_BACKSLASH_PROFILE),
+            analyze_with_profile(sql, MYSQL_NO_BACKSLASH_PROFILE),
+        ),
+    }
+}
+
+/// Validates SQL conservatively across all dialects and enforces read-only access when `is_write == false`.
 pub fn validate_sql_access(sql: &str, is_write: bool) -> Result<SqlAnalysis, BilingualError> {
     let analysis = analyze_sql_statement(sql)?;
+    enforce_sql_write_gate(analysis, is_write)
+}
+
+/// Validates SQL for a specific dialect and enforces read-only access when `is_write == false`.
+pub fn validate_sql_access_for_dialect(
+    sql: &str,
+    dialect: SqlDialect,
+    is_write: bool,
+) -> Result<SqlAnalysis, BilingualError> {
+    let analysis = analyze_sql_statement_for_dialect(sql, dialect)?;
+    enforce_sql_write_gate(analysis, is_write)
+}
+
+fn enforce_sql_write_gate(
+    analysis: SqlAnalysis,
+    is_write: bool,
+) -> Result<SqlAnalysis, BilingualError> {
     if !is_write && analysis.kind == SqlStatementKind::Write {
         let kw_zh = if analysis.leading_keyword.is_empty() {
             "非关键字开头"
@@ -112,15 +201,161 @@ pub fn validate_redis_command(
     Ok(normalized)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LexerProfile {
+    dash_comment_requires_space: bool,
+    hash_comment: bool,
+    nested_block_comments: bool,
+    single_quote_backslash_escape: bool,
+    double_quote_backslash_escape: bool,
+    pg_escape_string: bool,
+    pg_dollar_quotes: bool,
+    backtick_quotes: bool,
+    bracket_quotes: bool,
+}
+
+const POSTGRES_PROFILE: LexerProfile = LexerProfile {
+    dash_comment_requires_space: false,
+    hash_comment: false,
+    nested_block_comments: true,
+    single_quote_backslash_escape: false,
+    double_quote_backslash_escape: false,
+    pg_escape_string: true,
+    pg_dollar_quotes: true,
+    backtick_quotes: false,
+    bracket_quotes: false,
+};
+
+const MYSQL_BACKSLASH_PROFILE: LexerProfile = LexerProfile {
+    dash_comment_requires_space: true,
+    hash_comment: true,
+    nested_block_comments: false,
+    single_quote_backslash_escape: true,
+    double_quote_backslash_escape: true,
+    pg_escape_string: false,
+    pg_dollar_quotes: false,
+    backtick_quotes: true,
+    bracket_quotes: false,
+};
+
+const MYSQL_NO_BACKSLASH_PROFILE: LexerProfile = LexerProfile {
+    dash_comment_requires_space: true,
+    hash_comment: true,
+    nested_block_comments: false,
+    single_quote_backslash_escape: false,
+    double_quote_backslash_escape: false,
+    pg_escape_string: false,
+    pg_dollar_quotes: false,
+    backtick_quotes: true,
+    bracket_quotes: false,
+};
+
+const SQLITE_PROFILE: LexerProfile = LexerProfile {
+    dash_comment_requires_space: false,
+    hash_comment: false,
+    nested_block_comments: false,
+    single_quote_backslash_escape: false,
+    double_quote_backslash_escape: false,
+    pg_escape_string: false,
+    pg_dollar_quotes: false,
+    backtick_quotes: true,
+    bracket_quotes: true,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SqlToken {
     Word(String),
-    Quoted,
+    QuotedIdent,
+    StringLiteral,
     Semicolon,
     LParen,
     RParen,
     Dot,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpannedToken {
+    token: SqlToken,
+    start: usize,
+    end: usize,
+}
+
+enum ProfileOutcome {
+    Analyzed(SqlAnalysis),
+    MultiStatement(BilingualError),
+    HardCompileError(BilingualError),
+    UnclosedLiteral {
+        err: BilingualError,
+        partial_write: Option<SqlAnalysis>,
+    },
+}
+
+impl ProfileOutcome {
+    fn into_result(self) -> Result<SqlAnalysis, BilingualError> {
+        match self {
+            Self::Analyzed(analysis) => Ok(analysis),
+            Self::MultiStatement(err) | Self::HardCompileError(err) => Err(err),
+            Self::UnclosedLiteral { err, .. } => Err(err),
+        }
+    }
+}
+
+fn combine_mysql_outcomes(
+    backslash: ProfileOutcome,
+    no_backslash: ProfileOutcome,
+) -> Result<SqlAnalysis, BilingualError> {
+    let outcomes = [backslash, no_backslash];
+
+    // Priority 1: Multi-statement smuggling under either mode always fails closed.
+    for outcome in &outcomes {
+        if let ProfileOutcome::MultiStatement(err) = outcome {
+            return Err(err.clone());
+        }
+    }
+
+    // Priority 2: Hard compile errors (e.g. executable conditional comments `/*!` / `/*M!`, empty SQL).
+    for outcome in &outcomes {
+        if let ProfileOutcome::HardCompileError(err) = outcome {
+            return Err(err.clone());
+        }
+    }
+
+    // Priority 3: Any confirmed or partial-token Write under either mode classifies as Write.
+    for outcome in &outcomes {
+        match outcome {
+            ProfileOutcome::Analyzed(analysis) if analysis.kind == SqlStatementKind::Write => {
+                return Ok(analysis.clone());
+            }
+            ProfileOutcome::UnclosedLiteral {
+                partial_write: Some(analysis),
+                ..
+            } => {
+                return Ok(analysis.clone());
+            }
+            _ => {}
+        }
+    }
+
+    // Priority 4: If one mode parsed cleanly as ReadOnly while the other only hit a harmless
+    // unclosed quote (e.g. valid MySQL `'escaped \' quote'` under NO_BACKSLASH_ESCAPES), allow it.
+    for outcome in &outcomes {
+        if let ProfileOutcome::Analyzed(analysis) = outcome {
+            return Ok(analysis.clone());
+        }
+    }
+
+    // Priority 5: Both modes failed with unclosed literals/comments.
+    for outcome in outcomes {
+        if let ProfileOutcome::UnclosedLiteral { err, .. } = outcome {
+            return Err(err);
+        }
+    }
+
+    Err(error::sql_compile_failed(
+        "SQL 语句为空或仅包含注释",
+        "SQL statement is empty or contains only comments",
+    ))
 }
 
 const READ_ONLY_LEADING_KEYWORDS: &[&str] = &["SELECT", "WITH", "SHOW", "EXPLAIN"];
@@ -164,7 +399,6 @@ const READ_ONLY_REDIS_COMMANDS: &[&str] = &[
     "MGET",
     "STRLEN",
     "GETRANGE",
-    "SUBSTR",
     "GETBIT",
     "BITCOUNT",
     "BITPOS",
@@ -242,19 +476,67 @@ fn is_read_only_redis_command(normalized_cmd: &str, args: &[String]) -> bool {
     }
 
     match normalized_cmd {
-        "OBJECT" => args
-            .first()
-            .map(|arg| arg.trim().to_ascii_uppercase())
-            .is_some_and(|sub| matches!(sub.as_str(), "ENCODING" | "REFCOUNT" | "IDLETIME" | "FREQ")),
-        "MEMORY" => args
-            .first()
-            .map(|arg| arg.trim().to_ascii_uppercase())
-            .is_some_and(|sub| sub == "USAGE"),
+        "OBJECT" => args.first().is_some_and(|arg| {
+            arg.is_ascii()
+                && !arg.chars().any(|c| c.is_whitespace() || c.is_ascii_control())
+                && matches!(
+                    arg.to_ascii_uppercase().as_str(),
+                    "ENCODING" | "REFCOUNT" | "IDLETIME" | "FREQ"
+                )
+        }),
+        "MEMORY" => args.first().is_some_and(|arg| {
+            arg.is_ascii()
+                && !arg.chars().any(|c| c.is_whitespace() || c.is_ascii_control())
+                && arg.eq_ignore_ascii_case("USAGE")
+        }),
         _ => false,
     }
 }
 
-fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, BilingualError> {
+enum LexError {
+    Hard(BilingualError),
+    Unclosed {
+        err: BilingualError,
+        partial_tokens: Vec<SpannedToken>,
+    },
+}
+
+fn analyze_with_profile(sql: &str, profile: LexerProfile) -> ProfileOutcome {
+    match tokenize_sql(sql, profile) {
+        Ok(tokens) => match extract_single_statement(&tokens) {
+            Ok(stmt_tokens) => ProfileOutcome::Analyzed(classify_statement(stmt_tokens)),
+            Err(err) if err.code == "runner.sql_multi_statement_forbidden" => {
+                ProfileOutcome::MultiStatement(err)
+            }
+            Err(err) => ProfileOutcome::HardCompileError(err),
+        },
+        Err(LexError::Hard(err)) => ProfileOutcome::HardCompileError(err),
+        Err(LexError::Unclosed {
+            err,
+            partial_tokens,
+        }) => {
+            // Check whether partial tokens collected prior to the unclosed quote already reveal
+            // a multi-statement `;` or a write construct (e.g. `SELECT '\'; DROP TABLE t --'`).
+            match extract_single_statement(&partial_tokens) {
+                Err(multi_err) if multi_err.code == "runner.sql_multi_statement_forbidden" => {
+                    ProfileOutcome::MultiStatement(multi_err)
+                }
+                Ok(stmt_tokens) => {
+                    let analysis = classify_statement(stmt_tokens);
+                    let partial_write =
+                        (analysis.kind == SqlStatementKind::Write).then_some(analysis);
+                    ProfileOutcome::UnclosedLiteral { err, partial_write }
+                }
+                Err(_) => ProfileOutcome::UnclosedLiteral {
+                    err,
+                    partial_write: None,
+                },
+            }
+        }
+    }
+}
+
+fn tokenize_sql(sql: &str, profile: LexerProfile) -> Result<Vec<SpannedToken>, LexError> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut tokens = Vec::new();
@@ -269,17 +551,26 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, BilingualError> {
             continue;
         }
 
-        // Single-line `--` comment.
+        // Single-line `--` comment (MySQL requires following whitespace, control char, or EOF).
         if byte == b'-' && idx + 1 < len && bytes[idx + 1] == b'-' {
-            idx += 2;
-            while idx < len && bytes[idx] != b'\n' {
-                idx += 1;
+            let starts_comment = if profile.dash_comment_requires_space {
+                idx + 2 == len
+                    || bytes[idx + 2].is_ascii_whitespace()
+                    || bytes[idx + 2].is_ascii_control()
+            } else {
+                true
+            };
+            if starts_comment {
+                idx += 2;
+                while idx < len && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                continue;
             }
-            continue;
         }
 
         // MySQL single-line `#` comment.
-        if byte == b'#' {
+        if profile.hash_comment && byte == b'#' {
             idx += 1;
             while idx < len && bytes[idx] != b'\n' {
                 idx += 1;
@@ -287,18 +578,26 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, BilingualError> {
             continue;
         }
 
-        // Block comment `/* ... */` (supports PostgreSQL nested comments; rejects MySQL `/*! ... */`).
+        // Block comment `/* ... */` (rejects MySQL `/*!` and MariaDB `/*M!` / `/*m!`).
         if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
-            if idx + 2 < len && bytes[idx + 2] == b'!' {
-                return Err(error::sql_compile_failed(
-                    "出于安全限制，不支持 MySQL 可执行条件注释 `/*! ... */`",
-                    "MySQL executable conditional comments `/*! ... */` are forbidden for safety",
-                ));
+            let is_mysql_exec = idx + 2 < len && bytes[idx + 2] == b'!';
+            let is_mariadb_exec = idx + 3 < len
+                && matches!(bytes[idx + 2], b'M' | b'm')
+                && bytes[idx + 3] == b'!';
+            if is_mysql_exec || is_mariadb_exec {
+                return Err(LexError::Hard(error::sql_compile_failed(
+                    "出于安全限制，不支持 MySQL/MariaDB 可执行条件注释 `/*! ... */` 或 `/*M! ... */`",
+                    "MySQL/MariaDB executable conditional comments `/*! ... */` or `/*M! ... */` are forbidden for safety",
+                )));
             }
             idx += 2;
             let mut depth = 1usize;
             while idx < len && depth > 0 {
-                if bytes[idx] == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+                if profile.nested_block_comments
+                    && bytes[idx] == b'/'
+                    && idx + 1 < len
+                    && bytes[idx + 1] == b'*'
+                {
                     depth += 1;
                     idx += 2;
                 } else if bytes[idx] == b'*' && idx + 1 < len && bytes[idx + 1] == b'/' {
@@ -309,152 +608,224 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, BilingualError> {
                 }
             }
             if depth > 0 {
-                return Err(error::sql_compile_failed(
-                    "存在未闭合的 SQL 块注释 `/* ... */`",
-                    "unclosed SQL block comment `/* ... */`",
-                ));
+                return Err(LexError::Unclosed {
+                    err: error::sql_compile_failed(
+                        "存在未闭合的 SQL 块注释 `/* ... */`",
+                        "unclosed SQL block comment `/* ... */`",
+                    ),
+                    partial_tokens: tokens,
+                });
             }
             continue;
         }
 
-        // Single-quoted string literal `'...'` (supports both `''` and `\'`/`\\` escapes).
+        // PostgreSQL escape string literal `E'...'` / `e'...'`.
+        if profile.pg_escape_string
+            && matches!(byte, b'E' | b'e')
+            && idx + 1 < len
+            && bytes[idx + 1] == b'\''
+        {
+            let start = idx;
+            idx += 2;
+            if !scan_quoted_literal(sql, &mut idx, b'\'', true) {
+                return Err(LexError::Unclosed {
+                    err: error::sql_compile_failed(
+                        "存在未闭合的 PostgreSQL 转义字符串字面量 `E'...'`",
+                        "unclosed PostgreSQL escape string literal `E'...'`",
+                    ),
+                    partial_tokens: tokens,
+                });
+            }
+            tokens.push(SpannedToken {
+                token: SqlToken::StringLiteral,
+                start,
+                end: idx,
+            });
+            continue;
+        }
+
+        // Single-quoted string literal `'...'`.
         if byte == b'\'' {
+            let start = idx;
             idx += 1;
-            let mut closed = false;
-            while idx < len {
-                if bytes[idx] == b'\\' {
-                    if idx + 1 < len && matches!(bytes[idx + 1], b'\\' | b'\'') {
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                    }
-                } else if bytes[idx] == b'\'' {
-                    if idx + 1 < len && bytes[idx + 1] == b'\'' {
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    idx += 1;
-                }
+            if !scan_quoted_literal(sql, &mut idx, b'\'', profile.single_quote_backslash_escape) {
+                return Err(LexError::Unclosed {
+                    err: error::sql_compile_failed(
+                        "存在未闭合的单引号字符串字面量",
+                        "unclosed single-quoted string literal",
+                    ),
+                    partial_tokens: tokens,
+                });
             }
-            if !closed {
-                return Err(error::sql_compile_failed(
-                    "存在未闭合的单引号字符串字面量",
-                    "unclosed single-quoted string literal",
-                ));
-            }
-            tokens.push(SqlToken::Quoted);
+            tokens.push(SpannedToken {
+                token: SqlToken::StringLiteral,
+                start,
+                end: idx,
+            });
             continue;
         }
 
-        // Double-quoted identifier `"..."` (supports `""` escape).
+        // Double-quoted identifier / string `"..."`.
         if byte == b'"' {
+            let start = idx;
             idx += 1;
-            let mut closed = false;
-            while idx < len {
-                if bytes[idx] == b'"' {
-                    if idx + 1 < len && bytes[idx + 1] == b'"' {
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    idx += 1;
-                }
+            if !scan_quoted_literal(sql, &mut idx, b'"', profile.double_quote_backslash_escape) {
+                return Err(LexError::Unclosed {
+                    err: error::sql_compile_failed(
+                        "存在未闭合的双引号标识符或字符串",
+                        "unclosed double-quoted identifier or string",
+                    ),
+                    partial_tokens: tokens,
+                });
             }
-            if !closed {
-                return Err(error::sql_compile_failed(
-                    "存在未闭合的双引号标识符",
-                    "unclosed double-quoted identifier",
-                ));
-            }
-            tokens.push(SqlToken::Quoted);
+            tokens.push(SpannedToken {
+                token: SqlToken::QuotedIdent,
+                start,
+                end: idx,
+            });
             continue;
         }
 
-        // Backtick-quoted identifier `` `...` `` (supports `` `` `` escape).
-        if byte == b'`' {
+        // Backtick-quoted identifier `` `...` `` (MySQL / SQLite).
+        if profile.backtick_quotes && byte == b'`' {
+            let start = idx;
+            idx += 1;
+            if !scan_quoted_literal(sql, &mut idx, b'`', false) {
+                return Err(LexError::Unclosed {
+                    err: error::sql_compile_failed(
+                        "存在未闭合的反引号标识符",
+                        "unclosed backtick-quoted identifier",
+                    ),
+                    partial_tokens: tokens,
+                });
+            }
+            tokens.push(SpannedToken {
+                token: SqlToken::QuotedIdent,
+                start,
+                end: idx,
+            });
+            continue;
+        }
+
+        // Bracket-quoted identifier `[...]` (SQLite).
+        if profile.bracket_quotes && byte == b'[' {
+            let start = idx;
             idx += 1;
             let mut closed = false;
             while idx < len {
-                if bytes[idx] == b'`' {
-                    if idx + 1 < len && bytes[idx + 1] == b'`' {
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
+                if bytes[idx] == b']' {
                     idx += 1;
+                    closed = true;
+                    break;
                 }
+                idx += 1;
             }
             if !closed {
-                return Err(error::sql_compile_failed(
-                    "存在未闭合的反引号标识符",
-                    "unclosed backtick-quoted identifier",
-                ));
+                return Err(LexError::Unclosed {
+                    err: error::sql_compile_failed(
+                        "存在未闭合的方括号标识符 `[...]`",
+                        "unclosed bracket-quoted identifier `[...]`",
+                    ),
+                    partial_tokens: tokens,
+                });
             }
-            tokens.push(SqlToken::Quoted);
+            tokens.push(SpannedToken {
+                token: SqlToken::QuotedIdent,
+                start,
+                end: idx,
+            });
             continue;
         }
 
         // PostgreSQL dollar-quoted string `$tag$...$tag$` (never confused with `$1` / `${...}`).
-        if byte == b'$' {
+        if profile.pg_dollar_quotes && byte == b'$' {
             if let Some(delimiter) = parse_dollar_quote_delimiter(&sql[idx..]) {
+                let start = idx;
                 let content_start = idx + delimiter.len();
                 let Some(rel_end) = sql[content_start..].find(delimiter) else {
-                    return Err(error::sql_compile_failed(
-                        format!("存在未闭合的 PostgreSQL 美元引号字面量 `{delimiter}`"),
-                        format!("unclosed PostgreSQL dollar-quoted literal `{delimiter}`"),
-                    ));
+                    return Err(LexError::Unclosed {
+                        err: error::sql_compile_failed(
+                            format!("存在未闭合的 PostgreSQL 美元引号字面量 `{delimiter}`"),
+                            format!("unclosed PostgreSQL dollar-quoted literal `{delimiter}`"),
+                        ),
+                        partial_tokens: tokens,
+                    });
                 };
                 idx = content_start + rel_end + delimiter.len();
-                tokens.push(SqlToken::Quoted);
+                tokens.push(SpannedToken {
+                    token: SqlToken::StringLiteral,
+                    start,
+                    end: idx,
+                });
                 continue;
             }
+            let start = idx;
             idx += 1;
-            tokens.push(SqlToken::Other);
+            tokens.push(SpannedToken {
+                token: SqlToken::Other,
+                start,
+                end: idx,
+            });
+            continue;
+        }
+
+        // Numeric literal: `123`, `1.`, `1.5`, `1.e-3`, `.5`, `.5E+2` — never emits `SqlToken::Dot`.
+        if byte.is_ascii_digit()
+            || (byte == b'.' && idx + 1 < len && bytes[idx + 1].is_ascii_digit())
+        {
+            let start = idx;
+            scan_numeric_literal(bytes, &mut idx);
+            tokens.push(SpannedToken {
+                token: SqlToken::Other,
+                start,
+                end: idx,
+            });
             continue;
         }
 
         // Single-character punctuation tokens.
         match byte {
             b';' => {
+                let start = idx;
                 idx += 1;
-                tokens.push(SqlToken::Semicolon);
+                tokens.push(SpannedToken {
+                    token: SqlToken::Semicolon,
+                    start,
+                    end: idx,
+                });
                 continue;
             }
             b'(' => {
+                let start = idx;
                 idx += 1;
-                tokens.push(SqlToken::LParen);
+                tokens.push(SpannedToken {
+                    token: SqlToken::LParen,
+                    start,
+                    end: idx,
+                });
                 continue;
             }
             b')' => {
+                let start = idx;
                 idx += 1;
-                tokens.push(SqlToken::RParen);
+                tokens.push(SpannedToken {
+                    token: SqlToken::RParen,
+                    start,
+                    end: idx,
+                });
                 continue;
             }
             b'.' => {
+                let start = idx;
                 idx += 1;
-                tokens.push(SqlToken::Dot);
+                tokens.push(SpannedToken {
+                    token: SqlToken::Dot,
+                    start,
+                    end: idx,
+                });
                 continue;
             }
             _ => {}
-        }
-
-        // Numeric literal digits.
-        if byte.is_ascii_digit() {
-            while idx < len && bytes[idx].is_ascii_digit() {
-                idx += 1;
-            }
-            tokens.push(SqlToken::Other);
-            continue;
         }
 
         // Unicode-aware whitespace / identifier / symbol fallback.
@@ -475,15 +846,81 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, BilingualError> {
                     break;
                 }
             }
-            tokens.push(SqlToken::Word(sql[start..idx].to_ascii_uppercase()));
+            tokens.push(SpannedToken {
+                token: SqlToken::Word(sql[start..idx].to_ascii_uppercase()),
+                start,
+                end: idx,
+            });
             continue;
         }
 
+        let start = idx;
         idx += ch.len_utf8();
-        tokens.push(SqlToken::Other);
+        tokens.push(SpannedToken {
+            token: SqlToken::Other,
+            start,
+            end: idx,
+        });
     }
 
     Ok(tokens)
+}
+
+fn scan_quoted_literal(
+    sql: &str,
+    idx: &mut usize,
+    quote: u8,
+    allow_backslash_escape: bool,
+) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    while *idx < len {
+        let byte = bytes[*idx];
+        if allow_backslash_escape && byte == b'\\' {
+            *idx += 1;
+            if *idx < len {
+                if let Some(escaped) = sql[*idx..].chars().next() {
+                    *idx += escaped.len_utf8();
+                }
+            }
+        } else if byte == quote {
+            if *idx + 1 < len && bytes[*idx + 1] == quote {
+                *idx += 2;
+            } else {
+                *idx += 1;
+                return true;
+            }
+        } else {
+            *idx += 1;
+        }
+    }
+    false
+}
+
+fn scan_numeric_literal(bytes: &[u8], idx: &mut usize) {
+    let len = bytes.len();
+    while *idx < len && bytes[*idx].is_ascii_digit() {
+        *idx += 1;
+    }
+    if *idx < len && bytes[*idx] == b'.' {
+        *idx += 1;
+        while *idx < len && bytes[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+    }
+    if *idx < len && matches!(bytes[*idx], b'e' | b'E') {
+        let mut exp_idx = *idx + 1;
+        if exp_idx < len && matches!(bytes[exp_idx], b'+' | b'-') {
+            exp_idx += 1;
+        }
+        let digit_start = exp_idx;
+        while exp_idx < len && bytes[exp_idx].is_ascii_digit() {
+            exp_idx += 1;
+        }
+        if exp_idx > digit_start {
+            *idx = exp_idx;
+        }
+    }
 }
 
 fn parse_dollar_quote_delimiter(slice: &str) -> Option<&str> {
@@ -508,13 +945,14 @@ fn parse_dollar_quote_delimiter(slice: &str) -> Option<&str> {
     }
 }
 
-fn extract_single_statement(tokens: &[SqlToken]) -> Result<&[SqlToken], BilingualError> {
-    let stmt_tokens = if let Some(semi_idx) =
-        tokens.iter().position(|tok| matches!(tok, SqlToken::Semicolon))
+fn extract_single_statement(tokens: &[SpannedToken]) -> Result<&[SpannedToken], BilingualError> {
+    let stmt_tokens = if let Some(semi_idx) = tokens
+        .iter()
+        .position(|tok| matches!(tok.token, SqlToken::Semicolon))
     {
         if tokens[semi_idx + 1..]
             .iter()
-            .any(|tok| !matches!(tok, SqlToken::Semicolon))
+            .any(|tok| !matches!(tok.token, SqlToken::Semicolon))
         {
             return Err(error::sql_multi_statement_forbidden(
                 "检测到分号后存在额外 SQL 词元，请拆分为独立步骤执行",
@@ -536,8 +974,22 @@ fn extract_single_statement(tokens: &[SqlToken]) -> Result<&[SqlToken], Bilingua
     Ok(stmt_tokens)
 }
 
-fn classify_statement(stmt_tokens: &[SqlToken]) -> SqlAnalysis {
-    let leading_keyword = match stmt_tokens.first() {
+fn is_adjacent_qualified_member(stmt_tokens: &[SpannedToken], idx: usize) -> bool {
+    if idx < 2 {
+        return false;
+    }
+    let owner = &stmt_tokens[idx - 2];
+    let dot = &stmt_tokens[idx - 1];
+    let member = &stmt_tokens[idx];
+
+    matches!(owner.token, SqlToken::Word(_) | SqlToken::QuotedIdent)
+        && dot.token == SqlToken::Dot
+        && owner.end == dot.start
+        && dot.end == member.start
+}
+
+fn classify_statement(stmt_tokens: &[SpannedToken]) -> SqlAnalysis {
+    let leading_keyword = match stmt_tokens.first().map(|t| &t.token) {
         Some(SqlToken::Word(word)) => word.clone(),
         _ => String::new(),
     };
@@ -559,13 +1011,14 @@ fn classify_statement(stmt_tokens: &[SqlToken]) -> SqlAnalysis {
     }
 
     // Scan the entire token stream at any parenthesis depth for mutating or locking constructs.
-    for (idx, token) in stmt_tokens.iter().enumerate() {
-        let SqlToken::Word(word) = token else {
+    for (idx, spanned) in stmt_tokens.iter().enumerate() {
+        let SqlToken::Word(word) = &spanned.token else {
             continue;
         };
 
-        // Qualified column/member access (e.g. `t.update`, `t.set`) is never a write clause.
-        if idx > 0 && matches!(stmt_tokens[idx - 1], SqlToken::Dot) {
+        // Qualified column/member access (e.g. `t.update`, `"users".set`) with immediate dot
+        // adjacency is never a write clause.
+        if is_adjacent_qualified_member(stmt_tokens, idx) {
             continue;
         }
 
@@ -577,7 +1030,12 @@ fn classify_statement(stmt_tokens: &[SqlToken]) -> SqlAnalysis {
         }
 
         // Distinguish SQL string function `REPLACE(a, b, c)` from DML `REPLACE INTO ...`.
-        if word == "REPLACE" && !matches!(stmt_tokens.get(idx + 1), Some(SqlToken::LParen)) {
+        if word == "REPLACE"
+            && !matches!(
+                stmt_tokens.get(idx + 1).map(|t| &t.token),
+                Some(SqlToken::LParen)
+            )
+        {
             return SqlAnalysis {
                 leading_keyword,
                 kind: SqlStatementKind::Write,
@@ -599,14 +1057,20 @@ fn classify_statement(stmt_tokens: &[SqlToken]) -> SqlAnalysis {
     }
 }
 
-fn is_locking_for_clause(tokens: &[SqlToken], for_idx: usize) -> bool {
-    match tokens.get(for_idx + 1) {
+fn is_locking_for_clause(tokens: &[SpannedToken], for_idx: usize) -> bool {
+    match tokens.get(for_idx + 1).map(|t| &t.token) {
         Some(SqlToken::Word(next)) if matches!(next.as_str(), "UPDATE" | "SHARE") => true,
         Some(SqlToken::Word(next)) if next == "KEY" => {
-            matches!(tokens.get(for_idx + 2), Some(SqlToken::Word(w)) if w == "SHARE")
+            matches!(
+                tokens.get(for_idx + 2).map(|t| &t.token),
+                Some(SqlToken::Word(w)) if w == "SHARE"
+            )
         }
         Some(SqlToken::Word(next)) if next == "NO" => {
-            matches!(tokens.get(for_idx + 2), Some(SqlToken::Word(w)) if w == "KEY")
+            matches!(
+                tokens.get(for_idx + 2).map(|t| &t.token),
+                Some(SqlToken::Word(w)) if w == "KEY"
+            )
         }
         _ => false,
     }
@@ -630,18 +1094,15 @@ mod tests {
 
     #[test]
     fn sql_allows_read_only_select_with_show_and_explain() {
-        let cases = [
+        let portable_cases = [
             ("SELECT 1", "SELECT"),
+            ("SELECT 1.5, 1., .5, 1.e-3 FROM users", "SELECT"),
             ("  select id, name from users where id = $1 ;  ", "SELECT"),
             ("SELECT REPLACE(phone, '-', '') FROM users", "SELECT"),
-            ("SELECT t.update, t.set, \"DELETE\", `insert` FROM users t", "SELECT"),
+            ("SELECT t.update, t.set, \"DELETE\", \"users\".set FROM users t", "SELECT"),
             ("SELECT SUBSTRING(name FROM 1 FOR 3) FROM users", "SELECT"),
             (
-                "/* lead comment /* nested DELETE */ still comment */\n-- UPDATE users\n# DROP TABLE users\nSELECT 'DELETE FROM users; DROP TABLE x' AS s, $tag$ INSERT INTO y; $tag$ AS pg FROM dual;",
-                "SELECT",
-            ),
-            (
-                "SELECT 'it''s ok', 'escaped \\' quote', 'slash\\\\' FROM t",
+                "/* lead comment */\n-- UPDATE users\nSELECT 'DELETE FROM users; DROP TABLE x' AS s, 'it''s ok' AS q FROM dual;",
                 "SELECT",
             ),
             (
@@ -654,15 +1115,34 @@ mod tests {
             ("EXPLAIN SELECT * FROM users", "EXPLAIN"),
             ("EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users", "EXPLAIN"),
             ("EXPLAIN QUERY PLAN SELECT id FROM users", "EXPLAIN"),
-            ("SELECT * FROM users WHERE id = $1 AND code = $2; -- trailing comment", "SELECT"),
+            (
+                "SELECT * FROM users WHERE id = $1 AND code = $2; -- trailing comment",
+                "SELECT",
+            ),
         ];
 
-        for (sql, expected_lead) in cases {
+        for (sql, expected_lead) in portable_cases {
             let analysis = validate_sql_access(sql, false)
                 .unwrap_or_else(|e| panic!("expected read-only pass for `{sql}`, got {e:?}"));
             assert_eq!(analysis.leading_keyword, expected_lead, "sql={sql}");
             assert_eq!(analysis.kind, SqlStatementKind::ReadOnly, "sql={sql}");
         }
+
+        // Dialect-specific valid read-only SQL.
+        let pg_sql = "/* outer /* nested DELETE */ still comment */\nSELECT $tag$ INSERT INTO y; $tag$, E'escaped \\' quote', E'slash\\\\' FROM users";
+        let pg_res = validate_sql_access_for_dialect(pg_sql, SqlDialect::Postgres, false)
+            .expect("valid PostgreSQL read-only query");
+        assert_eq!(pg_res.kind, SqlStatementKind::ReadOnly);
+
+        let mysql_sql = "# DROP TABLE users\nSELECT `insert`, 'escaped \\' quote', 'slash\\\\', \"ok\" FROM users";
+        let mysql_res = validate_sql_access_for_dialect(mysql_sql, SqlDialect::Mysql, false)
+            .expect("valid MySQL read-only query");
+        assert_eq!(mysql_res.kind, SqlStatementKind::ReadOnly);
+
+        let sqlite_sql = "SELECT [delete], `update`, 'it''s ok' FROM [users]";
+        let sqlite_res = validate_sql_access_for_dialect(sqlite_sql, SqlDialect::Sqlite, false)
+            .expect("valid SQLite read-only query");
+        assert_eq!(sqlite_res.kind, SqlStatementKind::ReadOnly);
     }
 
     #[test]
@@ -693,7 +1173,6 @@ mod tests {
             "BEGIN",
             "COMMIT",
             "ROLLBACK",
-            "DO $$ BEGIN PERFORM 1; END $$",
             "LOAD DATA INFILE '/tmp/x' INTO TABLE users",
             // Writable CTEs
             "WITH d AS (DELETE FROM users RETURNING id) SELECT * FROM d",
@@ -735,6 +1214,115 @@ mod tests {
                 .unwrap_or_else(|e| panic!("expected write-mode pass for `{sql}`, got {e:?}"));
             assert_eq!(allowed.kind, SqlStatementKind::Write, "sql={sql}");
         }
+
+        // PostgreSQL DO block with dollar-quoted body containing `;`.
+        let pg_do = "DO $$ BEGIN PERFORM 1; END $$";
+        let err = validate_sql_access_for_dialect(pg_do, SqlDialect::Postgres, false)
+            .expect_err("DO block must be blocked in read-only mode");
+        assert_bilingual_code(&err, "runner.write_not_allowed");
+        let allowed = validate_sql_access_for_dialect(pg_do, SqlDialect::Postgres, true)
+            .expect("DO block allowed when is_write == true");
+        assert_eq!(allowed.kind, SqlStatementKind::Write);
+    }
+
+    #[test]
+    fn sql_blocks_float_dot_and_spaced_dot_bypass_vectors() {
+        let bypass_vectors = [
+            "SELECT 1. INTO OUTFILE '/tmp/pwn'",
+            "SELECT 1. INTO backup_users FROM users",
+            "SELECT * FROM users WHERE id = 1. FOR SHARE",
+            "SELECT * FROM users WHERE id = 1. FOR KEY SHARE",
+            "SELECT * FROM users WHERE id = 1. LOCK IN SHARE MODE",
+            "SELECT a . INTO backup_users FROM users",
+            "SELECT 1e2. INTO OUTFILE '/tmp/pwn'",
+        ];
+
+        for sql in bypass_vectors {
+            let err = validate_sql_access(sql, false)
+                .expect_err(&format!("cross-dialect must block bypass `{sql}`"));
+            assert_bilingual_code(&err, "runner.write_not_allowed");
+
+            for dialect in [SqlDialect::Postgres, SqlDialect::Mysql, SqlDialect::Sqlite] {
+                let err = validate_sql_access_for_dialect(sql, dialect, false).expect_err(
+                    &format!("dialect {dialect:?} must block bypass `{sql}`"),
+                );
+                assert_bilingual_code(&err, "runner.write_not_allowed");
+            }
+        }
+    }
+
+    #[test]
+    fn sql_blocks_all_six_cross_dialect_lexer_differential_bypasses() {
+        let write_bypasses: &[(&str, SqlDialect)] = &[
+            // 1. PG `#` XOR / JSONB operator vs MySQL `#` comment
+            (
+                "WITH a AS (SELECT 1 # 2), b AS (DELETE FROM users RETURNING id) SELECT * FROM b",
+                SqlDialect::Postgres,
+            ),
+            // 2a. PG/SQLite standard `'...'` does not escape `\'`
+            (
+                "WITH c AS (SELECT '\\'), d AS (DELETE FROM users RETURNING id) SELECT * FROM d --'",
+                SqlDialect::Postgres,
+            ),
+            (
+                "WITH c AS (SELECT '\\'), d AS (DELETE FROM users RETURNING id) SELECT * FROM d --'",
+                SqlDialect::Sqlite,
+            ),
+            // 3a. MySQL/SQLite non-nested `/* /* */`
+            (
+                "SELECT 1 /* /* */ INTO OUTFILE '/tmp/pwn' -- */",
+                SqlDialect::Mysql,
+            ),
+            (
+                "SELECT 1 /* /* */ INTO OUTFILE '/tmp/pwn' -- */",
+                SqlDialect::Sqlite,
+            ),
+            // 3b. MySQL/SQLite non-nested `/* /* */` + FOR UPDATE
+            (
+                "SELECT * FROM users /* /* */ FOR UPDATE -- */",
+                SqlDialect::Mysql,
+            ),
+            (
+                "SELECT * FROM users /* /* */ FOR UPDATE -- */",
+                SqlDialect::Sqlite,
+            ),
+            // 4. MySQL `\"` inside double-quoted string
+            (
+                "SELECT \"\\\" \" INTO OUTFILE '/tmp/pwn' -- \"",
+                SqlDialect::Mysql,
+            ),
+            // 5. MySQL `$a$` unquoted identifier vs PG dollar-quote
+            (
+                "SELECT 1 AS $a$ FROM users INTO OUTFILE '/tmp/pwn' -- $a$",
+                SqlDialect::Mysql,
+            ),
+            // 6. MySQL `--` without trailing whitespace is not a comment
+            ("SELECT 1--1 INTO OUTFILE '/tmp/pwn'", SqlDialect::Mysql),
+        ];
+
+        for (sql, target_dialect) in write_bypasses {
+            let err = validate_sql_access(sql, false).expect_err(&format!(
+                "cross-dialect gate must block `{sql}`"
+            ));
+            assert_bilingual_code(&err, "runner.write_not_allowed");
+
+            let dialect_err = validate_sql_access_for_dialect(sql, *target_dialect, false)
+                .expect_err(&format!(
+                    "dialect {target_dialect:?} gate must block `{sql}`"
+                ));
+            assert_bilingual_code(&dialect_err, "runner.write_not_allowed");
+        }
+
+        // 2b. Multi-statement smuggling via `\'` in PG / SQLite / MySQL NO_BACKSLASH_ESCAPES
+        let multi_bypass = "SELECT '\\'; DROP TABLE users --'";
+        let err = validate_sql_access(multi_bypass, false)
+            .expect_err("cross-dialect must block multi-statement bypass");
+        assert_bilingual_code(&err, "runner.sql_multi_statement_forbidden");
+        for dialect in [SqlDialect::Postgres, SqlDialect::Mysql, SqlDialect::Sqlite] {
+            let d_err = validate_sql_access_for_dialect(multi_bypass, dialect, false)
+                .expect_err(&format!("dialect {dialect:?} must block multi-statement bypass"));
+            assert_bilingual_code(&d_err, "runner.sql_multi_statement_forbidden");
+        }
     }
 
     #[test]
@@ -758,12 +1346,11 @@ mod tests {
     }
 
     #[test]
-    fn sql_rejects_empty_and_unclosed_lexical_constructs() {
+    fn sql_rejects_empty_unclosed_and_executable_conditional_comments() {
         let invalid_cases = [
             "",
             "   \n\t  ",
             "-- only a comment",
-            "# mysql comment only",
             "/* block comment only */",
             ";",
             "  ;  -- trailing only",
@@ -775,6 +1362,8 @@ mod tests {
             "SELECT $$unclosed dollar quote",
             "SELECT $tag$unclosed tagged dollar quote$other$",
             "SELECT 1 /*!50000 ; DROP TABLE users */",
+            "SELECT 1 /*M!50000 INTO OUTFILE '/tmp/pwn' */",
+            "SELECT 1 /*m! DELETE FROM users */",
         ];
 
         for sql in invalid_cases {
@@ -782,6 +1371,16 @@ mod tests {
                 .expect_err(&format!("expected compile failure for `{sql}`"));
             assert_bilingual_code(&err, "runner.sql_compile_failed");
         }
+
+        // MySQL comment-only `#` and SQLite unclosed `[`
+        let mysql_only = analyze_sql_statement_for_dialect("# mysql comment only", SqlDialect::Mysql)
+            .expect_err("mysql comment-only must fail");
+        assert_bilingual_code(&mysql_only, "runner.sql_compile_failed");
+
+        let sqlite_bracket =
+            analyze_sql_statement_for_dialect("SELECT [unclosed", SqlDialect::Sqlite)
+                .expect_err("sqlite unclosed bracket must fail");
+        assert_bilingual_code(&sqlite_bracket, "runner.sql_compile_failed");
     }
 
     #[test]
@@ -815,7 +1414,6 @@ mod tests {
             ("  mget  ", &["k1", "k2"], "MGET"),
             ("strlen", &["k1"], "STRLEN"),
             ("getrange", &["k1", "0", "4"], "GETRANGE"),
-            ("substr", &["k1", "0", "4"], "SUBSTR"),
             ("exists", &["k1"], "EXISTS"),
             ("ttl", &["k1"], "TTL"),
             ("pttl", &["k1"], "PTTL"),
@@ -848,9 +1446,9 @@ mod tests {
             ("del", &["k1"], "DEL"),
             ("incr", &["counter"], "INCR"),
             ("expire", &["k1", "60"], "EXPIRE"),
-            ("hset", &["h1", "f", "v"], "HSET"),
-            ("lpush", &["l1", "v"], "LPUSH"),
-            ("sadd", &["s1", "v"], "SADD"),
+            ("hset", &["h1", "f", "val"], "HSET"),
+            ("lpush", &["l1", "val"], "LPUSH"),
+            ("sadd", &["s1", "val"], "SADD"),
             ("zadd", &["z1", "1", "a"], "ZADD"),
             ("flushdb", &[], "FLUSHDB"),
             ("flushall", &[], "FLUSHALL"),
@@ -859,11 +1457,16 @@ mod tests {
             ("config", &["SET", "save", ""], "CONFIG"),
             ("shutdown", &[], "SHUTDOWN"),
             ("json.set", &["doc:1", "$", "{}"], "JSON.SET"),
+            ("substr", &["k1", "0", "4"], "SUBSTR"),
             ("object", &[], "OBJECT"),
             ("object", &["HELP"], "OBJECT"),
+            ("object", &["ENCODING\r\n", "k1"], "OBJECT"),
+            ("object", &[" REFCOUNT ", "k1"], "OBJECT"),
             ("memory", &[], "MEMORY"),
             ("memory", &["PURGE"], "MEMORY"),
             ("memory", &["MALLOC-STATS"], "MEMORY"),
+            ("memory", &[" USAGE ", "k1"], "MEMORY"),
+            ("memory", &["USAGE\0", "k1"], "MEMORY"),
         ];
 
         for (cmd, args, expected) in blocked_in_read_only {
