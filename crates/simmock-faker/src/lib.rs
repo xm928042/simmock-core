@@ -1,5 +1,12 @@
 //! Locale-aware synthetic data generators for SimMock.
 
+pub mod locales;
+
+pub use locales::{
+    by_short, resolve_locale, FakerLocale, LocaleResolution, DEFAULT_LOCALE_CODE,
+    EMBEDDED_LOCALES, FALLBACK_LOCALE_CODE,
+};
+
 /// Returns the crate identifier for diagnostic smoke checks.
 #[must_use]
 pub const fn crate_name() -> &'static str {

@@ -12,3 +12,8 @@ workspace = true
 
 [dependencies]
 simmock-template = { workspace = true }
+serde = { workspace = true }
+schemars = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

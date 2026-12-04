@@ -1,5 +1,11 @@
 //! Multi-protocol execution engine, scenario runner, and load-test core for SimMock.
 
+pub mod secrets;
+pub mod worker;
+
+pub use secrets::SecretProvider;
+pub use worker::{FinalWorkerReport, LoadWorker, MetricsTick, ScenarioPhase, WorkSlice};
+
 /// Returns the crate identifier for diagnostic smoke checks.
 #[must_use]
 pub const fn crate_name() -> &'static str {

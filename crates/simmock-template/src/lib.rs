@@ -1,6 +1,17 @@
 //! Sandboxed template evaluation and JSON AST directives for SimMock.
 
-/// Returns the crate identifier along with its upstream faker dependency name.
+pub mod budget;
+pub mod error;
+pub mod outbound;
+
+pub use budget::{
+    RenderBudget, DEFAULT_MAX_DEPTH, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_REPEAT_ITEMS,
+    DEFAULT_TIMEOUT_MS,
+};
+pub use error::BilingualError;
+pub use outbound::{OutboundBlockedError, OutboundCaller, OutboundContext, OutboundPolicy};
+
+/// Returns the crate identifier for diagnostic smoke checks.
 #[must_use]
 pub const fn crate_name() -> &'static str {
     "simmock-template"

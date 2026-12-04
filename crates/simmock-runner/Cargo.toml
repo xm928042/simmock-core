@@ -15,3 +15,10 @@ simmock-faker = { workspace = true }
 simmock-template = { workspace = true }
 simmock-matcher = { workspace = true }
 simmock-protocol = { workspace = true }
+serde = { workspace = true }
+schemars = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

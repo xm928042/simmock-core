@@ -11,3 +11,5 @@ description = "Locale-aware synthetic data generators for SimMock."
 workspace = true
 
 [dependencies]
+serde = { workspace = true }
+schemars = { workspace = true }
