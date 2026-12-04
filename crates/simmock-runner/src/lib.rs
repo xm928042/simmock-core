@@ -7,6 +7,7 @@ pub mod grpc;
 pub mod http_client;
 pub mod mock_server;
 pub mod secrets;
+pub mod sql_compiler;
 pub mod sse;
 pub mod websocket;
 pub mod worker;
@@ -34,6 +35,7 @@ pub use mock_server::{
     MockMatchSource, MockServerConfig, MockServerHandle, MockTrafficEvent, RecordedStubEntry,
 };
 pub use secrets::SecretProvider;
+pub use sql_compiler::{compile_parameterized_sql, CompiledSqlQuery, SqlBindValue};
 pub use sse::{
     SseClient, SseClientRequest, SseEventParser, SseReceivedEvent, SseStreamResult,
     DEFAULT_SSE_MAX_EVENTS, DEFAULT_SSE_TIMEOUT_MS,
