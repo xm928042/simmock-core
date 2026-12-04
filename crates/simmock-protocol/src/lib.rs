@@ -1,5 +1,21 @@
 //! Canonical project contract models, schemas, and format converters for SimMock.
 
+pub mod model;
+pub mod validate;
+
+pub use model::{
+    ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry, BankOperationSpec, BankOperationType,
+    BankSpec, BankVariableScope, BankVariableSpec, CaptureRuleSpec, DataSourceSpec, DataSourceType,
+    DatasetBindingSpec, DatasetSharingMode, EnvVariableSpec, EnvironmentScope, EnvironmentSpec,
+    ExampleStub, ExtractRuleSpec, GrpcCallType, GrpcMethodSpec, LatencySummaryMs, LoadPlanSpec,
+    LoadProfileMode, LoadProfileSpec, LoadReportEnvelope, LoadReportSource, LoadReportSummary,
+    LoadStageSpec, LoadTimeseriesPoint, ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepKind,
+    ScenarioStepSpec, SimMockProjectEnvelope, SlaOperator, SlaResultEntry, SlaRuleSpec,
+    SseEventSpec, UpstreamProxySpec, WsFrameSpec, WsFrameType, WsIntervalPushSpec,
+    WsOnMessageRule, WsRulesSpec, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
+};
+pub use validate::{validate_load_report, validate_project_secrets};
+
 /// Returns the crate identifier for diagnostic smoke checks.
 #[must_use]
 pub const fn crate_name() -> &'static str {

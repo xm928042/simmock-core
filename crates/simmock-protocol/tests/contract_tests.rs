@@ -1,0 +1,664 @@
+use simmock_protocol::{
+    validate_load_report, validate_project_secrets, BankVariableScope, BankVariableSpec,
+    DataSourceSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadReportEnvelope,
+    SimMockProjectEnvelope,
+};
+
+const FULL_PROJECT_JSON: &str = r#"{
+  "format": "simmock-project",
+  "exported_at": "2026-12-04T04:00:00Z",
+  "project": {
+    "code": "checkout-core",
+    "name": "Checkout Core Services",
+    "description": "Multi-protocol API, programmable mock, and load workspace",
+    "faker_locale": "zh_CN",
+    "base_path": "",
+    "default_port": 9001,
+    "global_headers": {
+      "X-Service": "checkout-core"
+    },
+    "upstream_proxy": {
+      "enabled": false,
+      "target_env_slug": "staging-local",
+      "record_on_miss": false
+    }
+  },
+  "directories": [
+    "/orders",
+    "/streams",
+    "/realtime",
+    "/grpc/payment"
+  ],
+  "environments": [
+    {
+      "slug": "local-mock",
+      "name": "Local Mock",
+      "scope": "local",
+      "is_default": true,
+      "variables": [
+        {
+          "key": "BASE_URL",
+          "default_value": "http://127.0.0.1:9001",
+          "is_secret": false,
+          "description": "Local multi-protocol mock endpoint"
+        },
+        {
+          "key": "API_SECRET",
+          "default_value": null,
+          "is_secret": true,
+          "description": "Stored in OS keychain"
+        }
+      ]
+    },
+    {
+      "slug": "staging-server",
+      "name": "Staging (Team Server)",
+      "scope": "server",
+      "is_default": false,
+      "variables": [
+        {
+          "key": "BASE_URL",
+          "default_value": "https://staging-api.example.internal",
+          "is_secret": false,
+          "description": "Shared staging upstream managed on Server"
+        },
+        {
+          "key": "API_SECRET",
+          "default_value": null,
+          "is_secret": true,
+          "description": "Managed in Server encrypted vault"
+        }
+      ]
+    }
+  ],
+  "apis": [
+    {
+      "protocol": "http",
+      "directory_path": "/orders",
+      "method": "POST",
+      "path": "/orders",
+      "match_type": "exact",
+      "priority": 10,
+      "name": "Create Order",
+      "description": "Create order with Chinese id card checksum faker",
+      "sort_order": 1,
+      "pre_steps": [],
+      "post_steps": [],
+      "assertions": [
+        {
+          "target": "status",
+          "operator": "equalTo",
+          "expected": 201
+        },
+        {
+          "target": "jsonpath:$.order_no",
+          "operator": "exists",
+          "expected": true
+        }
+      ],
+      "examples": [
+        {
+          "name": "created",
+          "match_headers": {},
+          "match_query": {},
+          "match_body": {},
+          "match_mode": "all",
+          "match_path_params": {},
+          "pre_steps": [],
+          "status_code": 201,
+          "response_headers": {
+            "Content-Type": "application/json"
+          },
+          "response_body": "{\"order_no\":\"${uuid_short()}\",\"buyer\":\"${faker.name()}\",\"id_card\":\"${faker.id_card_cn()}\"}",
+          "response_format": "json",
+          "response_delay": 15,
+          "delay_strategy": "fixed",
+          "delay_min": 0,
+          "delay_max": 0,
+          "asset_delivery": "inline",
+          "is_recorded": false,
+          "sort_order": 0,
+          "is_default": true
+        }
+      ]
+    },
+    {
+      "protocol": "sse",
+      "directory_path": "/streams",
+      "method": "GET",
+      "path": "/streams/order-events",
+      "match_type": "exact",
+      "priority": 5,
+      "name": "Order Event Stream (SSE)",
+      "description": "Mock SSE event frames",
+      "sort_order": 2,
+      "pre_steps": [],
+      "post_steps": [],
+      "assertions": [
+        {
+          "target": "sse.event_count",
+          "operator": "equalTo",
+          "expected": 2
+        }
+      ],
+      "examples": [
+        {
+          "name": "stream-ok",
+          "match_headers": {},
+          "match_query": {},
+          "match_body": {},
+          "match_mode": "all",
+          "match_path_params": {},
+          "pre_steps": [],
+          "status_code": 200,
+          "response_headers": {
+            "Content-Type": "text/event-stream"
+          },
+          "response_body": "",
+          "response_format": "text",
+          "response_delay": 0,
+          "delay_strategy": "fixed",
+          "delay_min": 0,
+          "delay_max": 0,
+          "asset_delivery": "inline",
+          "is_recorded": false,
+          "sort_order": 0,
+          "is_default": true,
+          "sse_events": [
+            {
+              "event": "progress",
+              "id": "1",
+              "delay_ms": 50,
+              "data": "{\"step\":\"paid\"}"
+            },
+            {
+              "event": "done",
+              "id": "2",
+              "delay_ms": 100,
+              "data": "{\"step\":\"completed\",\"trace\":\"${uuid_short()}\"}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "protocol": "websocket",
+      "directory_path": "/realtime",
+      "method": "GET",
+      "path": "/ws/ticker",
+      "match_type": "exact",
+      "priority": 5,
+      "name": "Realtime Order Ticker (WS)",
+      "description": "Bidirectional WebSocket debug and mock rules",
+      "sort_order": 3,
+      "pre_steps": [],
+      "post_steps": [],
+      "assertions": [],
+      "examples": [
+        {
+          "name": "ws-default",
+          "match_headers": {},
+          "match_query": {},
+          "match_body": {},
+          "match_mode": "all",
+          "match_path_params": {},
+          "pre_steps": [],
+          "status_code": 101,
+          "response_headers": {},
+          "response_body": "",
+          "response_format": "json",
+          "response_delay": 0,
+          "delay_strategy": "fixed",
+          "delay_min": 0,
+          "delay_max": 0,
+          "asset_delivery": "inline",
+          "is_recorded": false,
+          "sort_order": 0,
+          "is_default": true,
+          "ws_rules": {
+            "on_connect": [
+              {
+                "frame_type": "text",
+                "payload": "{\"type\":\"connected\",\"ts\":${now_ms()}}"
+              }
+            ],
+            "on_message": [
+              {
+                "match_operator": "contains",
+                "match_value": "ping",
+                "reply_delay_ms": 5,
+                "replies": [
+                  {
+                    "frame_type": "text",
+                    "payload": "{\"type\":\"pong\"}"
+                  }
+                ]
+              }
+            ],
+            "interval_push": {
+              "enabled": false,
+              "interval_ms": 1000,
+              "payload": "{\"type\":\"heartbeat\"}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "protocol": "grpc",
+      "directory_path": "/grpc/payment",
+      "method": "POST",
+      "path": "/payment.PaymentService/Authorize",
+      "match_type": "exact",
+      "priority": 5,
+      "name": "Authorize Payment (gRPC)",
+      "description": "Unary gRPC debug, load, and dynamic mock",
+      "sort_order": 4,
+      "pre_steps": [],
+      "post_steps": [],
+      "grpc": {
+        "proto_asset_key": "proto-payment",
+        "service": "payment.PaymentService",
+        "method_name": "Authorize",
+        "call_type": "unary",
+        "use_reflection": true
+      },
+      "assertions": [
+        {
+          "target": "grpc_status",
+          "operator": "equalTo",
+          "expected": "OK"
+        }
+      ],
+      "examples": [
+        {
+          "name": "authorized",
+          "match_headers": {},
+          "match_query": {},
+          "match_body": {},
+          "match_mode": "all",
+          "match_path_params": {},
+          "pre_steps": [],
+          "status_code": 200,
+          "response_headers": {},
+          "response_body": "{\"authorized\":true,\"tx_id\":\"${uuid()}\"}",
+          "response_format": "json",
+          "response_delay": 0,
+          "delay_strategy": "fixed",
+          "delay_min": 0,
+          "delay_max": 0,
+          "asset_delivery": "inline",
+          "is_recorded": false,
+          "sort_order": 0,
+          "is_default": true
+        }
+      ]
+    }
+  ],
+  "bank": {
+    "datasources": [
+      {
+        "key": "ds-orders-mysql",
+        "name": "Orders Read Replica",
+        "scope": "local",
+        "managed_by_server": false,
+        "db_type": "mysql",
+        "host": "127.0.0.1",
+        "port": 3306,
+        "database_name": "orders_db",
+        "username": "ro_user",
+        "secret_ref": "keychain://simmock/checkout-core/ds-orders-mysql",
+        "is_enabled": true
+      },
+      {
+        "key": "ds-corp-preset-redis",
+        "name": "Shared QA Redis (Preset)",
+        "scope": "server",
+        "managed_by_server": true,
+        "db_type": "redis",
+        "host": "<server-managed>",
+        "port": null,
+        "database_name": "0",
+        "username": "",
+        "secret_ref": "server-preset://corp-qa-redis",
+        "is_enabled": true
+      }
+    ],
+    "variables": [
+      {
+        "key": "global-currency",
+        "name": "currency",
+        "scope": "global",
+        "api_key": null,
+        "value": "CNY",
+        "is_secret": false,
+        "source": "manual"
+      }
+    ],
+    "operations": [
+      {
+        "key": "op-seed-redis-fixture",
+        "name": "Check Redis Order Lock",
+        "op_type": "redis_cmd",
+        "datasource_key": "ds-corp-preset-redis",
+        "redis_command": "GET",
+        "redis_args": [
+          "order:lock:${vars.scenario.order_no}"
+        ],
+        "timeout_ms": 1000,
+        "is_write": false,
+        "capture_rules": []
+      },
+      {
+        "key": "op-verify-order-row",
+        "name": "Verify Order In MySQL",
+        "op_type": "db_query",
+        "datasource_key": "ds-orders-mysql",
+        "sql_text": "SELECT status, amount FROM t_orders WHERE order_no = ${vars.scenario.order_no} LIMIT 1",
+        "timeout_ms": 3000,
+        "max_rows": 10,
+        "is_write": false,
+        "capture_rules": [
+          {
+            "var": "db_status",
+            "path": "$[0].status"
+          }
+        ]
+      }
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "scn-checkout-e2e",
+      "name": "Checkout End-to-End Flow",
+      "description": "3-phase scenario shared by functional CI and high-QPS load testing",
+      "variables": {
+        "currency": "CNY"
+      },
+      "setup_steps": [
+        {
+          "id": "setup-check-redis",
+          "kind": "bank_op",
+          "operation_key": "op-seed-redis-fixture",
+          "assertions": []
+        }
+      ],
+      "main_steps": [
+        {
+          "id": "step-create-order",
+          "kind": "api_call",
+          "api_key": "POST:/orders",
+          "override_body": "{\"sku\":\"${csv.sku}\",\"qty\":1,\"currency\":\"${vars.scenario.currency}\"}",
+          "extract": [
+            {
+              "var": "order_no",
+              "source": "jsonpath",
+              "expr": "$.order_no"
+            }
+          ],
+          "assertions": [
+            {
+              "target": "status",
+              "operator": "equalTo",
+              "expected": 201
+            }
+          ]
+        }
+      ],
+      "teardown_steps": [
+        {
+          "id": "teardown-verify-db",
+          "kind": "bank_op",
+          "operation_key": "op-verify-order-row",
+          "assertions": [
+            {
+              "target": "vars.db_status",
+              "operator": "equalTo",
+              "expected": "CREATED"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "load_plans": [
+    {
+      "id": "plan-checkout-10k",
+      "name": "Checkout Peak 10K RPS",
+      "scenario_id": "scn-checkout-e2e",
+      "target_env_slug": "staging-server",
+      "profile": {
+        "mode": "ramping",
+        "max_vus": 1000,
+        "stages": [
+          {
+            "duration_sec": 30,
+            "target_rps": 2000
+          },
+          {
+            "duration_sec": 120,
+            "target_rps": 10000
+          },
+          {
+            "duration_sec": 30,
+            "target_rps": 0
+          }
+        ]
+      },
+      "datasets": [
+        {
+          "name": "csv",
+          "asset_key": "dataset-skus-csv",
+          "sharing_mode": "sequential",
+          "has_header": true
+        }
+      ],
+      "sla_rules": [
+        {
+          "metric": "p99_ms",
+          "operator": "lte",
+          "threshold": 150.0,
+          "abort_on_breach": false
+        },
+        {
+          "metric": "error_rate",
+          "operator": "lte",
+          "threshold": 0.005,
+          "abort_on_breach": true
+        }
+      ],
+      "push_report_to_server": true
+    }
+  ],
+  "assets_manifest": [
+    {
+      "asset_key": "proto-payment",
+      "kind": "proto",
+      "relative_path": "protos/payment.proto",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size_bytes": 1024,
+      "mime_type": "text/plain"
+    },
+    {
+      "asset_key": "dataset-skus-csv",
+      "kind": "dataset_csv",
+      "relative_path": "datasets/skus.csv",
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "size_bytes": 4096,
+      "mime_type": "text/csv"
+    }
+  ]
+}"#;
+
+const LOAD_REPORT_JSON: &str = r#"{
+  "format": "simmock-load-report",
+  "report_id": "rep-20261204-001",
+  "project_code": "checkout-core",
+  "plan_id": "plan-checkout-10k",
+  "scenario_id": "scn-checkout-e2e",
+  "source": "desktop",
+  "started_at": "2026-12-04T04:00:00Z",
+  "ended_at": "2026-12-04T04:03:00Z",
+  "summary": {
+    "total_requests": 1440000,
+    "success_requests": 1439280,
+    "failed_requests": 720,
+    "avg_rps": 8000.0,
+    "peak_rps": 10042.5,
+    "latency_ms": {
+      "min": 0.4,
+      "avg": 18.2,
+      "p50": 14.0,
+      "p90": 42.1,
+      "p95": 65.8,
+      "p99": 124.3,
+      "p999": 288.0,
+      "max": 612.4
+    },
+    "error_breakdown": {
+      "http_5xx": 510,
+      "timeout": 210
+    }
+  },
+  "sla_passed": true,
+  "sla_results": [],
+  "timeseries_1s": [],
+  "hdr_histogram_b64": "<DeflateCompressedHdrHistogram>"
+}"#;
+
+#[test]
+fn roundtrip_full_multiproto_project() {
+    let project: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize full project");
+    validate_project_secrets(&project).expect("valid secret-free project");
+
+    assert_eq!(project.environments[0].scope, EnvironmentScope::Local);
+    assert_eq!(project.environments[1].scope, EnvironmentScope::Server);
+    assert!(project.bank.datasources[1].managed_by_server);
+    assert_eq!(project.apis.len(), 4);
+    assert_eq!(project.scenarios[0].setup_steps.len(), 1);
+    assert_eq!(project.scenarios[0].main_steps.len(), 1);
+    assert_eq!(project.scenarios[0].teardown_steps.len(), 1);
+    assert_eq!(project.load_plans.len(), 1);
+    assert_eq!(project.assets_manifest.len(), 2);
+
+    let reserialized = serde_json::to_string(&project).expect("serialize project");
+    let roundtripped: SimMockProjectEnvelope =
+        serde_json::from_str(&reserialized).expect("re-deserialize project");
+    assert_eq!(project, roundtripped);
+
+    let expected_value: serde_json::Value =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("parse original json");
+    let actual_value: serde_json::Value =
+        serde_json::to_value(&project).expect("convert project to json value");
+    assert_eq!(actual_value, expected_value);
+}
+
+#[test]
+fn roundtrip_load_report_envelope() {
+    let report: LoadReportEnvelope =
+        serde_json::from_str(LOAD_REPORT_JSON).expect("deserialize load report");
+    validate_load_report(&report).expect("valid load report format");
+
+    let expected_value: serde_json::Value =
+        serde_json::from_str(LOAD_REPORT_JSON).expect("parse original load report");
+    let actual_value: serde_json::Value =
+        serde_json::to_value(&report).expect("convert load report to json value");
+    assert_eq!(actual_value, expected_value);
+}
+
+#[test]
+fn reject_missing_or_invalid_environment_scope() {
+    let missing_scope = r#"{
+      "slug": "local-mock",
+      "name": "Local Mock",
+      "is_default": true,
+      "variables": []
+    }"#;
+    assert!(serde_json::from_str::<EnvironmentSpec>(missing_scope).is_err());
+
+    let invalid_scope = r#"{
+      "slug": "prod-env",
+      "name": "Prod",
+      "scope": "prod",
+      "is_default": false,
+      "variables": []
+    }"#;
+    assert!(serde_json::from_str::<EnvironmentSpec>(invalid_scope).is_err());
+}
+
+#[test]
+fn reject_secret_with_plaintext_default_including_empty_string() {
+    let mut project: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize baseline project");
+
+    project.environments[0].variables.push(EnvVariableSpec {
+        key: "EMPTY_SECRET".to_string(),
+        default_value: Some(String::new()),
+        is_secret: true,
+        description: "Empty string must still be rejected".to_string(),
+    });
+    let err_empty = validate_project_secrets(&project).expect_err("empty secret default must fail");
+    assert_eq!(err_empty.code, "protocol.secret_plaintext_forbidden");
+
+    project.environments[0].variables.pop();
+    project.environments[0].variables.push(EnvVariableSpec {
+        key: "LEAKED_SECRET".to_string(),
+        default_value: Some("topsecret".to_string()),
+        is_secret: true,
+        description: "Plaintext secret must be rejected".to_string(),
+    });
+    let err_non_empty =
+        validate_project_secrets(&project).expect_err("plaintext secret default must fail");
+    assert_eq!(err_non_empty.code, "protocol.secret_plaintext_forbidden");
+}
+
+#[test]
+fn reject_invalid_project_format() {
+    let mut project: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize baseline project");
+    project.format = "wrong-format".to_string();
+    let err = validate_project_secrets(&project).expect_err("invalid format must fail");
+    assert_eq!(err.code, "protocol.invalid_format");
+}
+
+#[test]
+fn reject_bank_secret_with_plaintext_value_and_invalid_datasource_scope() {
+    let mut project: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize baseline project");
+    project.bank.variables.push(BankVariableSpec {
+        key: "bank-secret".to_string(),
+        name: "api_key".to_string(),
+        scope: BankVariableScope::Global,
+        api_key: None,
+        value: Some(String::new()),
+        is_secret: true,
+        source: "manual".to_string(),
+    });
+    let err = validate_project_secrets(&project).expect_err("bank secret with value must fail");
+    assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
+
+    let missing_ds_scope = r#"{
+      "key": "ds-1",
+      "name": "Local DB",
+      "db_type": "sqlite",
+      "port": null
+    }"#;
+    assert!(serde_json::from_str::<DataSourceSpec>(missing_ds_scope).is_err());
+}
+
+#[test]
+fn reject_invalid_load_report_format_and_generate_schemas() {
+    let mut report: LoadReportEnvelope =
+        serde_json::from_str(LOAD_REPORT_JSON).expect("deserialize load report");
+    report.format = "simmock-load-report-v2".to_string();
+    let err = validate_load_report(&report).expect_err("invalid load report format must fail");
+    assert_eq!(err.code, "protocol.invalid_format");
+
+    let project_schema = schemars::schema_for!(SimMockProjectEnvelope);
+    let report_schema = schemars::schema_for!(LoadReportEnvelope);
+    let project_schema_json = serde_json::to_value(&project_schema).expect("serialize project schema");
+    let report_schema_json = serde_json::to_value(&report_schema).expect("serialize report schema");
+    assert_eq!(project_schema_json["title"], "SimMockProjectEnvelope");
+    assert_eq!(report_schema_json["title"], "LoadReportEnvelope");
+}
