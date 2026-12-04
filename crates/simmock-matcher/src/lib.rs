@@ -9,6 +9,8 @@ pub mod jsonpath;
 pub mod predicate;
 pub mod protocols;
 pub mod route;
+pub mod schema_diff;
+pub mod templatize;
 
 pub use error::{
     compile_linear_regex, invalid_jsonpath, invalid_regex, invalid_route, template_eval_failed,
@@ -27,6 +29,11 @@ pub use protocols::{
     WsRulesConfig,
 };
 pub use route::{match_route, CompiledRoutes, RouteCandidate, RouteMatchResult, RouteRequest};
+pub use schema_diff::{
+    schema_diff, schema_diff_samples, SchemaDiffEntry, SchemaDiffKind, SchemaDiffOptions,
+    SchemaDiffReport,
+};
+pub use templatize::{templatize, TemplatizeOptions};
 
 /// Route path matching strategy ordered by precedence (`Exact > Template > Contains > Regex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
