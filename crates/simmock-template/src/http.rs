@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -178,7 +179,35 @@ impl GuardedHttpClient {
             ));
         }
 
-        let mut response = self.transport.send(spec).await.map_err(|err| {
+        let mut effective_spec = spec;
+        if effective_spec.timeout_ms.is_none() {
+            effective_spec.timeout_ms = Some(self.default_timeout_ms);
+        }
+
+        let timeout_ms = effective_spec.timeout_ms.unwrap_or(0);
+        let send_result = if timeout_ms > 0 {
+            match tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                self.transport.send(effective_spec),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(HttpExecutionError::Transport(
+                        BilingualError::template_http_failed_bilingual(
+                            0,
+                            format!("HTTP 请求在 {timeout_ms} ms 后超时"),
+                            format!("HTTP request timed out after {timeout_ms} ms"),
+                        ),
+                    ));
+                }
+            }
+        } else {
+            self.transport.send(effective_spec).await
+        };
+
+        let mut response = send_result.map_err(|err| {
             if err.code.starts_with("outbound.") {
                 HttpExecutionError::PolicyBlocked(OutboundBlockedError::new(
                     parsed_url.as_str(),
@@ -495,11 +524,14 @@ mod tests {
         assert_eq!(req_val, json!("PUT"));
         assert_eq!(transport.last_request().unwrap().timeout_ms, Some(1500));
 
-        // http_require errors on non-2xx
+        // http_require errors on non-2xx with properly localized zh/en messages
         let req_err = evaluator
             .eval_string_template("${http_require('https://api.example.com/err500')}", &json!({}))
             .expect_err("http_require must fail on 500");
         assert_eq!(req_err.code, "template.http_failed");
+        assert!(req_err.en.contains("2xx"));
+        assert!(req_err.en.is_ascii());
+        assert!(req_err.zh.contains("2xx"));
 
         // http_try wraps 200, 500, and transport error
         let try_200 = evaluator
@@ -559,5 +591,111 @@ mod tests {
                 doc.name
             );
         }
+    }
+
+    struct SlowTransport {
+        delay: std::time::Duration,
+        last_timeout_ms: std::sync::Mutex<Option<Option<u64>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for SlowTransport {
+        async fn send(&self, req: HttpRequestSpec) -> Result<HttpResponsePayload, BilingualError> {
+            *self.last_timeout_ms.lock().unwrap() = Some(req.timeout_ms);
+            tokio::time::sleep(self.delay).await;
+            Ok(HttpResponsePayload {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: "ok".to_owned(),
+                json: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_http_client_applies_default_timeout_and_enforces_elapsed_timeouts() {
+        let fast_transport = Arc::new(SlowTransport {
+            delay: std::time::Duration::from_millis(1),
+            last_timeout_ms: std::sync::Mutex::new(None),
+        });
+        let policy = Arc::new(ServerStrictPolicy::with_resolver(Arc::new(
+            StaticDnsResolver("93.184.216.34".parse().unwrap()),
+        )));
+        let client = GuardedHttpClient::new(
+            policy.clone(),
+            Arc::clone(&fast_transport) as Arc<dyn HttpTransport>,
+            OutboundCaller::TemplateHttpFn,
+        )
+        .with_default_timeout_ms(2_500);
+
+        // Spec without timeout_ms receives default_timeout_ms
+        client
+            .execute(HttpRequestSpec {
+                method: "GET".to_owned(),
+                url: "https://api.example.com/fast".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .await
+            .expect("fast request should succeed");
+        assert_eq!(*fast_transport.last_timeout_ms.lock().unwrap(), Some(Some(2_500)));
+
+        // Spec with explicit timeout_ms preserves override
+        client
+            .execute(HttpRequestSpec {
+                method: "GET".to_owned(),
+                url: "https://api.example.com/fast".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(1_200),
+            })
+            .await
+            .expect("fast request with explicit timeout should succeed");
+        assert_eq!(*fast_transport.last_timeout_ms.lock().unwrap(), Some(Some(1_200)));
+
+        // Slow transport times out under default_timeout_ms
+        let slow_transport = Arc::new(SlowTransport {
+            delay: std::time::Duration::from_millis(150),
+            last_timeout_ms: std::sync::Mutex::new(None),
+        });
+        let short_default_client = GuardedHttpClient::new(
+            policy.clone(),
+            Arc::clone(&slow_transport) as Arc<dyn HttpTransport>,
+            OutboundCaller::TemplateHttpFn,
+        )
+        .with_default_timeout_ms(20);
+        let err = short_default_client
+            .execute(HttpRequestSpec {
+                method: "GET".to_owned(),
+                url: "https://api.example.com/slow".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .await
+            .expect_err("slow transport should time out under default_timeout_ms");
+        assert_eq!(err.code, "template.http_failed");
+        assert!(err.en.contains("20 ms"));
+
+        // Slow transport also times out under per-request timeout_ms even when default is large
+        let long_default_client = GuardedHttpClient::new(
+            policy,
+            slow_transport,
+            OutboundCaller::TemplateHttpFn,
+        )
+        .with_default_timeout_ms(10_000);
+        let err = long_default_client
+            .execute(HttpRequestSpec {
+                method: "GET".to_owned(),
+                url: "https://api.example.com/slow".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(20),
+            })
+            .await
+            .expect_err("slow transport should time out under per-request timeout_ms");
+        assert_eq!(err.code, "template.http_failed");
+        assert!(err.en.contains("20 ms"));
     }
 }

@@ -150,10 +150,20 @@ impl BilingualError {
     #[must_use]
     pub fn template_http_failed(status: u16, detail: impl AsRef<str>) -> Self {
         let detail = detail.as_ref();
+        Self::template_http_failed_bilingual(status, detail, detail)
+    }
+
+    /// Creates a `"template.http_failed"` error with distinct Simplified Chinese and English details.
+    #[must_use]
+    pub fn template_http_failed_bilingual(
+        status: u16,
+        detail_zh: impl AsRef<str>,
+        detail_en: impl AsRef<str>,
+    ) -> Self {
         Self::new(
             "template.http_failed",
-            format!("HTTP 请求失败（状态码 {status}）：{detail}"),
-            format!("HTTP request failed (status {status}): {detail}"),
+            format!("HTTP 请求失败（状态码 {status}）：{}", detail_zh.as_ref()),
+            format!("HTTP request failed (status {status}): {}", detail_en.as_ref()),
         )
     }
 }

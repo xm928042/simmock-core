@@ -1542,9 +1542,10 @@ fn register_http_functions(
             .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
         check_response_body_budget(&resp, max_bytes)?;
         if !(200..300).contains(&resp.status) {
-            let err = BilingualError::template_http_failed(
+            let err = BilingualError::template_http_failed_bilingual(
                 resp.status,
                 format!("http_require 要求 2xx 响应，实际收到状态码 {}", resp.status),
+                format!("http_require expected 2xx response, got status {}", resp.status),
             );
             return Err(encode_jinja_error(ErrorKind::InvalidOperation, &err));
         }

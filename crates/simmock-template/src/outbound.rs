@@ -461,6 +461,14 @@ impl OutboundPolicy for ServerStrictPolicy {
             }
             Host::Domain(domain) => {
                 let normalized = normalize_domain(domain);
+                if normalized.is_empty() {
+                    return Err(ssrf_blocked(
+                        url,
+                        "ssrf_missing_host",
+                        "目标 URL 缺少有效主机名",
+                        "Target URL is missing a valid host",
+                    ));
+                }
                 if BUILTIN_DENIED_HOSTS
                     .iter()
                     .copied()
@@ -1019,5 +1027,26 @@ mod tests {
             .await
             .expect("numeric loopback lookup should succeed");
         assert!(ips.contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+    }
+
+    struct CountingPanickingDnsResolver;
+
+    #[async_trait::async_trait]
+    impl DnsResolver for CountingPanickingDnsResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<IpAddr>, std::io::Error> {
+            panic!("DnsResolver::resolve must not be called for empty normalized host `{host}`");
+        }
+    }
+
+    #[tokio::test]
+    async fn server_strict_policy_blocks_empty_normalized_host_without_dns_lookup() {
+        let policy = ServerStrictPolicy::with_resolver(Arc::new(CountingPanickingDnsResolver));
+        let url = url::Url::parse("http://./").expect("url crate parses single dot domain");
+        let err = policy
+            .check_url(&url, &OutboundContext::default())
+            .await
+            .expect_err("http://./ must be blocked as missing host");
+        assert_eq!(err.error.code, "outbound.ssrf_blocked");
+        assert_eq!(err.reason, "ssrf_missing_host");
     }
 }
