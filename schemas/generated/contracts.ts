@@ -428,3 +428,93 @@ export interface LoadReportEnvelope {
   hdr_histogram_b64?: string | null;
 }
 
+export type ImportFormat =
+  | "native"
+  | "postman_collection"
+  | "open_api"
+  | "curl"
+  | "har"
+  | "proto";
+
+export type ImportWarningSeverity =
+  | "info"
+  | "warning";
+
+export interface ImportDiagnostic {
+  severity: ImportWarningSeverity;
+  code: string;
+  message_zh: string;
+  message_en: string;
+  location?: string | null;
+}
+
+export interface SkippedScriptReport {
+  api_name: string;
+  event: string;
+  script: string;
+  suggestion_zh: string;
+  suggestion_en: string;
+}
+
+export interface ImportStats {
+  directories: number;
+  apis: number;
+  examples: number;
+  environments: number;
+  assets: number;
+  skipped_items: number;
+  skipped_scripts: number;
+}
+
+export interface ImportReport {
+  format: ImportFormat;
+  project: SimMockProjectEnvelope;
+  diagnostics: ImportDiagnostic[];
+  skipped_scripts: SkippedScriptReport[];
+  stats: ImportStats;
+}
+
+export type SyncEntityKind =
+  | "directory"
+  | "api"
+  | "environment"
+  | "bank"
+  | "scenario"
+  | "load_plan"
+  | "asset";
+
+export type SyncConflictStatus =
+  | "unchanged"
+  | "local_modified"
+  | "remote_modified"
+  | "converged"
+  | "conflict";
+
+export type SyncAction =
+  | "skip"
+  | "push"
+  | "pull"
+  | "update_base"
+  | "resolve_conflict";
+
+export interface SyncItemDiff {
+  kind: SyncEntityKind;
+  entity_key: string;
+  status: SyncConflictStatus;
+  action: SyncAction;
+  base_hash?: string | null;
+  local_hash?: string | null;
+  remote_hash?: string | null;
+  readonly_server_managed: boolean;
+}
+
+export interface SyncPlan {
+  items: SyncItemDiff[];
+  unchanged_count: number;
+  push_count: number;
+  pull_count: number;
+  converged_count: number;
+  conflict_count: number;
+  skipped_local_envs: string[];
+}
+

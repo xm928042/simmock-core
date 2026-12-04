@@ -557,6 +557,125 @@ pub fn render_typescript_contracts() -> String {
         ],
     );
 
+    // Format exchange & import report contracts
+    write_union(
+        &mut out,
+        "ImportFormat",
+        &[
+            "native",
+            "postman_collection",
+            "open_api",
+            "curl",
+            "har",
+            "proto",
+        ],
+    );
+    write_union(&mut out, "ImportWarningSeverity", &["info", "warning"]);
+    write_interface(
+        &mut out,
+        "ImportDiagnostic",
+        &[
+            ("severity", "ImportWarningSeverity", false),
+            ("code", "string", false),
+            ("message_zh", "string", false),
+            ("message_en", "string", false),
+            ("location", "string | null", true),
+        ],
+    );
+    write_interface(
+        &mut out,
+        "SkippedScriptReport",
+        &[
+            ("api_name", "string", false),
+            ("event", "string", false),
+            ("script", "string", false),
+            ("suggestion_zh", "string", false),
+            ("suggestion_en", "string", false),
+        ],
+    );
+    write_interface(
+        &mut out,
+        "ImportStats",
+        &[
+            ("directories", "number", false),
+            ("apis", "number", false),
+            ("examples", "number", false),
+            ("environments", "number", false),
+            ("assets", "number", false),
+            ("skipped_items", "number", false),
+            ("skipped_scripts", "number", false),
+        ],
+    );
+    write_interface(
+        &mut out,
+        "ImportReport",
+        &[
+            ("format", "ImportFormat", false),
+            ("project", "SimMockProjectEnvelope", false),
+            ("diagnostics", "ImportDiagnostic[]", false),
+            ("skipped_scripts", "SkippedScriptReport[]", false),
+            ("stats", "ImportStats", false),
+        ],
+    );
+
+    // Three-way bidirectional sync contracts
+    write_union(
+        &mut out,
+        "SyncEntityKind",
+        &[
+            "directory",
+            "api",
+            "environment",
+            "bank",
+            "scenario",
+            "load_plan",
+            "asset",
+        ],
+    );
+    write_union(
+        &mut out,
+        "SyncConflictStatus",
+        &[
+            "unchanged",
+            "local_modified",
+            "remote_modified",
+            "converged",
+            "conflict",
+        ],
+    );
+    write_union(
+        &mut out,
+        "SyncAction",
+        &["skip", "push", "pull", "update_base", "resolve_conflict"],
+    );
+    write_interface(
+        &mut out,
+        "SyncItemDiff",
+        &[
+            ("kind", "SyncEntityKind", false),
+            ("entity_key", "string", false),
+            ("status", "SyncConflictStatus", false),
+            ("action", "SyncAction", false),
+            ("base_hash", "string | null", true),
+            ("local_hash", "string | null", true),
+            ("remote_hash", "string | null", true),
+            ("readonly_server_managed", "boolean", false),
+        ],
+    );
+    write_interface(
+        &mut out,
+        "SyncPlan",
+        &[
+            ("items", "SyncItemDiff[]", false),
+            ("unchanged_count", "number", false),
+            ("push_count", "number", false),
+            ("pull_count", "number", false),
+            ("converged_count", "number", false),
+            ("conflict_count", "number", false),
+            ("skipped_local_envs", "string[]", false),
+        ],
+    );
+
     out
 }
 
@@ -630,11 +749,13 @@ fn sort_json_value(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange::{ImportFormat, ImportWarningSeverity};
     use crate::model::{
         AssetKind, BankOperationType, BankVariableScope, DataSourceType, DatasetSharingMode,
         EnvironmentScope, GrpcCallType, LoadProfileMode, LoadReportSource, ProtocolKind,
         ScenarioStepKind, SlaOperator, WsFrameType,
     };
+    use crate::sync::{SyncAction, SyncConflictStatus, SyncEntityKind};
     use simmock_matcher::{MatchMode, MatchOperator, MatchType};
 
     #[test]
@@ -700,7 +821,46 @@ mod tests {
             serde_json::to_string(&LoadReportSource::Cli).unwrap(),
             serde_json::to_string(&LoadReportSource::Server).unwrap(),
             serde_json::to_string(&LoadReportSource::Worker).unwrap(),
+            serde_json::to_string(&ImportFormat::Native).unwrap(),
+            serde_json::to_string(&ImportFormat::PostmanCollection).unwrap(),
+            serde_json::to_string(&ImportFormat::OpenApi).unwrap(),
+            serde_json::to_string(&ImportFormat::Curl).unwrap(),
+            serde_json::to_string(&ImportFormat::Har).unwrap(),
+            serde_json::to_string(&ImportFormat::Proto).unwrap(),
+            serde_json::to_string(&ImportWarningSeverity::Info).unwrap(),
+            serde_json::to_string(&ImportWarningSeverity::Warning).unwrap(),
+            serde_json::to_string(&SyncEntityKind::Directory).unwrap(),
+            serde_json::to_string(&SyncEntityKind::Api).unwrap(),
+            serde_json::to_string(&SyncEntityKind::Environment).unwrap(),
+            serde_json::to_string(&SyncEntityKind::Bank).unwrap(),
+            serde_json::to_string(&SyncEntityKind::Scenario).unwrap(),
+            serde_json::to_string(&SyncEntityKind::LoadPlan).unwrap(),
+            serde_json::to_string(&SyncEntityKind::Asset).unwrap(),
+            serde_json::to_string(&SyncConflictStatus::Unchanged).unwrap(),
+            serde_json::to_string(&SyncConflictStatus::LocalModified).unwrap(),
+            serde_json::to_string(&SyncConflictStatus::RemoteModified).unwrap(),
+            serde_json::to_string(&SyncConflictStatus::Converged).unwrap(),
+            serde_json::to_string(&SyncConflictStatus::Conflict).unwrap(),
+            serde_json::to_string(&SyncAction::Skip).unwrap(),
+            serde_json::to_string(&SyncAction::Push).unwrap(),
+            serde_json::to_string(&SyncAction::Pull).unwrap(),
+            serde_json::to_string(&SyncAction::UpdateBase).unwrap(),
+            serde_json::to_string(&SyncAction::ResolveConflict).unwrap(),
         ];
+
+        for iface in [
+            "export interface ImportDiagnostic",
+            "export interface SkippedScriptReport",
+            "export interface ImportStats",
+            "export interface ImportReport",
+            "export interface SyncItemDiff",
+            "export interface SyncPlan",
+        ] {
+            assert!(
+                ts.contains(iface),
+                "Generated TypeScript contracts missing interface `{iface}`"
+            );
+        }
 
         for literal in expected_literals {
             assert!(
