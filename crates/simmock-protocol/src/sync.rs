@@ -185,7 +185,7 @@ fn entity_kind_from_key(key: &str) -> Option<SyncEntityKind> {
         Some(SyncEntityKind::Directory)
     } else if key.starts_with("env:") {
         Some(SyncEntityKind::Environment)
-    } else if key == "bank:bank" || key.starts_with("bank:") {
+    } else if key.starts_with("bank:") {
         Some(SyncEntityKind::Bank)
     } else if key.starts_with("api:") {
         Some(SyncEntityKind::Api)
@@ -204,54 +204,81 @@ fn is_bank_empty(bank: &BankSpec) -> bool {
     bank.datasources.is_empty() && bank.variables.is_empty() && bank.operations.is_empty()
 }
 
+fn duplicate_sync_key_error(key: &str) -> BilingualError {
+    BilingualError::new(
+        "protocol.duplicate_sync_entity_key",
+        format!("检测到重复的同步实体键：`{key}`"),
+        format!("Duplicate sync entity key detected: `{key}`"),
+    )
+}
+
+fn insert_unique_snapshot(
+    map: &mut BTreeMap<String, EntitySnapshot>,
+    key: String,
+    snapshot: EntitySnapshot,
+) -> Result<(), BilingualError> {
+    if map.contains_key(&key) {
+        return Err(duplicate_sync_key_error(&key));
+    }
+    map.insert(key, snapshot);
+    Ok(())
+}
+
 fn collect_project_snapshots(
     project: &SimMockProjectEnvelope,
     include_local_envs: bool,
-    include_bank: bool,
     skipped_local_envs: &mut BTreeSet<String>,
 ) -> Result<BTreeMap<String, EntitySnapshot>, BilingualError> {
     let mut map = BTreeMap::new();
+    let mut seen_env_slugs = BTreeSet::new();
 
     for dir in &project.directories {
-        map.insert(
+        insert_unique_snapshot(
+            &mut map,
             format!("dir:{dir}"),
             EntitySnapshot {
                 kind: SyncEntityKind::Directory,
                 hash: canonical_sha256(dir)?,
                 readonly_server_managed: false,
             },
-        );
+        )?;
     }
 
     for env in &project.environments {
+        let key = format!("env:{}", env.slug);
+        if !seen_env_slugs.insert(env.slug.clone()) {
+            return Err(duplicate_sync_key_error(&key));
+        }
         if !include_local_envs && env.scope == EnvironmentScope::Local {
             skipped_local_envs.insert(env.slug.clone());
             continue;
         }
-        map.insert(
-            format!("env:{}", env.slug),
+        insert_unique_snapshot(
+            &mut map,
+            key,
             EntitySnapshot {
                 kind: SyncEntityKind::Environment,
                 hash: environment_canonical_sha256(env)?,
                 readonly_server_managed: false,
             },
-        );
+        )?;
     }
 
-    if include_bank {
+    if !is_bank_empty(&project.bank) {
         let readonly_server_managed = project
             .bank
             .datasources
             .iter()
             .any(|ds| ds.managed_by_server);
-        map.insert(
+        insert_unique_snapshot(
+            &mut map,
             "bank:bank".to_string(),
             EntitySnapshot {
                 kind: SyncEntityKind::Bank,
                 hash: bank_canonical_sha256(&project.bank)?,
                 readonly_server_managed,
             },
-        );
+        )?;
     }
 
     for api in &project.apis {
@@ -261,47 +288,51 @@ fn collect_project_snapshots(
             api.method,
             api.path
         );
-        map.insert(
+        insert_unique_snapshot(
+            &mut map,
             key,
             EntitySnapshot {
                 kind: SyncEntityKind::Api,
                 hash: api_canonical_sha256(api)?,
                 readonly_server_managed: false,
             },
-        );
+        )?;
     }
 
     for scenario in &project.scenarios {
-        map.insert(
+        insert_unique_snapshot(
+            &mut map,
             format!("scenario:{}", scenario.id),
             EntitySnapshot {
                 kind: SyncEntityKind::Scenario,
                 hash: scenario_canonical_sha256(scenario)?,
                 readonly_server_managed: false,
             },
-        );
+        )?;
     }
 
     for plan in &project.load_plans {
-        map.insert(
+        insert_unique_snapshot(
+            &mut map,
             format!("load_plan:{}", plan.id),
             EntitySnapshot {
                 kind: SyncEntityKind::LoadPlan,
                 hash: load_plan_canonical_sha256(plan)?,
                 readonly_server_managed: false,
             },
-        );
+        )?;
     }
 
     for asset in &project.assets_manifest {
-        map.insert(
+        insert_unique_snapshot(
+            &mut map,
             format!("asset:{}", asset.asset_key),
             EntitySnapshot {
                 kind: SyncEntityKind::Asset,
                 hash: canonical_sha256(asset)?,
                 readonly_server_managed: false,
             },
-        );
+        )?;
     }
 
     Ok(map)
@@ -314,23 +345,47 @@ pub fn compute_project_sync_plan(
     remote: &SimMockProjectEnvelope,
     include_local_envs: bool,
 ) -> Result<SyncPlan, BilingualError> {
-    let mut skipped_local_envs = BTreeSet::new();
-    let include_bank = !is_bank_empty(&local.bank)
-        || !is_bank_empty(&remote.bank)
-        || base_hashes.contains_key("bank:bank");
+    let mut local_skipped_envs = BTreeSet::new();
+    let mut remote_skipped_envs = BTreeSet::new();
 
-    let local_map = collect_project_snapshots(
-        local,
-        include_local_envs,
-        include_bank,
-        &mut skipped_local_envs,
-    )?;
-    let remote_map = collect_project_snapshots(
-        remote,
-        include_local_envs,
-        include_bank,
-        &mut skipped_local_envs,
-    )?;
+    let local_map =
+        collect_project_snapshots(local, include_local_envs, &mut local_skipped_envs)?;
+    let remote_map =
+        collect_project_snapshots(remote, include_local_envs, &mut remote_skipped_envs)?;
+
+    if !include_local_envs {
+        for slug in &local_skipped_envs {
+            let env_key = format!("env:{slug}");
+            if remote_map.contains_key(&env_key) {
+                return Err(BilingualError::new(
+                    "protocol.env_scope_collision",
+                    format!(
+                        "环境 `{slug}` 在本地为 local 作用域而远端为 server 作用域，拒绝静默覆盖"
+                    ),
+                    format!(
+                        "Environment `{slug}` has local scope locally and server scope remotely; refusing silent overwrite"
+                    ),
+                ));
+            }
+        }
+        for slug in &remote_skipped_envs {
+            let env_key = format!("env:{slug}");
+            if local_map.contains_key(&env_key) {
+                return Err(BilingualError::new(
+                    "protocol.env_scope_collision",
+                    format!(
+                        "环境 `{slug}` 在本地为 server 作用域而远端为 local 作用域，拒绝静默覆盖"
+                    ),
+                    format!(
+                        "Environment `{slug}` has server scope locally and local scope remotely; refusing silent overwrite"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut skipped_local_envs = local_skipped_envs;
+    skipped_local_envs.extend(remote_skipped_envs);
 
     let mut all_keys: BTreeMap<String, SyncEntityKind> = BTreeMap::new();
     for (key, snap) in &local_map {
@@ -341,10 +396,7 @@ pub fn compute_project_sync_plan(
     }
     for key in base_hashes.keys() {
         if let Some(slug) = key.strip_prefix("env:") {
-            if !include_local_envs
-                && skipped_local_envs.contains(slug)
-                && !remote_map.contains_key(key)
-            {
+            if !include_local_envs && skipped_local_envs.contains(slug) {
                 continue;
             }
         }
@@ -802,5 +854,121 @@ mod tests {
             .expect("local-mock env item must be present");
         assert_eq!(local_env_push.status, SyncConflictStatus::LocalModified);
         assert_eq!(local_env_push.action, SyncAction::Push);
+    }
+
+    #[test]
+    fn initial_bank_sync_distinguishes_pull_push_and_both_empty_converged() {
+        let mut empty_project = base_envelope();
+        empty_project.directories.clear();
+        empty_project.environments.clear();
+        empty_project.apis.clear();
+        empty_project.scenarios.clear();
+        empty_project.load_plans.clear();
+        empty_project.assets_manifest.clear();
+        empty_project.bank = BankSpec::default();
+
+        let mut remote_with_preset = empty_project.clone();
+        remote_with_preset.bank = sample_bank(true);
+
+        // Initial pull: empty local, non-empty remote -> RemoteModified / Pull (never Conflict)
+        let pull_plan =
+            compute_project_sync_plan(&BTreeMap::new(), &empty_project, &remote_with_preset, false)
+                .expect("initial pull plan must succeed");
+        assert_eq!(pull_plan.conflict_count, 0);
+        assert_eq!(pull_plan.pull_count, 1);
+        let bank_pull = pull_plan
+            .items
+            .iter()
+            .find(|item| item.entity_key == "bank:bank")
+            .expect("bank item must exist");
+        assert_eq!(bank_pull.status, SyncConflictStatus::RemoteModified);
+        assert_eq!(bank_pull.action, SyncAction::Pull);
+        assert!(bank_pull.readonly_server_managed);
+        assert_eq!(bank_pull.local_hash, None);
+        assert!(bank_pull.remote_hash.is_some());
+
+        // Initial push: non-empty local, empty remote -> LocalModified / Push
+        let push_plan =
+            compute_project_sync_plan(&BTreeMap::new(), &remote_with_preset, &empty_project, false)
+                .expect("initial push plan must succeed");
+        assert_eq!(push_plan.conflict_count, 0);
+        assert_eq!(push_plan.push_count, 1);
+        let bank_push = push_plan
+            .items
+            .iter()
+            .find(|item| item.entity_key == "bank:bank")
+            .expect("bank item must exist");
+        assert_eq!(bank_push.status, SyncConflictStatus::LocalModified);
+        assert_eq!(bank_push.action, SyncAction::Push);
+        assert!(bank_push.readonly_server_managed);
+        assert!(bank_push.local_hash.is_some());
+        assert_eq!(bank_push.remote_hash, None);
+
+        // Both sides emptied after base had bank -> Converged / UpdateBase
+        let mut base_with_bank = BTreeMap::new();
+        base_with_bank.insert(
+            "bank:bank".to_string(),
+            bank_canonical_sha256(&remote_with_preset.bank).unwrap(),
+        );
+        let converged_plan =
+            compute_project_sync_plan(&base_with_bank, &empty_project, &empty_project, false)
+                .expect("both empty after base bank must converge");
+        assert_eq!(converged_plan.converged_count, 1);
+        let bank_converged = converged_plan
+            .items
+            .iter()
+            .find(|item| item.entity_key == "bank:bank")
+            .expect("bank item must exist");
+        assert_eq!(bank_converged.status, SyncConflictStatus::Converged);
+        assert_eq!(bank_converged.action, SyncAction::UpdateBase);
+        assert_eq!(bank_converged.local_hash, None);
+        assert_eq!(bank_converged.remote_hash, None);
+    }
+
+    #[test]
+    fn compute_project_sync_plan_rejects_duplicate_keys_and_cross_scope_env_slugs() {
+        let base = base_envelope();
+
+        let mut dup_api_local = base.clone();
+        dup_api_local
+            .apis
+            .push(sample_api("GET", "/unchanged", "Duplicate GET /unchanged"));
+        let dup_api_err =
+            compute_project_sync_plan(&BTreeMap::new(), &dup_api_local, &base, false)
+                .expect_err("duplicate API sync key must be rejected");
+        assert_eq!(dup_api_err.code, "protocol.duplicate_sync_entity_key");
+        assert!(dup_api_err.en.contains("api:http:GET:/unchanged"));
+
+        let mut dup_dir_local = base.clone();
+        dup_dir_local.directories.push("/orders".to_string());
+        let dup_dir_err =
+            compute_project_sync_plan(&BTreeMap::new(), &dup_dir_local, &base, false)
+                .expect_err("duplicate directory key must be rejected");
+        assert_eq!(dup_dir_err.code, "protocol.duplicate_sync_entity_key");
+        assert!(dup_dir_err.en.contains("dir:/orders"));
+
+        let mut dup_env_local = base.clone();
+        dup_env_local.environments.push(sample_env(
+            "local-mock",
+            EnvironmentScope::Local,
+            "http://127.0.0.1:9001",
+        ));
+        let dup_env_err =
+            compute_project_sync_plan(&BTreeMap::new(), &dup_env_local, &base, false)
+                .expect_err("duplicate local env slug must be rejected");
+        assert_eq!(dup_env_err.code, "protocol.duplicate_sync_entity_key");
+        assert!(dup_env_err.en.contains("env:local-mock"));
+
+        let mut cross_scope_remote = base.clone();
+        cross_scope_remote.environments[0].scope = EnvironmentScope::Server;
+        let scope_err = compute_project_sync_plan(
+            &BTreeMap::new(),
+            &base,
+            &cross_scope_remote,
+            false,
+        )
+        .expect_err("cross-scope local vs server env slug must be rejected");
+        assert_eq!(scope_err.code, "protocol.env_scope_collision");
+        assert!(scope_err.en.contains("local-mock"));
     }
 }

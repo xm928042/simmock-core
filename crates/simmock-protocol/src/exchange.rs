@@ -152,7 +152,7 @@ pub fn import_native_json(raw: &str) -> Result<ImportReport, BilingualError> {
         ));
     }
 
-    if trimmed.contains("<jmeterTestPlan") {
+    if trimmed.starts_with('<') && trimmed.contains("<jmeterTestPlan") {
         return Err(unsupported_jmx_error());
     }
 
@@ -246,13 +246,11 @@ pub fn is_secret_variable_name(name: &str) -> bool {
         .any(|seg| matches!(seg, "pwd" | "auth" | "pass"))
 }
 
-/// Normalizes an arbitrary display name into a lowercase ASCII slug.
-#[must_use]
-pub fn sanitize_slug(raw: &str, fallback: &str) -> String {
-    let mut slug = String::with_capacity(raw.len());
+fn normalize_slug_chars(input: &str) -> String {
+    let mut slug = String::with_capacity(input.len());
     let mut prev_dash = false;
 
-    for ch in raw.chars() {
+    for ch in input.chars() {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
             prev_dash = false;
@@ -265,15 +263,26 @@ pub fn sanitize_slug(raw: &str, fallback: &str) -> String {
     while slug.ends_with('-') {
         slug.pop();
     }
+    slug
+}
 
-    if slug.is_empty() {
-        if fallback.is_empty() {
-            "project".to_string()
-        } else {
-            fallback.to_string()
-        }
+/// Normalizes an arbitrary display name into a non-empty lowercase ASCII slug.
+///
+/// When `raw` yields no ASCII alphanumeric characters, `fallback` is normalized
+/// through the same rules (defaulting to `"project"` if `fallback` also yields
+/// an empty slug).
+#[must_use]
+pub fn sanitize_slug(raw: &str, fallback: &str) -> String {
+    let slug = normalize_slug_chars(raw);
+    if !slug.is_empty() {
+        return slug;
+    }
+
+    let normalized_fallback = normalize_slug_chars(fallback);
+    if normalized_fallback.is_empty() {
+        "project".to_string()
     } else {
-        slug
+        normalized_fallback
     }
 }
 
@@ -545,9 +554,27 @@ mod tests {
         assert_eq!(sanitize_slug("Checkout Core!", "project"), "checkout-core");
         assert_eq!(sanitize_slug("  Hello__World  ", "project"), "hello-world");
         assert_eq!(sanitize_slug("---", "fallback-slug"), "fallback-slug");
+        assert_eq!(
+            sanitize_slug("---", "  Fallback Slug! "),
+            "fallback-slug"
+        );
+        assert_eq!(sanitize_slug("---", "---"), "project");
 
         let ts = current_rfc3339();
         assert!(ts.ends_with('Z'));
         assert!(chrono::DateTime::parse_from_rfc3339(&ts).is_ok());
+    }
+
+    #[test]
+    fn native_import_allows_valid_json_containing_jmeter_tag_in_body() {
+        let mut project = sample_project();
+        project.project.description = "Mentions <jmeterTestPlan in docs".to_string();
+        project.apis[0].examples[0].response_body =
+            r#"{"note":"<jmeterTestPlan>sample</jmeterTestPlan>"}"#.to_string();
+
+        let exported = export_native_json(&project, true).expect("export must succeed");
+        let report = import_native_json(&exported)
+            .expect("valid JSON with <jmeterTestPlan inside payload must import cleanly");
+        assert_eq!(report.project, project);
     }
 }
