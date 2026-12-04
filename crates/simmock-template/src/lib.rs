@@ -1,18 +1,22 @@
 //! Sandboxed template evaluation and JSON AST directives for SimMock.
 
+pub mod ast;
 pub mod budget;
 pub mod catalog;
+pub mod engine;
 pub mod error;
 pub mod functions;
 pub mod http;
 pub mod outbound;
 pub mod sandbox;
 
+pub use ast::{evaluate_json_ast, evaluate_string_with_budget, evaluate_text_with_budget};
 pub use budget::{
     RenderBudget, DEFAULT_MAX_DEPTH, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_REPEAT_ITEMS,
     DEFAULT_TIMEOUT_MS,
 };
 pub use catalog::{builtin_function_catalog, find_builtin_function_doc, BuiltinFunctionDoc};
+pub use engine::TemplateEngine;
 pub use error::{
     encode_jinja_error, extract_bilingual_error, BilingualError, BILINGUAL_ERR_PREFIX,
 };
