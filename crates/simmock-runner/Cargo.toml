@@ -34,3 +34,7 @@ thiserror = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 base64 = { workspace = true }
+percent-encoding = { workspace = true }
+protox = { workspace = true }
+prost = { workspace = true }
+prost-reflect = { workspace = true }

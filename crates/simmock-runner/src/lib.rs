@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod graphql;
+pub mod grpc;
 pub mod http_client;
 pub mod secrets;
 pub mod sse;
@@ -11,6 +12,10 @@ pub mod worker;
 pub use graphql::{
     GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GraphQlSchemaSummary,
     GraphQlTypeSummary,
+};
+pub use grpc::{
+    decode_grpc_frames, encode_grpc_frame, grpc_status_code, grpc_status_name,
+    DynamicProtoRegistry, GrpcClient, GrpcClientRequest, GrpcClientResponse,
 };
 pub use http_client::{
     default_rustls_client_config, HttpTimingBreakdown, RunnerHttpClient, RunnerHttpRequest,
