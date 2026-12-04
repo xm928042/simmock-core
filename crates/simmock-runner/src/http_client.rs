@@ -686,7 +686,7 @@ async fn read_hyper_response_body(
     Ok(body)
 }
 
-fn collect_headers(map: &HeaderMap) -> BTreeMap<String, String> {
+pub(crate) fn collect_headers(map: &HeaderMap) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (name, value) in map {
         let key = name.as_str().to_ascii_lowercase();

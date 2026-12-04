@@ -31,3 +31,6 @@ rustls = { workspace = true }
 webpki-roots = { workspace = true }
 url = { workspace = true }
 thiserror = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+base64 = { workspace = true }

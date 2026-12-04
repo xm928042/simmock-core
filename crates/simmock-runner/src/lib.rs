@@ -5,6 +5,7 @@ pub mod graphql;
 pub mod http_client;
 pub mod secrets;
 pub mod sse;
+pub mod websocket;
 pub mod worker;
 
 pub use graphql::{
@@ -21,6 +22,7 @@ pub use sse::{
     SseClient, SseClientRequest, SseEventParser, SseReceivedEvent, SseStreamResult,
     DEFAULT_SSE_MAX_EVENTS, DEFAULT_SSE_TIMEOUT_MS,
 };
+pub use websocket::{WsClient, WsClientRequest, WsSessionResult, DEFAULT_WS_TIMEOUT_MS};
 pub use worker::{FinalWorkerReport, LoadWorker, MetricsTick, ScenarioPhase, WorkSlice};
 
 /// Returns the crate identifier for diagnostic smoke checks.
