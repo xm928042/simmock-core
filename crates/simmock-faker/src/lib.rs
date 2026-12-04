@@ -2,7 +2,9 @@
 
 pub mod catalog;
 pub mod cn;
+pub mod datasets;
 pub mod error;
+pub mod generic;
 pub mod locales;
 pub mod types;
 
@@ -10,6 +12,7 @@ pub use catalog::{find_method_doc, method_catalog, FakerMethodDoc};
 pub use cn::{
     bank_card_cn, id_card_cn, mobile, plate_cn, uscc, verify_id_card_cn, verify_luhn, verify_uscc,
 };
+pub use datasets::{dataset_for_locale, dataset_or_fallback, LocaleDataset};
 pub use error::FakerError;
 pub use locales::{
     by_short, resolve_locale, FakerLocale, LocaleResolution, DEFAULT_LOCALE_CODE,
