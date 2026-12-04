@@ -2,11 +2,23 @@
 
 pub mod canonical;
 pub mod codegen;
+pub mod exchange;
 pub mod model;
+pub mod sync;
 pub mod validate;
 
 pub use canonical::{canonical_sha256, project_canonical_sha256};
 pub use codegen::{render_project_schema_json, render_typescript_contracts};
+pub use exchange::{
+    compute_stats, current_rfc3339, export_native_json, import_native_json,
+    is_secret_variable_name, sanitize_slug, unsupported_jmx_error, ImportDiagnostic, ImportFormat,
+    ImportOptions, ImportReport, ImportStats, ImportWarningSeverity, SkippedScriptReport,
+};
+pub use sync::{
+    api_canonical_sha256, bank_canonical_sha256, classify_three_way, compute_project_sync_plan,
+    environment_canonical_sha256, load_plan_canonical_sha256, scenario_canonical_sha256, SyncAction,
+    SyncConflictStatus, SyncEntityKind, SyncItemDiff, SyncPlan,
+};
 
 pub use model::{
     ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry, BankOperationSpec, BankOperationType,
