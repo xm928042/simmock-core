@@ -253,16 +253,23 @@ impl RunnerHttpClient {
         req: RunnerHttpRequest,
         hop_count: u32,
     ) -> Result<RunnerHttpResponse, BilingualError> {
-        let initial_url = Url::parse(&req.url).map_err(|e| {
-            error::invalid_url(
-                format!("无法解析 URL `{}`: {e}", req.url),
-                format!("failed to parse URL `{}`: {e}", req.url),
-            )
-        })?;
-        ensure_http_scheme(&initial_url)?;
-
+        let _ = parse_and_validate_http_url(&req.url)?;
         let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_HTTP_TIMEOUT_MS);
-        let fut = self.execute_inner(req, initial_url, hop_count);
+        let max_response_bytes = req.max_response_bytes;
+        let fut = async move {
+            let mut opened = self.open_streaming_response(req, hop_count).await?;
+            let body =
+                read_hyper_response_body(opened.body, max_response_bytes, &mut opened.timings)
+                    .await?;
+            opened.timings.total_ms = opened.start_instant.elapsed().as_secs_f64() * 1000.0;
+            Ok(RunnerHttpResponse {
+                status: opened.status,
+                final_url: opened.final_url,
+                headers: opened.headers,
+                body,
+                timings: opened.timings,
+            })
+        };
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
             Ok(result) => result,
@@ -273,14 +280,17 @@ impl RunnerHttpClient {
         }
     }
 
-    async fn execute_inner(
+    /// Validates `OutboundPolicy`, performs DNS/TCP/TLS/redirect handshakes, and returns
+    /// the open HTTP response head and streaming [`hyper::body::Incoming`] body without
+    /// buffering the full payload.
+    pub(crate) async fn open_streaming_response(
         &self,
         req: RunnerHttpRequest,
-        initial_url: Url,
         hop_count: u32,
-    ) -> Result<RunnerHttpResponse, BilingualError> {
+    ) -> Result<OpenedHttpResponse, BilingualError> {
         let total_start = Instant::now();
         let mut timings = HttpTimingBreakdown::default();
+        let initial_url = parse_and_validate_http_url(&req.url)?;
 
         let method_str = req.method.trim().to_ascii_uppercase();
         let mut current_method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
@@ -326,7 +336,7 @@ impl RunnerHttpClient {
             })?;
             timings.tcp_ms += tcp_start.elapsed().as_secs_f64() * 1000.0;
 
-            let (status, resp_headers, resp_body) = if current_url.scheme() == "https" {
+            let response = if current_url.scheme() == "https" {
                 let tls_start = Instant::now();
                 let server_name =
                     ServerName::try_from(unbracket_host(host_str).to_owned()).map_err(|e| {
@@ -346,40 +356,40 @@ impl RunnerHttpClient {
 
                 let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                 if is_h2 {
-                    send_over_http2(
+                    send_head_over_http2(
                         tls_stream,
                         &current_method,
                         &current_url,
                         &current_headers,
                         current_body.as_deref(),
-                        req.max_response_bytes,
                         &mut timings,
                     )
                     .await?
                 } else {
-                    send_over_http1(
+                    send_head_over_http1(
                         tls_stream,
                         &current_method,
                         &current_url,
                         &current_headers,
                         current_body.as_deref(),
-                        req.max_response_bytes,
                         &mut timings,
                     )
                     .await?
                 }
             } else {
-                send_over_http1(
+                send_head_over_http1(
                     tcp_stream,
                     &current_method,
                     &current_url,
                     &current_headers,
                     current_body.as_deref(),
-                    req.max_response_bytes,
                     &mut timings,
                 )
                 .await?
             };
+
+            let status = response.status().as_u16();
+            let resp_headers = collect_headers(response.headers());
 
             if req.follow_redirects && is_redirect_status(status) {
                 if let Some(location) = resp_headers.get("location") {
@@ -414,16 +424,37 @@ impl RunnerHttpClient {
                 }
             }
 
-            timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
-            return Ok(RunnerHttpResponse {
+            return Ok(OpenedHttpResponse {
                 status,
                 final_url: current_url.to_string(),
                 headers: resp_headers,
-                body: resp_body,
+                body: response.into_body(),
                 timings,
+                start_instant: total_start,
             });
         }
     }
+}
+
+/// Open HTTP response head + streaming body returned by [`RunnerHttpClient::open_streaming_response`].
+pub(crate) struct OpenedHttpResponse {
+    pub status: u16,
+    pub final_url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: hyper::body::Incoming,
+    pub timings: HttpTimingBreakdown,
+    pub start_instant: Instant,
+}
+
+fn parse_and_validate_http_url(raw: &str) -> Result<Url, BilingualError> {
+    let parsed = Url::parse(raw).map_err(|e| {
+        error::invalid_url(
+            format!("无法解析 URL `{raw}`: {e}"),
+            format!("failed to parse URL `{raw}`: {e}"),
+        )
+    })?;
+    ensure_http_scheme(&parsed)?;
+    Ok(parsed)
 }
 
 fn ensure_http_scheme(url: &Url) -> Result<(), BilingualError> {
@@ -479,15 +510,14 @@ async fn resolve_socket_addrs(
     }
 }
 
-async fn send_over_http1<IO>(
+async fn send_head_over_http1<IO>(
     stream: IO,
     method: &Method,
     url: &Url,
     headers: &BTreeMap<String, String>,
     body: Option<&[u8]>,
-    max_response_bytes: usize,
     timings: &mut HttpTimingBreakdown,
-) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), BilingualError>
+) -> Result<http::Response<hyper::body::Incoming>, BilingualError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -514,18 +544,17 @@ where
     })?;
     timings.ttfb_ms += ttfb_start.elapsed().as_secs_f64() * 1000.0;
 
-    read_hyper_response(response, max_response_bytes, timings).await
+    Ok(response)
 }
 
-async fn send_over_http2<IO>(
+async fn send_head_over_http2<IO>(
     stream: IO,
     method: &Method,
     url: &Url,
     headers: &BTreeMap<String, String>,
     body: Option<&[u8]>,
-    max_response_bytes: usize,
     timings: &mut HttpTimingBreakdown,
-) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), BilingualError>
+) -> Result<http::Response<hyper::body::Incoming>, BilingualError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -552,7 +581,7 @@ where
     })?;
     timings.ttfb_ms += ttfb_start.elapsed().as_secs_f64() * 1000.0;
 
-    read_hyper_response(response, max_response_bytes, timings).await
+    Ok(response)
 }
 
 fn build_hyper_request(
@@ -623,15 +652,11 @@ fn build_hyper_request(
     })
 }
 
-async fn read_hyper_response(
-    response: http::Response<hyper::body::Incoming>,
+async fn read_hyper_response_body(
+    mut incoming: hyper::body::Incoming,
     max_response_bytes: usize,
     timings: &mut HttpTimingBreakdown,
-) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), BilingualError> {
-    let status = response.status().as_u16();
-    let headers = collect_headers(response.headers());
-    let mut incoming = response.into_body();
-
+) -> Result<Vec<u8>, BilingualError> {
     if let Some(exact) = HttpBody::size_hint(&incoming).exact() {
         if exact > max_response_bytes as u64 {
             let observed = usize::try_from(exact).unwrap_or(usize::MAX);
@@ -658,7 +683,7 @@ async fn read_hyper_response(
     }
     timings.download_ms += download_start.elapsed().as_secs_f64() * 1000.0;
 
-    Ok((status, headers, body))
+    Ok(body)
 }
 
 fn collect_headers(map: &HeaderMap) -> BTreeMap<String, String> {

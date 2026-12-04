@@ -1,16 +1,26 @@
 //! Multi-protocol execution engine, scenario runner, and load-test core for SimMock.
 
 pub mod error;
+pub mod graphql;
 pub mod http_client;
 pub mod secrets;
+pub mod sse;
 pub mod worker;
 
+pub use graphql::{
+    GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GraphQlSchemaSummary,
+    GraphQlTypeSummary,
+};
 pub use http_client::{
     default_rustls_client_config, HttpTimingBreakdown, RunnerHttpClient, RunnerHttpRequest,
     RunnerHttpResponse, RunnerHttpTransport, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS,
     DEFAULT_MAX_RESPONSE_BYTES,
 };
 pub use secrets::SecretProvider;
+pub use sse::{
+    SseClient, SseClientRequest, SseEventParser, SseReceivedEvent, SseStreamResult,
+    DEFAULT_SSE_MAX_EVENTS, DEFAULT_SSE_TIMEOUT_MS,
+};
 pub use worker::{FinalWorkerReport, LoadWorker, MetricsTick, ScenarioPhase, WorkSlice};
 
 /// Returns the crate identifier for diagnostic smoke checks.
