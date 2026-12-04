@@ -1,0 +1,17 @@
+//! Locale-aware synthetic data generators for SimMock.
+
+/// Returns the crate identifier for diagnostic smoke checks.
+#[must_use]
+pub const fn crate_name() -> &'static str {
+    "simmock-faker"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crate_name;
+
+    #[test]
+    fn exposes_crate_name() {
+        assert_eq!(crate_name(), "simmock-faker");
+    }
+}

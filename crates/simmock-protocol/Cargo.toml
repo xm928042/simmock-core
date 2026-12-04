@@ -1,0 +1,15 @@
+[package]
+name = "simmock-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Canonical project contract models, schemas, and format converters for SimMock."
+
+[lints]
+workspace = true
+
+[dependencies]
+simmock-template = { workspace = true }
+simmock-matcher = { workspace = true }

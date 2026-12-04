@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target
+target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
+
+# Local agent / planning artifacts
+.superpowers/
+
+# Local environment & logs
+.env
+*.log

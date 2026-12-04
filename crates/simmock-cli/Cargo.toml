@@ -1,0 +1,20 @@
+[package]
+name = "simmock-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Command-line interface and isolated load-test worker for SimMock."
+
+[[bin]]
+name = "simmock-cli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+simmock-runner = { workspace = true }
+simmock-protocol = { workspace = true }
+clap = { workspace = true }

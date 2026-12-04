@@ -1,0 +1,14 @@
+[package]
+name = "simmock-matcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Multi-protocol request matching, templatization, and schema diffing for SimMock."
+
+[lints]
+workspace = true
+
+[dependencies]
+simmock-template = { workspace = true }

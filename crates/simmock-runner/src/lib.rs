@@ -1,0 +1,37 @@
+//! Multi-protocol execution engine, scenario runner, and load-test core for SimMock.
+
+/// Returns the crate identifier for diagnostic smoke checks.
+#[must_use]
+pub const fn crate_name() -> &'static str {
+    "simmock-runner"
+}
+
+/// Verifies upstream dependency linkage across the core DAG.
+#[must_use]
+pub const fn upstream_crates() -> (&'static str, &'static str, &'static str, &'static str) {
+    (
+        simmock_faker::crate_name(),
+        simmock_template::crate_name(),
+        simmock_matcher::crate_name(),
+        simmock_protocol::crate_name(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{crate_name, upstream_crates};
+
+    #[test]
+    fn links_all_upstream_core_crates() {
+        assert_eq!(crate_name(), "simmock-runner");
+        assert_eq!(
+            upstream_crates(),
+            (
+                "simmock-faker",
+                "simmock-template",
+                "simmock-matcher",
+                "simmock-protocol"
+            )
+        );
+    }
+}

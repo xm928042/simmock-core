@@ -1,0 +1,14 @@
+[package]
+name = "simmock-template"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Sandboxed template evaluation and JSON AST directives for SimMock."
+
+[lints]
+workspace = true
+
+[dependencies]
+simmock-faker = { workspace = true }

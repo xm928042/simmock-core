@@ -1,0 +1,17 @@
+[package]
+name = "simmock-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Multi-protocol execution engine, scenario runner, and load-test core for SimMock."
+
+[lints]
+workspace = true
+
+[dependencies]
+simmock-faker = { workspace = true }
+simmock-template = { workspace = true }
+simmock-matcher = { workspace = true }
+simmock-protocol = { workspace = true }
