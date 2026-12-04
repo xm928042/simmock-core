@@ -107,6 +107,13 @@ pub fn compile_parameterized_sql(
         SqlDialect::Mysql | SqlDialect::Sqlite => Vec::with_capacity(explicit_params.len()),
     };
     let mut explicit_idx: usize = 0;
+    let mut seen_pg_explicit = if dialect == SqlDialect::Postgres {
+        vec![false; explicit_params.len()]
+    } else {
+        Vec::new()
+    };
+    let mut primary_mysql_markers: Vec<MysqlMarkerSpan> = Vec::new();
+    let mut primary_mysql_semicolons: Vec<usize> = Vec::new();
     let mut idx: usize = 0;
 
     while idx < len {
@@ -144,8 +151,19 @@ pub fn compile_parameterized_sql(
             continue;
         }
 
-        // 3. Block comment `/* ... */` (nested for Postgres, non-nested for MySQL/SQLite).
+        // 3. Block comment `/* ... */` (rejects MySQL `/*!` and MariaDB `/*M!` / `/*m!`;
+        // nested for Postgres, non-nested for MySQL/SQLite).
         if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            let is_mysql_exec = idx + 2 < len && bytes[idx + 2] == b'!';
+            let is_mariadb_exec = idx + 3 < len
+                && matches!(bytes[idx + 2], b'M' | b'm')
+                && bytes[idx + 3] == b'!';
+            if is_mysql_exec || is_mariadb_exec {
+                return Err(error::sql_compile_failed(
+                    "出于安全限制，不支持 MySQL/MariaDB 可执行条件注释 `/*! ... */` 或 `/*M! ... */`",
+                    "MySQL/MariaDB executable conditional comments `/*! ... */` or `/*M! ... */` are forbidden for safety",
+                ));
+            }
             let start = idx;
             let nested = dialect == SqlDialect::Postgres;
             idx += 2;
@@ -176,7 +194,7 @@ pub fn compile_parameterized_sql(
             && matches!(byte, b'E' | b'e')
             && idx + 1 < len
             && bytes[idx + 1] == b'\''
-            && !is_preceded_by_ident(sql_template, idx)
+            && !is_preceded_by_ident(sql_template, idx, dialect)
         {
             let start = idx;
             idx += 2;
@@ -257,15 +275,33 @@ pub fn compile_parameterized_sql(
             continue;
         }
 
-        // 9. `$` handling: `$${...}` escape, `${...}` expression, PG `$tag$...$tag$`, PG `$N`.
+        // 9. `$` handling: PG `$$...$$` literal, `$${...}` escape, `${...}` expr, PG `$tag$...$tag$`, PG `$N`.
         if byte == b'$' {
             let mut run_end = idx + 1;
             while run_end < len && bytes[run_end] == b'$' {
                 run_end += 1;
             }
+            let dollar_count = run_end - idx;
 
             if run_end < len && bytes[run_end] == b'{' {
-                let dollar_count = run_end - idx;
+                // In PostgreSQL, `$$...$$` starting with `{` (e.g. `$${"a": 1}$$::jsonb`) is a
+                // genuine dollar-quoted literal when a matching closing `$$` exists and is not
+                // immediately followed by `{` (which distinguishes it from paired `$${a}, $${b}` escapes).
+                if dialect == SqlDialect::Postgres
+                    && dollar_count == 2
+                    && !is_preceded_by_ident(sql_template, idx, dialect)
+                {
+                    let content_start = idx + 2;
+                    if let Some(rel_end) = sql_template[content_start..].find("$$") {
+                        let after_close = content_start + rel_end + 2;
+                        if bytes.get(after_close) != Some(&b'{') {
+                            out_sql.push_str(&sql_template[idx..after_close]);
+                            idx = after_close;
+                            continue;
+                        }
+                    }
+                }
+
                 for _ in 0..(dollar_count / 2) {
                     out_sql.push('$');
                 }
@@ -276,6 +312,13 @@ pub fn compile_parameterized_sql(
                             "SQL 模板中的 `${}` 表达式不能为空",
                             "empty `${}` expression in SQL template",
                         ));
+                    }
+                    if dialect == SqlDialect::Mysql {
+                        primary_mysql_markers.push(MysqlMarkerSpan {
+                            kind: MysqlMarkerKind::Expr,
+                            start: idx,
+                            end: next_idx,
+                        });
                     }
                     let placeholder = &sql_template[run_end - 1..next_idx];
                     let rendered = engine
@@ -303,13 +346,21 @@ pub fn compile_parameterized_sql(
                     }
                     idx = next_idx;
                 } else {
+                    if dialect == SqlDialect::Mysql {
+                        primary_mysql_markers.push(MysqlMarkerSpan {
+                            kind: MysqlMarkerKind::EscapedDollarBrace,
+                            start: idx,
+                            end: run_end + 1,
+                        });
+                    }
                     out_sql.push('{');
                     idx = run_end + 1;
                 }
                 continue;
             }
 
-            if dialect == SqlDialect::Postgres && !is_preceded_by_ident(sql_template, idx) {
+            if dialect == SqlDialect::Postgres && !is_preceded_by_ident(sql_template, idx, dialect)
+            {
                 if let Some(delimiter) = parse_dollar_quote_delimiter(&sql_template[idx..]) {
                     let content_start = idx + delimiter.len();
                     let Some(rel_end) = sql_template[content_start..].find(delimiter) else {
@@ -331,11 +382,11 @@ pub fn compile_parameterized_sql(
                         digit_end += 1;
                     }
                     let digits = &sql_template[digit_start..digit_end];
-                    let valid = digits
+                    let Some(param_num) = digits
                         .parse::<usize>()
                         .ok()
-                        .is_some_and(|n| n >= 1 && n <= explicit_params.len());
-                    if !valid {
+                        .filter(|&n| n >= 1 && n <= explicit_params.len())
+                    else {
                         return Err(error::sql_compile_failed(
                             format!(
                                 "PostgreSQL 静态占位符 `${digits}` 超出显式参数范围（共 {} 个显式参数）",
@@ -346,7 +397,8 @@ pub fn compile_parameterized_sql(
                                 explicit_params.len()
                             ),
                         ));
-                    }
+                    };
+                    seen_pg_explicit[param_num - 1] = true;
                     out_sql.push_str(&sql_template[idx..digit_end]);
                     idx = digit_end;
                     continue;
@@ -372,11 +424,23 @@ pub fn compile_parameterized_sql(
                     ),
                 ));
             };
+            if dialect == SqlDialect::Mysql {
+                primary_mysql_markers.push(MysqlMarkerSpan {
+                    kind: MysqlMarkerKind::Question,
+                    start: idx,
+                    end: idx + 1,
+                });
+            }
             explicit_idx += 1;
             params.push(SqlBindValue::from_json(explicit_val.clone()));
             out_sql.push('?');
             idx += 1;
             continue;
+        }
+
+        // Track unquoted semicolons for MySQL multi-mode lexical consistency check.
+        if dialect == SqlDialect::Mysql && byte == b';' {
+            primary_mysql_semicolons.push(idx);
         }
 
         // 11. Preserve any other character verbatim (UTF-8 safe).
@@ -404,6 +468,30 @@ pub fn compile_parameterized_sql(
         ));
     }
 
+    if dialect == SqlDialect::Postgres {
+        if let Some(missing_idx) = seen_pg_explicit.iter().position(|seen| !*seen) {
+            let missing_slot = missing_idx + 1;
+            return Err(error::sql_compile_failed(
+                format!(
+                    "显式参数 `${missing_slot}` 未在 PostgreSQL SQL 模板中被引用（共提供 {} 个显式参数）",
+                    explicit_params.len()
+                ),
+                format!(
+                    "explicit parameter `${missing_slot}` is not referenced in PostgreSQL SQL template ({} explicit parameter(s) provided)",
+                    explicit_params.len()
+                ),
+            ));
+        }
+    }
+
+    if dialect == SqlDialect::Mysql && sql_template.contains('\\') {
+        verify_mysql_mode_consistency(
+            sql_template,
+            &primary_mysql_markers,
+            &primary_mysql_semicolons,
+        )?;
+    }
+
     Ok(CompiledSqlQuery {
         dialect,
         sql: out_sql,
@@ -411,11 +499,218 @@ pub fn compile_parameterized_sql(
     })
 }
 
-fn is_preceded_by_ident(sql: &str, idx: usize) -> bool {
-    sql[..idx]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MysqlMarkerKind {
+    Expr,
+    EscapedDollarBrace,
+    Question,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MysqlMarkerSpan {
+    kind: MysqlMarkerKind,
+    start: usize,
+    end: usize,
+}
+
+struct MysqlModeScan {
+    lex_clean: bool,
+    markers: Vec<MysqlMarkerSpan>,
+    semicolons: Vec<usize>,
+}
+
+/// Ensures MySQL backslash-escaped quotes cannot silently alter template/placeholder/statement
+/// boundaries under `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` server `sql_mode` settings.
+fn verify_mysql_mode_consistency(
+    sql_template: &str,
+    primary_markers: &[MysqlMarkerSpan],
+    primary_semicolons: &[usize],
+) -> Result<(), BilingualError> {
+    for (mode_name, single_backslash, double_backslash) in [
+        ("NO_BACKSLASH_ESCAPES", false, false),
+        ("ANSI_QUOTES", true, false),
+    ] {
+        let alt = scan_mysql_mode_markers(sql_template, single_backslash, double_backslash);
+        let diverges_cleanly = alt.lex_clean && alt.markers.as_slice() != primary_markers;
+        let exposes_hidden_marker = alt
+            .markers
+            .iter()
+            .any(|marker| !primary_markers.contains(marker));
+        let exposes_hidden_semicolon = alt
+            .semicolons
+            .iter()
+            .any(|pos| !primary_semicolons.contains(pos));
+
+        if diverges_cleanly || exposes_hidden_marker || exposes_hidden_semicolon {
+            return Err(error::sql_compile_failed(
+                format!(
+                    "MySQL 反斜杠转义引号在 `{mode_name}` 模式下会产生歧义占位符或语句边界，请改用双写引号（'' / \"\"）"
+                ),
+                format!(
+                    "MySQL backslash-escaped quote causes ambiguous placeholder or statement boundaries under `{mode_name}`; use doubled quotes ('' / \"\") instead"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn scan_mysql_mode_markers(
+    sql: &str,
+    single_backslash: bool,
+    double_backslash: bool,
+) -> MysqlModeScan {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut markers = Vec::new();
+    let mut semicolons = Vec::new();
+    let mut idx = 0usize;
+    let mut lex_clean = true;
+
+    while idx < len {
+        let byte = bytes[idx];
+
+        if byte == b'-'
+            && idx + 1 < len
+            && bytes[idx + 1] == b'-'
+            && (idx + 2 == len
+                || bytes[idx + 2].is_ascii_whitespace()
+                || bytes[idx + 2].is_ascii_control())
+        {
+            idx += 2;
+            while idx < len && !matches!(bytes[idx], b'\n' | b'\r') {
+                idx += 1;
+            }
+            continue;
+        }
+
+        if byte == b'#' {
+            idx += 1;
+            while idx < len && !matches!(bytes[idx], b'\n' | b'\r') {
+                idx += 1;
+            }
+            continue;
+        }
+
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            idx += 2;
+            let mut closed = false;
+            while idx < len {
+                if bytes[idx] == b'*' && idx + 1 < len && bytes[idx + 1] == b'/' {
+                    idx += 2;
+                    closed = true;
+                    break;
+                }
+                idx += 1;
+            }
+            if !closed {
+                lex_clean = false;
+                break;
+            }
+            continue;
+        }
+
+        if byte == b'\'' {
+            idx += 1;
+            if !scan_quoted_literal(sql, &mut idx, b'\'', single_backslash) {
+                lex_clean = false;
+                break;
+            }
+            continue;
+        }
+
+        if byte == b'"' {
+            idx += 1;
+            if !scan_quoted_literal(sql, &mut idx, b'"', double_backslash) {
+                lex_clean = false;
+                break;
+            }
+            continue;
+        }
+
+        if byte == b'`' {
+            idx += 1;
+            if !scan_quoted_literal(sql, &mut idx, b'`', false) {
+                lex_clean = false;
+                break;
+            }
+            continue;
+        }
+
+        if byte == b'$' {
+            let mut run_end = idx + 1;
+            while run_end < len && bytes[run_end] == b'$' {
+                run_end += 1;
+            }
+            if run_end < len && bytes[run_end] == b'{' {
+                let dollar_count = run_end - idx;
+                if dollar_count % 2 == 1 {
+                    match scan_balanced_expr(sql, run_end) {
+                        Ok((_, next_idx)) => {
+                            markers.push(MysqlMarkerSpan {
+                                kind: MysqlMarkerKind::Expr,
+                                start: idx,
+                                end: next_idx,
+                            });
+                            idx = next_idx;
+                        }
+                        Err(_) => {
+                            markers.push(MysqlMarkerSpan {
+                                kind: MysqlMarkerKind::Expr,
+                                start: idx,
+                                end: len,
+                            });
+                            lex_clean = false;
+                            break;
+                        }
+                    }
+                } else {
+                    markers.push(MysqlMarkerSpan {
+                        kind: MysqlMarkerKind::EscapedDollarBrace,
+                        start: idx,
+                        end: run_end + 1,
+                    });
+                    idx = run_end + 1;
+                }
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if byte == b'?' {
+            markers.push(MysqlMarkerSpan {
+                kind: MysqlMarkerKind::Question,
+                start: idx,
+                end: idx + 1,
+            });
+            idx += 1;
+            continue;
+        }
+
+        if byte == b';' {
+            semicolons.push(idx);
+            idx += 1;
+            continue;
+        }
+
+        let Some(ch) = sql[idx..].chars().next() else {
+            break;
+        };
+        idx += ch.len_utf8();
+    }
+
+    MysqlModeScan {
+        lex_clean,
+        markers,
+        semicolons,
+    }
+}
+
+fn is_preceded_by_ident(sql: &str, idx: usize, dialect: SqlDialect) -> bool {
+    sql[..idx].chars().next_back().is_some_and(|c| {
+        c.is_alphanumeric() || c == '_' || (dialect == SqlDialect::Postgres && c == '$')
+    })
 }
 
 fn scan_quoted_literal(
@@ -642,14 +937,14 @@ mod tests {
         );
         assert_eq!(mysql.params, vec![SqlBindValue::Int(99)]);
 
-        // MySQL backslash escapes inside single/double quotes, backticks, `#` comment, and `--` without space
-        let mysql_specific = "SELECT 'a\\'${vars.x}', \"b\\\"${vars.x}\", `${vars.x}` # ${vars.x}\nFROM t WHERE v = 1--${vars.x}";
+        // MySQL benign backslash escapes inside quotes, backticks, `#` comment, and `--` without space
+        let mysql_specific = "SELECT 'it\\'s ok', \"say \\\"hi\\\"\", `${vars.x}` # ${vars.x}\nFROM t WHERE v = 1--${vars.x}";
         let mysql2 =
             compile_parameterized_sql(mysql_specific, SqlDialect::Mysql, &mut engine, &ctx, &[])
                 .expect("mysql dialect specifics");
         assert_eq!(
             mysql2.sql,
-            "SELECT 'a\\'${vars.x}', \"b\\\"${vars.x}\", `${vars.x}` # ${vars.x}\nFROM t WHERE v = 1--?"
+            "SELECT 'it\\'s ok', \"say \\\"hi\\\"\", `${vars.x}` # ${vars.x}\nFROM t WHERE v = 1--?"
         );
         assert_eq!(mysql2.params, vec![SqlBindValue::Int(99)]);
 
@@ -726,16 +1021,19 @@ mod tests {
         .expect_err("Postgres nested block comment must be rejected when unclosed");
         assert_eq!(pg_nested_err.code, "runner.sql_compile_failed");
 
-        // Postgres identifiers containing `$` (e.g., `col$1`, `a$b$c`) and `col_e'...'` (not `E'...'`)
+        // Postgres identifiers containing `$` (e.g., `col$1`, `a$b$c`) and `col_e'...'` / `col$e'...'` (not `E'...'`)
         let pg_ident = compile_parameterized_sql(
-            "SELECT col$1, a$b$c, col_e'\\' || ${vars.x} FROM t",
+            "SELECT col$1, a$b$c, col_e'\\' || col$e'\\' || ${vars.x} FROM t",
             SqlDialect::Postgres,
             &mut engine,
             &ctx,
             &[],
         )
         .expect("PG identifiers with `$` or trailing `e` before quote must not misparse");
-        assert_eq!(pg_ident.sql, "SELECT col$1, a$b$c, col_e'\\' || $1 FROM t");
+        assert_eq!(
+            pg_ident.sql,
+            "SELECT col$1, a$b$c, col_e'\\' || col$e'\\' || $1 FROM t"
+        );
         assert_eq!(pg_ident.params, vec![SqlBindValue::Int(7)]);
     }
 
@@ -986,5 +1284,197 @@ mod tests {
             serde_json::to_value(SqlBindValue::Json(json!({ "k": 1 }))).unwrap(),
             json!({ "type": "json", "value": { "k": 1 } })
         );
+    }
+
+    #[test]
+    fn rejects_unreferenced_or_sparse_postgres_explicit_params() {
+        let mut engine = test_engine();
+        let ctx = json!({ "vars": { "x": "hello" } });
+
+        let cases = [
+            (
+                "unused trailing explicit param",
+                "SELECT * FROM t WHERE a = $1",
+                vec![json!(1), json!(2)],
+            ),
+            (
+                "unused explicit param with dynamic expression only",
+                "SELECT * FROM t WHERE a = ${vars.x}",
+                vec![json!(1)],
+            ),
+            (
+                "sparse explicit param skipping $1",
+                "SELECT * FROM t WHERE a = $2",
+                vec![json!(1), json!(2)],
+            ),
+            (
+                "sparse explicit param skipping $1 with dynamic expression",
+                "SELECT * FROM t WHERE a = $2 AND b = ${vars.x}",
+                vec![json!(1), json!(2)],
+            ),
+        ];
+
+        for (label, sql, explicit) in cases {
+            let err = compile_parameterized_sql(
+                sql,
+                SqlDialect::Postgres,
+                &mut engine,
+                &ctx,
+                &explicit,
+            )
+            .expect_err(&format!("case `{label}` must fail"));
+            assert_eq!(
+                err.code, "runner.sql_compile_failed",
+                "unexpected error code for `{label}`: {err:?}"
+            );
+            assert!(err.en.is_ascii(), "English error must be ASCII: {}", err.en);
+        }
+
+        // Out-of-order full reference ($2 then $1) + dynamic expression ($3) succeeds
+        let ok = compile_parameterized_sql(
+            "SELECT * FROM t WHERE a = $2 AND b = $1 AND c = ${vars.x}",
+            SqlDialect::Postgres,
+            &mut engine,
+            &ctx,
+            &[json!(10), json!(20)],
+        )
+        .expect("out-of-order full PG explicit params should succeed");
+        assert_eq!(ok.sql, "SELECT * FROM t WHERE a = $2 AND b = $1 AND c = $3");
+        assert_eq!(
+            ok.params,
+            vec![
+                SqlBindValue::Int(10),
+                SqlBindValue::Int(20),
+                SqlBindValue::String("hello".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_postgres_dollar_quoted_json_literals_while_keeping_unescape() {
+        let mut engine = test_engine();
+        let ctx = json!({ "vars": { "x": 42 } });
+
+        // Closed PostgreSQL `$$...$$` literal starting with `{` is preserved verbatim
+        let json_sql = r#"SELECT $${"a": 1}$$::jsonb"#;
+        let compiled =
+            compile_parameterized_sql(json_sql, SqlDialect::Postgres, &mut engine, &ctx, &[])
+                .expect("PG dollar-quoted JSON literal must compile cleanly");
+        assert_eq!(compiled.sql, json_sql);
+        assert!(compiled.params.is_empty());
+
+        let analysis = validate_sql_access_for_dialect(&compiled.sql, SqlDialect::Postgres, false)
+            .expect("PG dollar-quoted JSON literal must pass read-only gate");
+        assert_eq!(analysis.kind, SqlStatementKind::ReadOnly);
+
+        // Multiple closed `$$...$$` JSON literals (even containing `${vars.x}`) + real dynamic param
+        let multi_json =
+            r#"SELECT $${"a": "${vars.x}"}$$::jsonb, $${"b": 2}$$::jsonb FROM t WHERE id = ${vars.x}"#;
+        let compiled_multi =
+            compile_parameterized_sql(multi_json, SqlDialect::Postgres, &mut engine, &ctx, &[])
+                .expect("multiple PG dollar-quoted JSON literals must compile cleanly");
+        assert_eq!(
+            compiled_multi.sql,
+            r#"SELECT $${"a": "${vars.x}"}$$::jsonb, $${"b": 2}$$::jsonb FROM t WHERE id = $1"#
+        );
+        assert_eq!(compiled_multi.params, vec![SqlBindValue::Int(42)]);
+
+        // Unclosed `$${literal}` (no closing `$$`) still unescapes cleanly to `${literal}`
+        let single_escape = compile_parameterized_sql(
+            "SELECT $${literal}",
+            SqlDialect::Postgres,
+            &mut engine,
+            &ctx,
+            &[],
+        )
+        .expect("unescaped $${literal} without closing $$ must still unescape");
+        assert_eq!(single_escape.sql, "SELECT ${literal}");
+        assert!(single_escape.params.is_empty());
+    }
+
+    #[test]
+    fn rejects_executable_conditional_comments_and_mysql_backslash_mode_ambiguity() {
+        let mut engine = test_engine();
+        let ctx = json!({ "vars": { "x": 7 } });
+
+        // Executable conditional comments `/*! ... */` and `/*M! ... */` / `/*m! ... */`
+        for (dialect, sql) in [
+            (SqlDialect::Mysql, "SELECT /*!50000 ${vars.x} */ 1"),
+            (SqlDialect::Mysql, "SELECT /*M!100000 ${vars.x} */ 1"),
+            (SqlDialect::Mysql, "SELECT /*m!100000 1 */ 1"),
+            (SqlDialect::Postgres, "SELECT /*! 1 */ 1"),
+            (SqlDialect::Sqlite, "SELECT /*M! 1 */ 1"),
+        ] {
+            let err = compile_parameterized_sql(sql, dialect, &mut engine, &ctx, &[])
+                .expect_err(&format!("conditional comment `{sql}` must be rejected"));
+            assert_eq!(err.code, "runner.sql_compile_failed");
+            assert!(err.en.is_ascii());
+        }
+
+        // MySQL backslash-escaped quotes that alter placeholder or statement boundaries under
+        // `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` must fail closed
+        let ambiguous_cases: &[(&str, &str, Vec<serde_json::Value>)] = &[
+            (
+                "single-quote backslash hides expr from default mode",
+                "SELECT 'a\\', ${vars.x} -- '\n FROM t",
+                vec![],
+            ),
+            (
+                "single-quote backslash exposes expr under NO_BACKSLASH_ESCAPES",
+                "SELECT 'a\\'${vars.x}' FROM t",
+                vec![],
+            ),
+            (
+                "double-quote backslash hides expr under ANSI_QUOTES",
+                "SELECT \"b\\\", ${vars.x} -- \"\n FROM t",
+                vec![],
+            ),
+            (
+                "single-quote backslash hides static ? placeholder",
+                "SELECT 'a\\', ? -- '\n FROM t",
+                vec![],
+            ),
+            (
+                "single-quote backslash hides semicolon under NO_BACKSLASH_ESCAPES",
+                "SELECT 'a\\'; DROP TABLE users -- '\n",
+                vec![],
+            ),
+            (
+                "paired backslash-quotes swallow live expr under NO_BACKSLASH_ESCAPES",
+                "SELECT 'a\\'b', ${vars.x}, 'c\\'d' FROM t",
+                vec![],
+            ),
+        ];
+
+        for (label, sql, explicit) in ambiguous_cases {
+            let err = compile_parameterized_sql(
+                sql,
+                SqlDialect::Mysql,
+                &mut engine,
+                &ctx,
+                explicit,
+            )
+            .expect_err(&format!("ambiguous MySQL case `{label}` must fail"));
+            assert_eq!(
+                err.code, "runner.sql_compile_failed",
+                "unexpected error code for `{label}`: {err:?}"
+            );
+            assert!(err.en.is_ascii(), "English error must be ASCII: {}", err.en);
+        }
+
+        // Benign MySQL backslash escape with no conflicting placeholder/statement boundary still passes
+        let benign = compile_parameterized_sql(
+            "SELECT 'it\\'s ok', 'a\\\\' FROM t WHERE id = ${vars.x}",
+            SqlDialect::Mysql,
+            &mut engine,
+            &ctx,
+            &[],
+        )
+        .expect("benign MySQL backslash-escaped quote must still succeed");
+        assert_eq!(
+            benign.sql,
+            "SELECT 'it\\'s ok', 'a\\\\' FROM t WHERE id = ?"
+        );
+        assert_eq!(benign.params, vec![SqlBindValue::Int(7)]);
     }
 }
