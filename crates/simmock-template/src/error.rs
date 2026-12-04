@@ -175,7 +175,7 @@ pub fn encode_jinja_error(kind: minijinja::ErrorKind, err: &BilingualError) -> m
     minijinja::Error::new(kind, payload)
 }
 
-fn decode_sentinel_from_str(text: &str) -> Option<BilingualError> {
+pub(crate) fn decode_sentinel_from_str(text: &str) -> Option<BilingualError> {
     let idx = text.find(BILINGUAL_ERR_PREFIX)?;
     let rest = &text[idx + BILINGUAL_ERR_PREFIX.len()..];
     let mut de = serde_json::Deserializer::from_str(rest);

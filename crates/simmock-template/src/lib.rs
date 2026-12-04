@@ -4,6 +4,7 @@ pub mod budget;
 pub mod catalog;
 pub mod error;
 pub mod outbound;
+pub mod sandbox;
 
 pub use budget::{
     RenderBudget, DEFAULT_MAX_DEPTH, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_REPEAT_ITEMS,
@@ -14,6 +15,10 @@ pub use error::{
     encode_jinja_error, extract_bilingual_error, BilingualError, BILINGUAL_ERR_PREFIX,
 };
 pub use outbound::{OutboundBlockedError, OutboundCaller, OutboundContext, OutboundPolicy};
+pub use sandbox::{
+    jinja_to_json, json_to_jinja, DeferredFakerErrorObject, FakerCallFactory, FakerObject,
+    ReadOnlyMap, ReadOnlySeq, SandboxEvaluator,
+};
 
 /// Returns the crate identifier for diagnostic smoke checks.
 #[must_use]
