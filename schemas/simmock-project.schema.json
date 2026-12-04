@@ -1,0 +1,1820 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ApiSpec": {
+      "description": "Unified multi-protocol API endpoint specification and stub collection.",
+      "properties": {
+        "assertions": {
+          "default": [],
+          "description": "Declarative response assertions.",
+          "items": {
+            "$ref": "#/definitions/AssertionSpec"
+          },
+          "type": "array"
+        },
+        "description": {
+          "default": "",
+          "description": "Optional API description.",
+          "type": "string"
+        },
+        "directory_path": {
+          "default": "",
+          "description": "Directory path inside the project collection tree.",
+          "type": "string"
+        },
+        "examples": {
+          "default": [],
+          "description": "Mock stub examples for this endpoint.",
+          "items": {
+            "$ref": "#/definitions/ExampleStub"
+          },
+          "type": "array"
+        },
+        "grpc": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GrpcMethodSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Protocol-specific gRPC metadata when `protocol == ProtocolKind::Grpc`."
+        },
+        "match_type": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MatchType"
+            }
+          ],
+          "description": "Route matching strategy (`exact`, `template`, `contains`, `regex`)."
+        },
+        "method": {
+          "description": "Protocol method (`GET`, `POST`, etc.).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Human-readable API name.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Route path or gRPC full method path (`/pkg.Service/Method`).",
+          "type": "string"
+        },
+        "post_steps": {
+          "default": [],
+          "description": "Post-response pipeline steps (zero-JS native steps).",
+          "items": {
+            "$ref": "#/definitions/ScenarioStepSpec"
+          },
+          "type": "array"
+        },
+        "pre_steps": {
+          "default": [],
+          "description": "Pre-request pipeline steps (zero-JS native steps).",
+          "items": {
+            "$ref": "#/definitions/ScenarioStepSpec"
+          },
+          "type": "array"
+        },
+        "priority": {
+          "default": 0,
+          "description": "Tie-breaker priority when multiple routes share the same `match_type`.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "protocol": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProtocolKind"
+            }
+          ],
+          "description": "Transport/wire protocol for this API."
+        },
+        "sort_order": {
+          "default": 0,
+          "description": "Display ordering within the directory.",
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "match_type",
+        "method",
+        "name",
+        "path",
+        "protocol"
+      ],
+      "type": "object"
+    },
+    "AssertionSpec": {
+      "description": "Declarative assertion checked against a response or extracted variable.",
+      "properties": {
+        "expected": {
+          "description": "Expected operand value (omitted when operator does not require one)."
+        },
+        "operator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MatchOperator"
+            }
+          ],
+          "description": "Comparison operator."
+        },
+        "target": {
+          "description": "Target path or metric (e.g. `\"status\"`, `\"jsonpath:$.order_no\"`, `\"grpc_status\"`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operator",
+        "target"
+      ],
+      "type": "object"
+    },
+    "AssetKind": {
+      "description": "Kind of external binary/text asset tracked in `assets_manifest`.",
+      "oneOf": [
+        {
+          "description": "Protobuf schema file (`.proto`).",
+          "enum": [
+            "proto"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Parameterized CSV dataset file.",
+          "enum": [
+            "dataset_csv"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Static mock response attachment.",
+          "enum": [
+            "mock_attachment"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "AssetManifestEntry": {
+      "description": "Content-addressed metadata entry for large external project assets.",
+      "properties": {
+        "asset_key": {
+          "description": "Logical asset key referenced by gRPC specs or load datasets.",
+          "type": "string"
+        },
+        "kind": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AssetKind"
+            }
+          ],
+          "description": "Asset category."
+        },
+        "mime_type": {
+          "description": "MIME media type.",
+          "type": "string"
+        },
+        "relative_path": {
+          "description": "Workspace-relative file path.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Hex-encoded SHA-256 content digest.",
+          "type": "string"
+        },
+        "size_bytes": {
+          "description": "Exact byte size.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "asset_key",
+        "kind",
+        "mime_type",
+        "relative_path",
+        "sha256",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "BankOperationSpec": {
+      "description": "Named database or Redis operation registered in the data bank.",
+      "properties": {
+        "capture_rules": {
+          "default": [],
+          "description": "Rules capturing output columns/fields into scenario variables.",
+          "items": {
+            "$ref": "#/definitions/CaptureRuleSpec"
+          },
+          "type": "array"
+        },
+        "datasource_key": {
+          "description": "Target [`DataSourceSpec`] key.",
+          "type": "string"
+        },
+        "is_write": {
+          "default": false,
+          "description": "Explicit authorization flag required for write queries/commands.",
+          "type": "boolean"
+        },
+        "key": {
+          "description": "Unique operation key referenced by scenario steps.",
+          "type": "string"
+        },
+        "max_rows": {
+          "description": "Optional row cap for SQL queries.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Human-readable operation name.",
+          "type": "string"
+        },
+        "op_type": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/BankOperationType"
+            }
+          ],
+          "description": "Execution engine kind (`\"db_query\"` or `\"redis_cmd\"`)."
+        },
+        "redis_args": {
+          "description": "Redis command arguments when `op_type == BankOperationType::RedisCmd`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "redis_command": {
+          "description": "Redis command name when `op_type == BankOperationType::RedisCmd`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sql_text": {
+          "description": "SQL query template when `op_type == BankOperationType::DbQuery`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "default": 0,
+          "description": "Execution timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "datasource_key",
+        "key",
+        "name",
+        "op_type"
+      ],
+      "type": "object"
+    },
+    "BankOperationType": {
+      "description": "Kind of operation executed against a [`DataSourceSpec`].",
+      "oneOf": [
+        {
+          "description": "Parameterized SQL query executed against MySQL/PostgreSQL/SQLite.",
+          "enum": [
+            "db_query"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Redis command execution.",
+          "enum": [
+            "redis_cmd"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "BankSpec": {
+      "description": "Project data bank container for datasources, shared variables, and operations.",
+      "properties": {
+        "datasources": {
+          "default": [],
+          "description": "Registered database and Redis datasources (credentials via `secret_ref` only).",
+          "items": {
+            "$ref": "#/definitions/DataSourceSpec"
+          },
+          "type": "array"
+        },
+        "operations": {
+          "default": [],
+          "description": "Named SQL and Redis operations callable from scenario steps.",
+          "items": {
+            "$ref": "#/definitions/BankOperationSpec"
+          },
+          "type": "array"
+        },
+        "variables": {
+          "default": [],
+          "description": "Reusable bank variables.",
+          "items": {
+            "$ref": "#/definitions/BankVariableSpec"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "BankVariableScope": {
+      "description": "Visibility scope of a [`BankVariableSpec`].",
+      "oneOf": [
+        {
+          "description": "Shared globally across the project.",
+          "enum": [
+            "global"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Bound to a specific API key.",
+          "enum": [
+            "api"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Bound to a scenario execution scope.",
+          "enum": [
+            "scenario"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "BankVariableSpec": {
+      "description": "Reusable variable stored in the project data bank.",
+      "properties": {
+        "api_key": {
+          "description": "Optional API key binding when `scope == BankVariableScope::Api`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_secret": {
+          "default": false,
+          "description": "Marks this bank variable as a secret.",
+          "type": "boolean"
+        },
+        "key": {
+          "description": "Unique bank variable key.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Variable symbol name used in templates (`${vars.*}`).",
+          "type": "string"
+        },
+        "scope": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/BankVariableScope"
+            }
+          ],
+          "description": "Variable visibility scope."
+        },
+        "source": {
+          "default": "",
+          "description": "Origin of this variable (`\"manual\"`, `\"extracted\"`, etc.).",
+          "type": "string"
+        },
+        "value": {
+          "description": "Variable value; MUST be `None` (`null`) whenever `is_secret == true`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "name",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "CaptureRuleSpec": {
+      "description": "Variable extraction rule binding a query result path to a named variable.",
+      "properties": {
+        "path": {
+          "description": "JSONPath / result selector expression.",
+          "type": "string"
+        },
+        "var": {
+          "description": "Destination variable name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "var"
+      ],
+      "type": "object"
+    },
+    "DataSourceSpec": {
+      "description": "External datasource definition.\n\nNever stores plaintext passwords — authentication credentials are resolved at runtime through `secret_ref` via the host's `SecretProvider`.",
+      "properties": {
+        "database_name": {
+          "default": "",
+          "description": "Target database name or Redis DB index.",
+          "type": "string"
+        },
+        "db_type": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/DataSourceType"
+            }
+          ],
+          "description": "Datasource engine type."
+        },
+        "host": {
+          "default": "",
+          "description": "Hostname or placeholder (for example `\"<server-managed>\"`).",
+          "type": "string"
+        },
+        "is_enabled": {
+          "default": false,
+          "description": "Whether this datasource is enabled for execution.",
+          "type": "boolean"
+        },
+        "key": {
+          "description": "Unique datasource key referenced by [`BankOperationSpec`].",
+          "type": "string"
+        },
+        "managed_by_server": {
+          "default": false,
+          "description": "Indicates a Server-managed read-only preset placeholder.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Human-readable datasource display name.",
+          "type": "string"
+        },
+        "port": {
+          "description": "TCP port, if applicable.",
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scope": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EnvironmentScope"
+            }
+          ],
+          "description": "Required dual-track ownership scope (`\"local\"` or `\"server\"`)."
+        },
+        "secret_ref": {
+          "description": "Opaque credential reference URI (`keychain://...` or `server-preset://...`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "default": "",
+          "description": "Connection username (non-secret).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "db_type",
+        "key",
+        "name",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "DataSourceType": {
+      "description": "Supported external datasource connector engines.",
+      "oneOf": [
+        {
+          "description": "MySQL database.",
+          "enum": [
+            "mysql"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "PostgreSQL database.",
+          "enum": [
+            "postgres"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "SQLite database.",
+          "enum": [
+            "sqlite"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Redis server.",
+          "enum": [
+            "redis"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "DatasetBindingSpec": {
+      "description": "CSV dataset binding attached to a [`LoadPlanSpec`].",
+      "properties": {
+        "asset_key": {
+          "description": "Asset key referencing a CSV dataset in `assets_manifest`.",
+          "type": "string"
+        },
+        "has_header": {
+          "default": false,
+          "description": "Whether the first CSV row contains column header names.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Template namespace variable name (for example `\"csv\"` -> `${csv.sku}`).",
+          "type": "string"
+        },
+        "sharing_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/DatasetSharingMode"
+            }
+          ],
+          "description": "Row distribution strategy across VUs."
+        }
+      },
+      "required": [
+        "asset_key",
+        "name",
+        "sharing_mode"
+      ],
+      "type": "object"
+    },
+    "DatasetSharingMode": {
+      "description": "Dataset row sharing mode across concurrent virtual users.",
+      "oneOf": [
+        {
+          "description": "Round-robin sequential cursor shared across workers.",
+          "enum": [
+            "sequential"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Uniform random row selection per iteration.",
+          "enum": [
+            "random"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Each row consumed at most once across the entire run.",
+          "enum": [
+            "unique_once"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "EnvVariableSpec": {
+      "description": "Environment variable slot in an [`EnvironmentSpec`].",
+      "properties": {
+        "default_value": {
+          "description": "Plaintext default value; MUST be `None` (`null`) whenever `is_secret == true`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "default": "",
+          "description": "Optional variable description.",
+          "type": "string"
+        },
+        "is_secret": {
+          "default": false,
+          "description": "Marks the variable as a credential stored only in OS keyring or Server vault.",
+          "type": "boolean"
+        },
+        "key": {
+          "description": "Variable lookup key (for example `\"BASE_URL\"`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "type": "object"
+    },
+    "EnvironmentScope": {
+      "description": "Explicit dual-track environment ownership scope.\n\nIntentionally does not implement `Default` so callers and JSON payloads must always declare `\"local\"` or `\"server\"` explicitly.",
+      "oneOf": [
+        {
+          "description": "Local developer workspace environment (never auto-overwritten by Server).",
+          "enum": [
+            "local"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Team Server-managed environment participating in bidirectional sync.",
+          "enum": [
+            "server"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "EnvironmentSpec": {
+      "description": "Named environment configuration binding variables to a `local` or `server` track.",
+      "properties": {
+        "is_default": {
+          "default": false,
+          "description": "Whether this environment is active by default.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Human-readable environment name.",
+          "type": "string"
+        },
+        "scope": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EnvironmentScope"
+            }
+          ],
+          "description": "Required dual-track scope (`\"local\"` or `\"server\"`)."
+        },
+        "slug": {
+          "description": "Stable slug identifier within the project.",
+          "type": "string"
+        },
+        "variables": {
+          "default": [],
+          "description": "Environment variable declarations (secrets must keep `default_value = None`).",
+          "items": {
+            "$ref": "#/definitions/EnvVariableSpec"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "scope",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "ExampleStub": {
+      "description": "Programmable mock stub example attached to an [`ApiSpec`].",
+      "properties": {
+        "asset_delivery": {
+          "default": "",
+          "description": "Static asset delivery mode (`\"inline\"`, `\"attachment\"`, etc.).",
+          "type": "string"
+        },
+        "delay_max": {
+          "default": 0,
+          "description": "Maximum delay in milliseconds when using range-based delay.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "delay_min": {
+          "default": 0,
+          "description": "Minimum delay in milliseconds when using range-based delay.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "delay_strategy": {
+          "default": "",
+          "description": "Delay strategy (`\"fixed\"`, `\"random\"`, etc.).",
+          "type": "string"
+        },
+        "is_default": {
+          "default": false,
+          "description": "Fallback default stub marker.",
+          "type": "boolean"
+        },
+        "is_recorded": {
+          "default": false,
+          "description": "Whether this stub was auto-recorded via upstream passthrough.",
+          "type": "boolean"
+        },
+        "match_body": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Body / JSONPath match predicates.",
+          "type": "object"
+        },
+        "match_headers": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Header match predicates.",
+          "type": "object"
+        },
+        "match_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MatchMode"
+            }
+          ],
+          "default": "all",
+          "description": "Logical combinator across stub predicates (`all` or `any`)."
+        },
+        "match_path_params": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Route path parameter match predicates.",
+          "type": "object"
+        },
+        "match_query": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Query parameter match predicates.",
+          "type": "object"
+        },
+        "name": {
+          "description": "Unique stub name within the API.",
+          "type": "string"
+        },
+        "pre_steps": {
+          "default": [],
+          "description": "Pre-response pipeline steps executed when this stub matches.",
+          "items": {
+            "$ref": "#/definitions/ScenarioStepSpec"
+          },
+          "type": "array"
+        },
+        "response_body": {
+          "default": "",
+          "description": "Response body template string.",
+          "type": "string"
+        },
+        "response_delay": {
+          "default": 0,
+          "description": "Fixed response delay in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "response_format": {
+          "default": "",
+          "description": "Response payload format (`\"json\"`, `\"text\"`, etc.).",
+          "type": "string"
+        },
+        "response_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Response headers template map.",
+          "type": "object"
+        },
+        "sort_order": {
+          "default": 0,
+          "description": "Stub evaluation/display sort order.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "sse_events": {
+          "description": "Ordered SSE frame sequence when `protocol == ProtocolKind::Sse`.",
+          "items": {
+            "$ref": "#/definitions/SseEventSpec"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "status_code": {
+          "description": "HTTP/WS status code returned by this stub.",
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ws_rules": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WsRulesSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "WebSocket frame rules when `protocol == ProtocolKind::Websocket`."
+        }
+      },
+      "required": [
+        "name",
+        "status_code"
+      ],
+      "type": "object"
+    },
+    "ExtractRuleSpec": {
+      "description": "Extraction rule pulling a value from a step response into scenario state.",
+      "properties": {
+        "expr": {
+          "description": "Selector expression evaluated against the step output.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Extraction source (`\"jsonpath\"`, `\"header\"`, `\"regex\"`, etc.).",
+          "type": "string"
+        },
+        "var": {
+          "description": "Destination variable name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expr",
+        "source",
+        "var"
+      ],
+      "type": "object"
+    },
+    "GrpcCallType": {
+      "description": "gRPC call pattern supported by [`GrpcMethodSpec`].",
+      "oneOf": [
+        {
+          "description": "Single request, single response.",
+          "enum": [
+            "unary"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Single request, stream of responses.",
+          "enum": [
+            "server_streaming"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Stream of requests, single response.",
+          "enum": [
+            "client_streaming"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Bidirectional stream of requests and responses.",
+          "enum": [
+            "bidi_streaming"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "GrpcMethodSpec": {
+      "description": "gRPC service/method descriptor binding for a gRPC [`ApiSpec`].",
+      "properties": {
+        "call_type": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GrpcCallType"
+            }
+          ],
+          "description": "gRPC streaming mode."
+        },
+        "method_name": {
+          "description": "RPC method name within the service.",
+          "type": "string"
+        },
+        "proto_asset_key": {
+          "description": "Asset key referencing a `.proto` file in `assets_manifest`.",
+          "type": "string"
+        },
+        "service": {
+          "description": "Fully-qualified protobuf service name.",
+          "type": "string"
+        },
+        "use_reflection": {
+          "default": false,
+          "description": "Whether server reflection may be used when calling upstream.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "call_type",
+        "method_name",
+        "proto_asset_key",
+        "service"
+      ],
+      "type": "object"
+    },
+    "LoadPlanSpec": {
+      "description": "Reusable load test plan targeting a [`ScenarioSpec`] and environment.",
+      "properties": {
+        "datasets": {
+          "default": [],
+          "description": "Bound CSV datasets for parameterization.",
+          "items": {
+            "$ref": "#/definitions/DatasetBindingSpec"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Unique load plan identifier.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Human-readable plan name.",
+          "type": "string"
+        },
+        "profile": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LoadProfileSpec"
+            }
+          ],
+          "description": "Concurrency / arrival-rate profile."
+        },
+        "push_report_to_server": {
+          "default": false,
+          "description": "Whether completed reports should be pushed to Server archive.",
+          "type": "boolean"
+        },
+        "scenario_id": {
+          "description": "Target [`ScenarioSpec`] identifier.",
+          "type": "string"
+        },
+        "sla_rules": {
+          "default": [],
+          "description": "SLA pass/fail rules.",
+          "items": {
+            "$ref": "#/definitions/SlaRuleSpec"
+          },
+          "type": "array"
+        },
+        "target_env_slug": {
+          "description": "Target [`EnvironmentSpec`] slug supplying endpoints and variables.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "profile",
+        "scenario_id",
+        "target_env_slug"
+      ],
+      "type": "object"
+    },
+    "LoadProfileMode": {
+      "description": "Load generation profile mode.",
+      "oneOf": [
+        {
+          "description": "Fixed number of closed-loop virtual users.",
+          "enum": [
+            "fixed_vu"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Open-loop constant arrival rate in requests per second.",
+          "enum": [
+            "constant_rps"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Multi-stage ramping arrival rate or VU schedule.",
+          "enum": [
+            "ramping"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Burst spike load schedule.",
+          "enum": [
+            "spike"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "LoadProfileSpec": {
+      "description": "Load shaping profile for a [`LoadPlanSpec`].",
+      "properties": {
+        "duration_sec": {
+          "description": "Total duration in seconds for single-stage modes.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_vus": {
+          "description": "Upper bound on concurrent virtual users.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LoadProfileMode"
+            }
+          ],
+          "description": "Scheduling model (`\"fixed_vu\"`, `\"constant_rps\"`, `\"ramping\"`, `\"spike\"`)."
+        },
+        "stages": {
+          "description": "Ordered stage schedule for ramping/spike profiles.",
+          "items": {
+            "$ref": "#/definitions/LoadStageSpec"
+          },
+          "type": "array"
+        },
+        "target_rps": {
+          "description": "Constant target RPS when `mode == LoadProfileMode::ConstantRps`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "max_vus",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "LoadStageSpec": {
+      "description": "Single stage in a multi-stage load profile.",
+      "properties": {
+        "duration_sec": {
+          "description": "Stage duration in seconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "target_rps": {
+          "description": "Target RPS at stage end, when using rate-driven scheduling.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target_vus": {
+          "description": "Target virtual user count at stage end, when using VU scheduling.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "duration_sec"
+      ],
+      "type": "object"
+    },
+    "MatchMode": {
+      "description": "Logical combinator across multiple stub match conditions.",
+      "oneOf": [
+        {
+          "description": "All configured match conditions must pass.",
+          "enum": [
+            "all"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "At least one configured match condition must pass.",
+          "enum": [
+            "any"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "MatchOperator": {
+      "description": "Comparison operator for header, query, path, body, and assertion matchers.",
+      "oneOf": [
+        {
+          "description": "Value equals the expected value.",
+          "enum": [
+            "equalTo"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Value does not equal the expected value.",
+          "enum": [
+            "notEqual"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "String or collection contains the expected substring/element.",
+          "enum": [
+            "contains"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "String or collection does not contain the expected substring/element.",
+          "enum": [
+            "notContains"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Value matches a linear-time regular expression.",
+          "enum": [
+            "matches"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Target path/field exists.",
+          "enum": [
+            "exists"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Target path/field is absent.",
+          "enum": [
+            "absent"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "MatchType": {
+      "description": "Route path matching strategy ordered by precedence (`Exact > Template > Contains > Regex`).",
+      "oneOf": [
+        {
+          "description": "Exact literal path match (precedence 4).",
+          "enum": [
+            "exact"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Parameterized route template match, such as `/orders/{id}` (precedence 3).",
+          "enum": [
+            "template"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Substring match (precedence 2).",
+          "enum": [
+            "contains"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Linear-time regular expression match (precedence 1).",
+          "enum": [
+            "regex"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectMeta": {
+      "description": "Project-level metadata and default mock runtime configuration.",
+      "properties": {
+        "base_path": {
+          "default": "",
+          "description": "Optional base URL path prefix for HTTP/SSE/WS endpoints.",
+          "type": "string"
+        },
+        "code": {
+          "description": "Stable slug code identifying the project.",
+          "type": "string"
+        },
+        "default_port": {
+          "description": "Default single-port listener for multi-protocol local mock serving.",
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "description": {
+          "default": "",
+          "description": "Optional project description.",
+          "type": "string"
+        },
+        "faker_locale": {
+          "description": "Default faker locale code (for example `\"zh_CN\"`).",
+          "type": "string"
+        },
+        "global_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Headers injected globally across mock responses.",
+          "type": "object"
+        },
+        "name": {
+          "description": "Human-readable project display name.",
+          "type": "string"
+        },
+        "upstream_proxy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UpstreamProxySpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional upstream passthrough proxy settings on stub miss."
+        }
+      },
+      "required": [
+        "code",
+        "default_port",
+        "faker_locale",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ProtocolKind": {
+      "description": "Supported API wire protocol variants.",
+      "oneOf": [
+        {
+          "description": "Standard HTTP/REST endpoint.",
+          "enum": [
+            "http"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "GraphQL over HTTP endpoint.",
+          "enum": [
+            "graphql"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Server-Sent Events stream endpoint.",
+          "enum": [
+            "sse"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Full-duplex WebSocket endpoint.",
+          "enum": [
+            "websocket"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "gRPC unary or streaming RPC endpoint.",
+          "enum": [
+            "grpc"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ScenarioSpec": {
+      "description": "Three-phase scenario shared by functional testing and high-QPS load generation.",
+      "properties": {
+        "description": {
+          "default": "",
+          "description": "Optional scenario description.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Unique scenario identifier.",
+          "type": "string"
+        },
+        "main_steps": {
+          "default": [],
+          "description": "Core workflow steps executed once in functional mode or in a VU loop under load.",
+          "items": {
+            "$ref": "#/definitions/ScenarioStepSpec"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "Human-readable scenario name.",
+          "type": "string"
+        },
+        "setup_steps": {
+          "default": [],
+          "description": "One-time preparation steps executed before `main_steps`.",
+          "items": {
+            "$ref": "#/definitions/ScenarioStepSpec"
+          },
+          "type": "array"
+        },
+        "teardown_steps": {
+          "default": [],
+          "description": "Cleanup steps executed after `main_steps`.",
+          "items": {
+            "$ref": "#/definitions/ScenarioStepSpec"
+          },
+          "type": "array"
+        },
+        "variables": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Scenario-scoped default variables.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ScenarioStepKind": {
+      "description": "Kind of step inside a scenario phase or API pre/post pipeline.",
+      "oneOf": [
+        {
+          "description": "Invoke a registered API endpoint.",
+          "enum": [
+            "api_call"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Execute a registered data bank DB/Redis operation.",
+          "enum": [
+            "bank_op"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Assign a computed variable expression.",
+          "enum": [
+            "set_var"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Pause execution for a fixed duration.",
+          "enum": [
+            "delay"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ScenarioStepSpec": {
+      "description": "Single step in a scenario phase or pre/post step pipeline.",
+      "properties": {
+        "api_key": {
+          "description": "Referenced API key when `kind == ScenarioStepKind::ApiCall`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assertions": {
+          "default": [],
+          "description": "Assertions verified after this step completes.",
+          "items": {
+            "$ref": "#/definitions/AssertionSpec"
+          },
+          "type": "array"
+        },
+        "delay_ms": {
+          "description": "Optional delay duration when `kind == ScenarioStepKind::Delay`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "extract": {
+          "description": "Variable extractions executed after this step completes.",
+          "items": {
+            "$ref": "#/definitions/ExtractRuleSpec"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Unique step identifier within the scenario.",
+          "type": "string"
+        },
+        "kind": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ScenarioStepKind"
+            }
+          ],
+          "description": "Step execution kind."
+        },
+        "operation_key": {
+          "description": "Referenced bank operation key when `kind == ScenarioStepKind::BankOp`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "override_body": {
+          "description": "Optional body template overriding the target API default payload.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "description": "Expression or literal value assigned when `kind == ScenarioStepKind::SetVar`."
+        },
+        "var_name": {
+          "description": "Target variable name when `kind == ScenarioStepKind::SetVar`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "SlaOperator": {
+      "description": "Comparison operator for Service Level Agreement thresholds.",
+      "oneOf": [
+        {
+          "description": "Strictly less than threshold.",
+          "enum": [
+            "lt"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Less than or equal to threshold.",
+          "enum": [
+            "lte"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Strictly greater than threshold.",
+          "enum": [
+            "gt"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Greater than or equal to threshold.",
+          "enum": [
+            "gte"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Equal to threshold.",
+          "enum": [
+            "eq"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "SlaRuleSpec": {
+      "description": "SLA threshold rule evaluated during and after a load run.",
+      "properties": {
+        "abort_on_breach": {
+          "default": false,
+          "description": "Whether breaching this SLA aborts the active load run immediately.",
+          "type": "boolean"
+        },
+        "metric": {
+          "description": "Evaluated metric name (`\"p99_ms\"`, `\"error_rate\"`, `\"avg_rps\"`, etc.).",
+          "type": "string"
+        },
+        "operator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SlaOperator"
+            }
+          ],
+          "description": "Comparison operator."
+        },
+        "threshold": {
+          "description": "Threshold value.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "metric",
+        "operator",
+        "threshold"
+      ],
+      "type": "object"
+    },
+    "SseEventSpec": {
+      "description": "Single Server-Sent Event frame emitted by an SSE mock stub.",
+      "properties": {
+        "data": {
+          "description": "Templated SSE `data:` payload.",
+          "type": "string"
+        },
+        "delay_ms": {
+          "default": 0,
+          "description": "Delay before emitting this frame in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "event": {
+          "default": "",
+          "description": "SSE `event:` field value.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Optional SSE `id:` field value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "type": "object"
+    },
+    "UpstreamProxySpec": {
+      "description": "Upstream proxy passthrough configuration when local mock stubs do not match.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether passthrough proxying is enabled.",
+          "type": "boolean"
+        },
+        "record_on_miss": {
+          "default": false,
+          "description": "Whether proxied upstream responses are recorded as new stubs.",
+          "type": "boolean"
+        },
+        "target_env_slug": {
+          "default": "",
+          "description": "Slug of the target environment supplying the upstream base URL.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "WsFrameSpec": {
+      "description": "Outbound WebSocket frame template.",
+      "properties": {
+        "frame_type": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/WsFrameType"
+            }
+          ],
+          "description": "Frame encoding type (`\"text\"` or `\"binary\"`)."
+        },
+        "payload": {
+          "description": "Frame payload template string.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "frame_type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    "WsFrameType": {
+      "description": "Wire frame encoding for WebSocket mock rules.",
+      "oneOf": [
+        {
+          "description": "UTF-8 text WebSocket frame.",
+          "enum": [
+            "text"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Binary WebSocket frame.",
+          "enum": [
+            "binary"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "WsIntervalPushSpec": {
+      "description": "Periodic server-initiated WebSocket push configuration.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether periodic push frames are enabled.",
+          "type": "boolean"
+        },
+        "interval_ms": {
+          "default": 0,
+          "description": "Push interval in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "payload": {
+          "default": "",
+          "description": "Templated payload emitted each interval.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "WsOnMessageRule": {
+      "description": "Inbound WebSocket message trigger rule producing zero or more reply frames.",
+      "properties": {
+        "match_operator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MatchOperator"
+            }
+          ],
+          "description": "Comparison operator applied to the inbound message."
+        },
+        "match_value": {
+          "description": "Expected pattern or literal compared against the inbound frame.",
+          "type": "string"
+        },
+        "replies": {
+          "default": [],
+          "description": "Reply frames dispatched when the inbound frame matches.",
+          "items": {
+            "$ref": "#/definitions/WsFrameSpec"
+          },
+          "type": "array"
+        },
+        "reply_delay_ms": {
+          "default": 0,
+          "description": "Optional delay before sending replies in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "match_operator",
+        "match_value"
+      ],
+      "type": "object"
+    },
+    "WsRulesSpec": {
+      "description": "Full-duplex WebSocket dynamic mock rules attached to a WebSocket [`ExampleStub`].",
+      "properties": {
+        "interval_push": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WsIntervalPushSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional periodic server-push configuration."
+        },
+        "on_connect": {
+          "default": [],
+          "description": "Frames sent immediately upon WebSocket handshake completion.",
+          "items": {
+            "$ref": "#/definitions/WsFrameSpec"
+          },
+          "type": "array"
+        },
+        "on_message": {
+          "default": [],
+          "description": "Rules matching inbound client messages.",
+          "items": {
+            "$ref": "#/definitions/WsOnMessageRule"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "Root portable project contract envelope shared across Core, Desktop, and Server.",
+  "properties": {
+    "apis": {
+      "default": [],
+      "description": "Multi-protocol API definitions and their dynamic mock stubs.",
+      "items": {
+        "$ref": "#/definitions/ApiSpec"
+      },
+      "type": "array"
+    },
+    "assets_manifest": {
+      "default": [],
+      "description": "Content-addressed external asset metadata (`.proto`, CSV datasets, attachments).",
+      "items": {
+        "$ref": "#/definitions/AssetManifestEntry"
+      },
+      "type": "array"
+    },
+    "bank": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/BankSpec"
+        }
+      ],
+      "default": {
+        "datasources": [],
+        "operations": [],
+        "variables": []
+      },
+      "description": "Shared data bank datasources, variables, and operations."
+    },
+    "directories": {
+      "default": [],
+      "description": "Logical directory paths organizing API endpoints.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "environments": {
+      "default": [],
+      "description": "Dual-track environment definitions (`local` and `server`).",
+      "items": {
+        "$ref": "#/definitions/EnvironmentSpec"
+      },
+      "type": "array"
+    },
+    "exported_at": {
+      "description": "ISO-8601 UTC export timestamp.",
+      "type": "string"
+    },
+    "format": {
+      "description": "Contract format marker (must equal `\"simmock-project\"`).",
+      "type": "string"
+    },
+    "load_plans": {
+      "default": [],
+      "description": "High-QPS load test plans referencing scenarios and SLA rules.",
+      "items": {
+        "$ref": "#/definitions/LoadPlanSpec"
+      },
+      "type": "array"
+    },
+    "project": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ProjectMeta"
+        }
+      ],
+      "description": "Project-level metadata and proxy settings."
+    },
+    "scenarios": {
+      "default": [],
+      "description": "Three-phase (`setup` / `main` / `teardown`) test and load scenarios.",
+      "items": {
+        "$ref": "#/definitions/ScenarioSpec"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "exported_at",
+    "format",
+    "project"
+  ],
+  "title": "SimMockProjectEnvelope",
+  "type": "object"
+}

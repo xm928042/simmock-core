@@ -1,7 +1,12 @@
 //! Canonical project contract models, schemas, and format converters for SimMock.
 
+pub mod canonical;
+pub mod codegen;
 pub mod model;
 pub mod validate;
+
+pub use canonical::{canonical_sha256, project_canonical_sha256};
+pub use codegen::{render_project_schema_json, render_typescript_contracts};
 
 pub use model::{
     ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry, BankOperationSpec, BankOperationType,

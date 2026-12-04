@@ -1,7 +1,8 @@
 use simmock_protocol::{
-    validate_load_report, validate_project_secrets, BankVariableScope, BankVariableSpec,
-    DataSourceSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadReportEnvelope,
-    ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
+    canonical_sha256, project_canonical_sha256, render_project_schema_json,
+    render_typescript_contracts, validate_load_report, validate_project_secrets, BankVariableScope,
+    BankVariableSpec, DataSourceSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec,
+    LoadReportEnvelope, ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
 };
 
 const FULL_PROJECT_JSON: &str = r#"{
@@ -686,4 +687,66 @@ fn roundtrip_set_var_scenario_step() {
     let actual_value: serde_json::Value =
         serde_json::to_value(&step).expect("serialize step to json value");
     assert_eq!(actual_value, expected_value);
+}
+
+#[test]
+fn canonical_hash_ignores_key_order_whitespace_and_exported_at() {
+    let project_a: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize project A");
+
+    let scrambled_json = r#"{"assets_manifest":[{"mime_type":"text/plain","size_bytes":1024,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","relative_path":"protos/payment.proto","kind":"proto","asset_key":"proto-payment"},{"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","asset_key":"dataset-skus-csv","kind":"dataset_csv","mime_type":"text/csv","relative_path":"datasets/skus.csv","size_bytes":4096}],"exported_at":"2099-01-01T00:00:00Z","format":"simmock-project","project":{"default_port":9001,"faker_locale":"zh_CN","name":"Checkout Core Services","code":"checkout-core","description":"Multi-protocol API, programmable mock, and load workspace","base_path":"","global_headers":{"X-Service":"checkout-core"},"upstream_proxy":{"record_on_miss":false,"target_env_slug":"staging-local","enabled":false}},"environments":[]}"#;
+
+    let mut project_b: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize project B");
+    project_b.exported_at = "2099-01-01T12:34:56Z".to_string();
+
+    let hash_a = project_canonical_sha256(&project_a).expect("canonical hash A");
+    let hash_b = project_canonical_sha256(&project_b).expect("canonical hash B");
+
+    assert_eq!(hash_a.len(), 64);
+    assert!(hash_a.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+    assert_eq!(hash_a, hash_b);
+
+    let obj_one: serde_json::Value =
+        serde_json::from_str(r#"{"b": 1, "nested": {"z": true, "a": [3, 2, 1]}, "a": "x"}"#)
+            .expect("parse obj one");
+    let obj_two: serde_json::Value = serde_json::from_str(
+        "{\n  \"a\": \"x\",\n  \"nested\": {\n    \"a\": [3, 2, 1],\n    \"z\": true\n  },\n  \"b\": 1\n}",
+    )
+    .expect("parse obj two");
+    assert_eq!(
+        canonical_sha256(&obj_one).expect("hash obj one"),
+        canonical_sha256(&obj_two).expect("hash obj two")
+    );
+
+    let scrambled_project: SimMockProjectEnvelope =
+        serde_json::from_str(scrambled_json).expect("deserialize scrambled project");
+    let mut trimmed_project_a = project_a;
+    trimmed_project_a.directories.clear();
+    trimmed_project_a.environments.clear();
+    trimmed_project_a.apis.clear();
+    trimmed_project_a.bank = Default::default();
+    trimmed_project_a.scenarios.clear();
+    trimmed_project_a.load_plans.clear();
+    assert_eq!(
+        project_canonical_sha256(&trimmed_project_a).expect("hash trimmed A"),
+        project_canonical_sha256(&scrambled_project).expect("hash scrambled")
+    );
+}
+
+#[test]
+fn generated_schema_and_ts_contracts_have_no_drift() {
+    let expected_schema = render_project_schema_json();
+    let committed_schema = include_str!("../../../schemas/simmock-project.schema.json");
+    assert_eq!(
+        committed_schema, expected_schema,
+        "Schema drift detected. Run: cargo run -p simmock-protocol --bin gen-contracts"
+    );
+
+    let expected_ts = render_typescript_contracts();
+    let committed_ts = include_str!("../../../schemas/generated/contracts.ts");
+    assert_eq!(
+        committed_ts, expected_ts,
+        "TypeScript contract drift detected. Run: cargo run -p simmock-protocol --bin gen-contracts"
+    );
 }
