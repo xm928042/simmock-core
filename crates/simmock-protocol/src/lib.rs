@@ -16,7 +16,8 @@ pub use exchange::{
     ImportOptions, ImportReport, ImportStats, ImportWarningSeverity, SkippedScriptReport,
 };
 pub use importers::{
-    export_postman_collection, import_postman_collection, import_postman_environment,
+    export_openapi_json, export_openapi_yaml, export_postman_collection, import_openapi,
+    import_postman_collection, import_postman_environment,
 };
 pub use sync::{
     api_canonical_sha256, bank_canonical_sha256, classify_three_way, compute_project_sync_plan,
