@@ -2,9 +2,8 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-// Explicitly link Data Bank driver crates wired in this crate for the connector modules.
+// Explicitly link Redis driver crate wired in this crate for the Redis connector module.
 use redis as _;
-use sqlx as _;
 
 use crate::error::{self, BilingualError};
 

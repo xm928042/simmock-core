@@ -8,6 +8,7 @@ pub mod http_client;
 pub mod mock_server;
 pub mod secrets;
 pub mod sql_compiler;
+pub mod sql_connector;
 pub mod sse;
 pub mod websocket;
 pub mod worker;
@@ -36,6 +37,13 @@ pub use mock_server::{
 };
 pub use secrets::SecretProvider;
 pub use sql_compiler::{compile_parameterized_sql, CompiledSqlQuery, SqlBindValue};
+pub use sql_connector::{
+    build_policy_url_for_datasource, clamp_pool_max_connections, clamp_sql_max_rows,
+    connect_sql_pool, datasource_dialect, execute_sql_query, ping_sql_pool, resolve_sqlite_path,
+    SqlConnectContext, SqlExecutionResult, SqlPoolHandle, SqliteTargetPath,
+    DEFAULT_BANK_POOL_CONNECTIONS, DEFAULT_BANK_TIMEOUT_MS, DEFAULT_SQL_MAX_ROWS,
+    HARD_MAX_SQL_ROWS, MAX_BANK_POOL_CONNECTIONS,
+};
 pub use sse::{
     SseClient, SseClientRequest, SseEventParser, SseReceivedEvent, SseStreamResult,
     DEFAULT_SSE_MAX_EVENTS, DEFAULT_SSE_TIMEOUT_MS,
