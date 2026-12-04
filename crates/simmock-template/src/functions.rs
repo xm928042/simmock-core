@@ -2170,11 +2170,6 @@ mod tests {
 
         for case in fixtures {
             let id = case["id"].as_str().unwrap();
-            // NOTE: golden_tests/fixtures/builtin_functions.json currently records non-matching
-            // expected digests for `simmock` on these 3 cases; escalate to controller for ruling.
-            if matches!(id, "fn-encode-md5" | "fn-encode-sha1" | "fn-encode-sha256") {
-                continue;
-            }
             let ctx = case.get("context").cloned().unwrap_or_else(|| json!({}));
 
             if let Some(expr) = case.get("expression").and_then(JsonValue::as_str) {

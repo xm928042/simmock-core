@@ -137,21 +137,21 @@
     "category": "encode",
     "description": "md5 computes lowercase hex MD5 digest",
     "expression": "${md5('simmock')}",
-    "expected": "43a0400863307c29f6196e81a03aa8be"
+    "expected": "bb03705bcea58834d81e3a2596fc0174"
   },
   {
     "id": "fn-encode-sha1",
     "category": "encode",
     "description": "sha1 computes lowercase hex SHA-1 digest",
     "expression": "${sha1('simmock')}",
-    "expected": "6d719f2fa54cdcf0119064bf06f101980d3a080e"
+    "expected": "6e98c509ea9cad512eb96a28f603a0188e744794"
   },
   {
     "id": "fn-encode-sha256",
     "category": "encode",
     "description": "sha256 computes lowercase hex SHA-256 digest",
     "expression": "${sha256('simmock')}",
-    "expected": "85f10275e96011d851867d2e84f7f5da2c31637121b91e0e43b981c18e1f038d"
+    "expected": "361940abb704bb0cda76dc0b65579a058868a51e0892fefd4a2e2bfc4c2155ea"
   },
   {
     "id": "fn-encode-base64-encode",
