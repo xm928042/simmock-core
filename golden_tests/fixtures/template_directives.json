@@ -1,0 +1,369 @@
+[
+  {
+    "id": "tpl-set-basic",
+    "category": "directive_set",
+    "description": "$set declares local template variable scoped to object",
+    "input": {
+      "$set": {
+        "base": 100,
+        "tax": 13
+      },
+      "subtotal": "${base}",
+      "total": "${base + tax}"
+    },
+    "context": {},
+    "expected": {
+      "subtotal": 100,
+      "total": 113
+    }
+  },
+  {
+    "id": "tpl-set-nested-shadow",
+    "category": "directive_set",
+    "description": "Nested $set shadows outer variable without mutating outer scope",
+    "input": {
+      "$set": { "role": "guest" },
+      "outer_role": "${role}",
+      "inner": {
+        "$set": { "role": "admin" },
+        "inner_role": "${role}"
+      },
+      "after_role": "${role}"
+    },
+    "context": {},
+    "expected": {
+      "outer_role": "guest",
+      "inner": { "inner_role": "admin" },
+      "after_role": "guest"
+    }
+  },
+  {
+    "id": "tpl-if-then-true",
+    "category": "directive_if",
+    "description": "$if selects $then branch when condition evaluates truthy",
+    "input": {
+      "$if": "${req.body.vip == true}",
+      "$then": { "discount": 0.2, "tier": "gold" },
+      "$else": { "discount": 0.0, "tier": "standard" }
+    },
+    "context": { "req": { "body": { "vip": true } } },
+    "expected": { "discount": 0.2, "tier": "gold" }
+  },
+  {
+    "id": "tpl-if-else-false",
+    "category": "directive_if",
+    "description": "$if selects $else branch when condition evaluates falsy",
+    "input": {
+      "$if": "${req.body.amount >= 500}",
+      "$then": { "shipping": 0 },
+      "$else": { "shipping": 15 }
+    },
+    "context": { "req": { "body": { "amount": 120 } } },
+    "expected": { "shipping": 15 }
+  },
+  {
+    "id": "tpl-if-without-else",
+    "category": "directive_if",
+    "description": "$if without $else returns null when condition is false",
+    "input": {
+      "coupon": {
+        "$if": "${req.query.promo == 'SPRING'}",
+        "$then": "SAVE10"
+      }
+    },
+    "context": { "req": { "query": { "promo": "NONE" } } },
+    "expected": { "coupon": null }
+  },
+  {
+    "id": "tpl-switch-matched-case",
+    "category": "directive_switch",
+    "description": "$switch selects matching branch case",
+    "input": {
+      "$switch": "${req.path_params.channel}",
+      "cases": {
+        "web": { "fee_bps": 60 },
+        "app": { "fee_bps": 40 }
+      },
+      "$default": { "fee_bps": 100 }
+    },
+    "context": { "req": { "path_params": { "channel": "app" } } },
+    "expected": { "fee_bps": 40 }
+  },
+  {
+    "id": "tpl-switch-default-fallback",
+    "category": "directive_switch",
+    "description": "$switch falls back to $default when no case matches",
+    "input": {
+      "$switch": "${req.path_params.channel}",
+      "cases": {
+        "web": { "fee_bps": 60 },
+        "app": { "fee_bps": 40 }
+      },
+      "$default": { "fee_bps": 100 }
+    },
+    "context": { "req": { "path_params": { "channel": "pos" } } },
+    "expected": { "fee_bps": 100 }
+  },
+  {
+    "id": "tpl-raw-passthrough",
+    "category": "directive_raw",
+    "description": "$raw emits inner JSON untouched without template interpolation or directive expansion",
+    "input": {
+      "schema_example": {
+        "$raw": {
+          "$if": "${not_evaluated}",
+          "expr": "${req.body.literal}"
+        }
+      }
+    },
+    "context": {},
+    "expected": {
+      "schema_example": {
+        "$if": "${not_evaluated}",
+        "expr": "${req.body.literal}"
+      }
+    }
+  },
+  {
+    "id": "tpl-repeat-fixed-count",
+    "category": "directive_repeat",
+    "description": "Array head directive ${repeat(N)} generates N copies",
+    "input": [
+      "${repeat(3)}",
+      { "seq": "${loop.index + 1}", "ok": true }
+    ],
+    "context": {},
+    "expected": [
+      { "seq": 1, "ok": true },
+      { "seq": 2, "ok": true },
+      { "seq": 3, "ok": true }
+    ]
+  },
+  {
+    "id": "tpl-repeat-zero-count",
+    "category": "directive_repeat",
+    "description": "Array head directive ${repeat(0)} produces an empty array",
+    "input": [
+      "${repeat(0)}",
+      { "id": "${loop.index}" }
+    ],
+    "context": {},
+    "expected": []
+  },
+  {
+    "id": "tpl-repeat-collection-named-vars",
+    "category": "directive_repeat",
+    "description": "repeat(arr, as='item', index='idx') binds custom item and index variables",
+    "input": [
+      "${repeat(req.body.skus, as='sku', index='idx')}",
+      { "pos": "${idx}", "sku": "${sku}" }
+    ],
+    "context": { "req": { "body": { "skus": ["SKU-A", "SKU-B"] } } },
+    "expected": [
+      { "pos": 0, "sku": "SKU-A" },
+      { "pos": 1, "sku": "SKU-B" }
+    ]
+  },
+  {
+    "id": "tpl-escape-double-dollar",
+    "category": "escaping",
+    "description": "$${...} escapes template interpolation into literal ${...}",
+    "input": {
+      "snippet": "Use $${vars.token} in header"
+    },
+    "context": { "vars": { "token": "secret" } },
+    "expected": {
+      "snippet": "Use ${vars.token} in header"
+    }
+  },
+  {
+    "id": "tpl-jinja-filter-lower-and-trim",
+    "category": "filters",
+    "description": "Pipe filters lower and trim normalize user input",
+    "input": {
+      "normalized": "${req.query.tag | trim | lower}"
+    },
+    "context": { "req": { "query": { "tag": "  Checkout  " } } },
+    "expected": { "normalized": "checkout" }
+  },
+  {
+    "id": "tpl-jinja-filter-string-coerce",
+    "category": "filters",
+    "description": "Pipe filter string converts integer to string inside expression",
+    "input": {
+      "label": "${'order-' ~ (42 | string)}"
+    },
+    "context": {},
+    "expected": { "label": "order-42" }
+  },
+  {
+    "id": "tpl-slice-and-logical-ops",
+    "category": "expressions",
+    "description": "Array slicing and boolean logic evaluate inside sandboxed expressions",
+    "input": {
+      "top_two": "${items[0:2]}",
+      "eligible": "${flag_a and not flag_b}"
+    },
+    "context": {
+      "items": ["alpha", "beta", "gamma"],
+      "flag_a": true,
+      "flag_b": false
+    },
+    "expected": {
+      "top_two": ["alpha", "beta"],
+      "eligible": true
+    }
+  },
+  {
+    "id": "tpl-readonly-dict-get-existing",
+    "category": "readonly_methods",
+    "description": "Read-only .get(key, default) returns existing value when present",
+    "input": {
+      "region": "${req.headers.get('x-region', 'cn-north')}"
+    },
+    "context": { "req": { "headers": { "x-region": "ap-east" } } },
+    "expected": { "region": "ap-east" }
+  },
+  {
+    "id": "tpl-readonly-dict-get-fallback",
+    "category": "readonly_methods",
+    "description": "Read-only .get(key, default) returns fallback when key is absent",
+    "input": {
+      "region": "${req.headers.get('x-region', 'cn-north')}"
+    },
+    "context": { "req": { "headers": {} } },
+    "expected": { "region": "cn-north" }
+  },
+  {
+    "id": "tpl-readonly-dict-keys-values",
+    "category": "readonly_methods",
+    "description": "Read-only .keys() and .values() inspect map without mutation",
+    "input": {
+      "key_count": "${meta.keys() | length}",
+      "val_list": "${meta.values()}"
+    },
+    "context": { "meta": { "a": 1, "b": 2 } },
+    "expected": { "key_count": 2, "val_list": [1, 2] }
+  },
+  {
+    "id": "tpl-schema-dollar-id-exempt",
+    "category": "exemption",
+    "description": "JSON Schema $id property is exempted from SimMock directive validation",
+    "input": {
+      "$id": "https://simmock.dev/schemas/order.json",
+      "title": "Order"
+    },
+    "context": {},
+    "expected": {
+      "$id": "https://simmock.dev/schemas/order.json",
+      "title": "Order"
+    }
+  },
+  {
+    "id": "tpl-strict-undefined-error",
+    "category": "error_strict_undefined",
+    "description": "Accessing undefined variable without default triggers StrictUndefined bilingual error",
+    "input": {
+      "buyer": "${req.body.missing_field}"
+    },
+    "context": { "req": { "body": {} } },
+    "expected_error": "template.undefined_variable"
+  },
+  {
+    "id": "tpl-forbidden-mutable-method",
+    "category": "error_sandbox",
+    "description": "Mutable container methods like .pop() are blocked in sandbox",
+    "input": {
+      "bad": "${items.pop()}"
+    },
+    "context": { "items": [1, 2, 3] },
+    "expected_error": "template.forbidden_method"
+  },
+  {
+    "id": "tpl-disabled-jinja-block-syntax",
+    "category": "syntax_sandbox",
+    "description": "Jinja block tags {% ... %} are disabled and emitted as literal text",
+    "input": {
+      "text": "{% if true %}hack{% endif %}"
+    },
+    "context": {},
+    "expected_text": "{% if true %}hack{% endif %}"
+  },
+  {
+    "id": "tpl-error-repeat-as-object-key",
+    "category": "error_diagnostic",
+    "description": "Using $repeat as an object key instead of array head expression triggers diagnostic",
+    "input": {
+      "$repeat": 3,
+      "item": { "ok": true }
+    },
+    "context": {},
+    "expected_error": "template.directive_repeat_object_key"
+  },
+  {
+    "id": "tpl-error-directive-case-typo",
+    "category": "error_diagnostic",
+    "description": "Mis-cased $Repeat directive triggers diagnostic",
+    "input": [
+      "${Repeat(2)}",
+      { "id": 1 }
+    ],
+    "context": {},
+    "expected_error": "template.unknown_directive"
+  },
+  {
+    "id": "tpl-error-directive-spelling-typo",
+    "category": "error_diagnostic",
+    "description": "Typo directive $swtich triggers bilingual suggestion diagnostic",
+    "input": {
+      "$swtich": "${status}",
+      "cases": { "ok": 1 }
+    },
+    "context": { "status": "ok" },
+    "expected_error": "template.directive_typo"
+  },
+  {
+    "id": "tpl-error-homoglyph-directive",
+    "category": "error_diagnostic",
+    "description": "Cyrillic homoglyph in directive key $іf is rejected with diagnostic",
+    "input": {
+      "$іf": "${true}",
+      "$then": 1
+    },
+    "context": {},
+    "expected_error": "template.directive_homoglyph"
+  },
+  {
+    "id": "tpl-budget-max-repeat-exceeded",
+    "category": "budget_guard",
+    "description": "repeat() exceeding DEFAULT_MAX_REPEAT_ITEMS (10000) is aborted by RenderBudget",
+    "input": [
+      "${repeat(10001)}",
+      { "n": "${loop.index}" }
+    ],
+    "context": {},
+    "budget": {
+      "timeout_ms": 5000,
+      "max_output_bytes": 1048576,
+      "max_depth": 64,
+      "max_repeat_items": 10000
+    },
+    "expected_error": "template.budget_exceeded"
+  },
+  {
+    "id": "tpl-budget-max-depth-exceeded",
+    "category": "budget_guard",
+    "description": "AST nesting exceeding DEFAULT_MAX_DEPTH (64) is rejected before stack overflow",
+    "input": {
+      "nested_depth": 65
+    },
+    "context": {},
+    "budget": {
+      "timeout_ms": 5000,
+      "max_output_bytes": 1048576,
+      "max_depth": 64,
+      "max_repeat_items": 10000
+    },
+    "expected_error": "template.budget_exceeded"
+  }
+]

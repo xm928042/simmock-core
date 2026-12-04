@@ -1,0 +1,255 @@
+[
+  {
+    "id": "faker-cn-id-card",
+    "category": "cn_checksum",
+    "description": "id_card_cn() emits 18-char GB11643 ID with valid admin code, leap-year date, and mod-11 check digit",
+    "expression": "${faker.id_card_cn()}",
+    "expected": {
+      "length": 18,
+      "pattern": "^[1-8][0-9]{5}(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9X]$",
+      "checksum": "gb11643_mod11"
+    }
+  },
+  {
+    "id": "faker-cn-bank-card-default",
+    "category": "cn_checksum",
+    "description": "bank_card_cn() emits 16-19 digit UnionPay BIN card passing Luhn checksum",
+    "expression": "${faker.bank_card_cn()}",
+    "expected": {
+      "min_length": 16,
+      "max_length": 19,
+      "pattern": "^62[0-9]{14,17}$",
+      "checksum": "luhn"
+    }
+  },
+  {
+    "id": "faker-cn-bank-card-fixed-len",
+    "category": "cn_checksum",
+    "description": "bank_card_cn(19) emits exact 19-digit UnionPay card passing Luhn checksum",
+    "expression": "${faker.bank_card_cn(19)}",
+    "expected": {
+      "length": 19,
+      "pattern": "^62[0-9]{17}$",
+      "checksum": "luhn"
+    }
+  },
+  {
+    "id": "faker-cn-plate-fuel-and-ev",
+    "category": "cn_checksum",
+    "description": "plate_cn() produces valid 7-char fuel plate or 8-char EV plate (D/F) excluding I and O",
+    "expression": "${faker.plate_cn()}",
+    "expected": {
+      "allowed_lengths": [7, 8],
+      "forbidden_chars": ["I", "O"],
+      "ev_markers": ["D", "F"]
+    }
+  },
+  {
+    "id": "faker-cn-uscc",
+    "category": "cn_checksum",
+    "description": "uscc() emits 18-char GB32100 Unified Social Credit Code excluding I/O/S/V/Z with mod-31 check char",
+    "expression": "${faker.uscc()}",
+    "expected": {
+      "length": 18,
+      "forbidden_chars": ["I", "O", "S", "V", "Z"],
+      "checksum": "gb32100_mod31"
+    }
+  },
+  {
+    "id": "faker-cn-mobile-cmcc",
+    "category": "cn_mobile",
+    "description": "mobile('cmcc') and mobile('移动') emit 11-digit China Mobile prefix",
+    "expression": "${faker.mobile('cmcc')}",
+    "expected": {
+      "length": 11,
+      "pattern": "^1(3[4-9]|4[78]|5[012789]|7[28]|8[23478]|9[578])[0-9]{8}$"
+    }
+  },
+  {
+    "id": "faker-cn-mobile-cucc",
+    "category": "cn_mobile",
+    "description": "mobile('联通') emits 11-digit China Unicom prefix",
+    "expression": "${faker.mobile('联通')}",
+    "expected": {
+      "length": 11,
+      "pattern": "^1(3[012]|4[56]|5[56]|6[6]|7[156]|8[56]|9[6])[0-9]{8}$"
+    }
+  },
+  {
+    "id": "faker-cn-mobile-chinatelecom",
+    "category": "cn_mobile",
+    "description": "mobile('chinatelecom') emits 11-digit China Telecom prefix",
+    "expression": "${faker.mobile('chinatelecom')}",
+    "expected": {
+      "length": 11,
+      "pattern": "^1(33|49|53|7[37]|8[019]|9[0139])[0-9]{8}$"
+    }
+  },
+  {
+    "id": "faker-cn-mobile-invalid-operator",
+    "category": "error_bilingual",
+    "description": "mobile('unknown_carrier') returns bilingual operator error",
+    "expression": "${faker.mobile('unknown_carrier')}",
+    "expected_error": "faker.unknown_mobile_operator"
+  },
+  {
+    "id": "faker-locale-default-none",
+    "category": "locale_resolution",
+    "description": "Unspecified locale resolves to default zh_CN without fallback",
+    "locale_tag": null,
+    "expected": { "resolved_code": "zh_CN", "used_fallback": false }
+  },
+  {
+    "id": "faker-locale-zh-cn",
+    "category": "locale_resolution",
+    "description": "Embedded locale zh_CN and short_code zh resolve cleanly",
+    "locale_tag": "zh_CN",
+    "short_code": "zh",
+    "expected": {
+      "resolved_code": "zh_CN",
+      "used_fallback": false,
+      "by_short_code": "zh_CN"
+    }
+  },
+  {
+    "id": "faker-locale-zh-tw",
+    "category": "locale_resolution",
+    "description": "Embedded locale zh_TW and short_code zh_tw resolve cleanly",
+    "locale_tag": "zh_TW",
+    "short_code": "zh_tw",
+    "expected": {
+      "resolved_code": "zh_TW",
+      "used_fallback": false,
+      "by_short_code": "zh_TW"
+    }
+  },
+  {
+    "id": "faker-locale-en-neutral-priority",
+    "category": "locale_resolution",
+    "description": "Short tag 'en' resolves to neutral 'en' rather than en_US",
+    "locale_tag": "en",
+    "short_code": "en",
+    "expected": {
+      "resolved_code": "en",
+      "used_fallback": false,
+      "by_short_code": "en"
+    }
+  },
+  {
+    "id": "faker-locale-en-us",
+    "category": "locale_resolution",
+    "description": "Embedded locale en_US and short_code en_us resolve cleanly",
+    "locale_tag": "en_US",
+    "short_code": "en_us",
+    "expected": {
+      "resolved_code": "en_US",
+      "used_fallback": false,
+      "by_short_code": "en_US"
+    }
+  },
+  {
+    "id": "faker-locale-en-gb",
+    "category": "locale_resolution",
+    "description": "Embedded locale en_GB and short_code en_gb resolve cleanly",
+    "locale_tag": "en_GB",
+    "short_code": "en_gb",
+    "expected": {
+      "resolved_code": "en_GB",
+      "used_fallback": false,
+      "by_short_code": "en_GB"
+    }
+  },
+  {
+    "id": "faker-locale-ja-jp",
+    "category": "locale_resolution",
+    "description": "Embedded locale ja-JP (hyphenated) and short_code ja resolve cleanly",
+    "locale_tag": "ja-JP",
+    "short_code": "ja",
+    "expected": {
+      "resolved_code": "ja_JP",
+      "used_fallback": false,
+      "by_short_code": "ja_JP"
+    }
+  },
+  {
+    "id": "faker-locale-ko-kr",
+    "category": "locale_resolution",
+    "description": "Embedded locale ko_KR and short_code ko resolve cleanly",
+    "locale_tag": "ko_KR",
+    "short_code": "ko",
+    "expected": {
+      "resolved_code": "ko_KR",
+      "used_fallback": false,
+      "by_short_code": "ko_KR"
+    }
+  },
+  {
+    "id": "faker-locale-de-fr-es-pt-ru",
+    "category": "locale_resolution",
+    "description": "Embedded European and LatAm locales de_DE, fr_FR, es_ES, pt_BR, ru_RU resolve by short code",
+    "locale_tag": "de_DE",
+    "short_code": "ru",
+    "expected": {
+      "resolved_code": "de_DE",
+      "used_fallback": false,
+      "by_short_code": "ru_RU"
+    }
+  },
+  {
+    "id": "faker-locale-fr-es-pt",
+    "category": "locale_resolution",
+    "description": "Embedded fr_FR, es_ES, pt_BR resolve with short code pt -> pt_BR",
+    "locale_tag": "fr_FR",
+    "short_code": "pt",
+    "expected": {
+      "resolved_code": "fr_FR",
+      "used_fallback": false,
+      "by_short_code": "pt_BR"
+    }
+  },
+  {
+    "id": "faker-locale-es-es",
+    "category": "locale_resolution",
+    "description": "Embedded es_ES resolves cleanly with short code es",
+    "locale_tag": "es_ES",
+    "short_code": "es",
+    "expected": {
+      "resolved_code": "es_ES",
+      "used_fallback": false,
+      "by_short_code": "es_ES"
+    }
+  },
+  {
+    "id": "faker-locale-unknown-fallback",
+    "category": "locale_fallback",
+    "description": "Unsupported locale code yo_NG falls back to neutral en with warning",
+    "locale_tag": "yo_NG",
+    "short_code": "xx",
+    "expected": {
+      "resolved_code": "en",
+      "used_fallback": true,
+      "by_short_code": null
+    }
+  },
+  {
+    "id": "faker-error-missing-parens",
+    "category": "error_bilingual",
+    "description": "Omitting parentheses on faker method (${faker.name}) produces bilingual diagnostic",
+    "expression": "${faker.name}",
+    "expected_error": "faker.missing_parens"
+  },
+  {
+    "id": "faker-error-unknown-member",
+    "category": "error_bilingual",
+    "description": "Calling nonexistent faker method produces bilingual diagnostic",
+    "expression": "${faker.nonexistent_field()}",
+    "expected_error": "faker.unknown_member"
+  },
+  {
+    "id": "faker-error-locale-concept-unsupported",
+    "category": "error_bilingual",
+    "description": "Invoking CN-specific id_card_cn on non-CN locale emits bilingual regional concept error",
+    "expression": "${faker('ja_JP').id_card_cn()}",
+    "expected_error": "faker.locale_concept_unsupported"
+  }
+]

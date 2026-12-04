@@ -1,0 +1,286 @@
+[
+  {
+    "id": "match-route-precedence-exact-over-template",
+    "category": "route_precedence",
+    "description": "Exact literal route /orders/summary outranks template route /orders/{id}",
+    "match_type": "exact",
+    "candidates": [
+      { "api_key": "GET:/orders/{id}", "match_type": "template", "priority": 100 },
+      { "api_key": "GET:/orders/summary", "match_type": "exact", "priority": 0 }
+    ],
+    "request": { "method": "GET", "path": "/orders/summary" },
+    "expected": { "matched_api_key": "GET:/orders/summary", "match_type": "exact" }
+  },
+  {
+    "id": "match-route-precedence-template-over-contains",
+    "category": "route_precedence",
+    "description": "Template route /users/{id} outranks contains route 'users'",
+    "match_type": "template",
+    "candidates": [
+      { "api_key": "GET:contains:users", "match_type": "contains", "priority": 50 },
+      { "api_key": "GET:/users/{id}", "match_type": "template", "priority": 1 }
+    ],
+    "request": { "method": "GET", "path": "/users/42" },
+    "expected": {
+      "matched_api_key": "GET:/users/{id}",
+      "match_type": "template",
+      "path_params": { "id": "42" }
+    }
+  },
+  {
+    "id": "match-route-precedence-contains-over-regex",
+    "category": "route_precedence",
+    "description": "Contains route outranks regex route regardless of priority",
+    "match_type": "contains",
+    "candidates": [
+      { "api_key": "POST:^/pay/.*$", "match_type": "regex", "priority": 99 },
+      { "api_key": "POST:contains:/pay/refund", "match_type": "contains", "priority": 0 }
+    ],
+    "request": { "method": "POST", "path": "/pay/refund/batch" },
+    "expected": { "matched_api_key": "POST:contains:/pay/refund", "match_type": "contains" }
+  },
+  {
+    "id": "match-route-priority-tiebreaker",
+    "category": "route_precedence",
+    "description": "Same match_type resolves tie by priority DESC then sort_order ASC",
+    "match_type": "regex",
+    "candidates": [
+      { "api_key": "GET:^/items/[0-9]+$", "match_type": "regex", "priority": 5, "sort_order": 0 },
+      { "api_key": "GET:^/items/42$", "match_type": "regex", "priority": 20, "sort_order": 1 }
+    ],
+    "request": { "method": "GET", "path": "/items/42" },
+    "expected": { "matched_api_key": "GET:^/items/42$", "match_type": "regex" }
+  },
+  {
+    "id": "match-op-equal-to",
+    "category": "operators",
+    "description": "equalTo matches exact JSONPath field value",
+    "operator": "equalTo",
+    "match_mode": "all",
+    "rule": { "target": "jsonpath:$.currency", "operator": "equalTo", "expected": "CNY" },
+    "input": { "currency": "CNY" },
+    "expected": { "matched": true }
+  },
+  {
+    "id": "match-op-not-equal",
+    "category": "operators",
+    "description": "notEqual succeeds when field differs from disallowed value",
+    "operator": "notEqual",
+    "rule": { "target": "jsonpath:$.status", "operator": "notEqual", "expected": "CANCELLED" },
+    "input": { "status": "PAID" },
+    "expected": { "matched": true }
+  },
+  {
+    "id": "match-op-contains",
+    "category": "operators",
+    "description": "contains matches substring inside header or JSON string",
+    "operator": "contains",
+    "rule": { "target": "header:user-agent", "operator": "contains", "expected": "SimMock" },
+    "input": { "headers": { "User-Agent": "SimMock-Runner/0.1" } },
+    "expected": { "matched": true }
+  },
+  {
+    "id": "match-op-not-contains",
+    "category": "operators",
+    "description": "notContains fails when forbidden substring appears",
+    "operator": "notContains",
+    "rule": { "target": "jsonpath:$.note", "operator": "notContains", "expected": "test" },
+    "input": { "note": "smoke test payload" },
+    "expected": { "matched": false }
+  },
+  {
+    "id": "match-op-matches-linear-regex",
+    "category": "operators",
+    "description": "matches evaluates linear-time Rust regex without backtracking DoS",
+    "operator": "matches",
+    "rule": { "target": "jsonpath:$.order_no", "operator": "matches", "expected": "^ORD-[0-9]{6}$" },
+    "input": { "order_no": "ORD-202612" },
+    "expected": { "matched": true }
+  },
+  {
+    "id": "match-op-matches-invalid-regex-error",
+    "category": "operators",
+    "description": "Invalid regex pattern emits non-crashing bilingual MatchDiagnostics error",
+    "operator": "matches",
+    "rule": { "target": "jsonpath:$.order_no", "operator": "matches", "expected": "^ORD-[0-9" },
+    "input": { "order_no": "ORD-202612" },
+    "expected_error": "matcher.invalid_regex"
+  },
+  {
+    "id": "match-op-exists",
+    "category": "operators",
+    "description": "exists succeeds when target JSONPath resolves to present key",
+    "operator": "exists",
+    "rule": { "target": "jsonpath:$.trace_id", "operator": "exists" },
+    "input": { "trace_id": "abc" },
+    "expected": { "matched": true }
+  },
+  {
+    "id": "match-op-absent",
+    "category": "operators",
+    "description": "absent succeeds when target JSONPath field is missing",
+    "operator": "absent",
+    "rule": { "target": "jsonpath:$.debug_token", "operator": "absent" },
+    "input": { "amount": 99 },
+    "expected": { "matched": true }
+  },
+  {
+    "id": "match-mode-any-vs-all",
+    "category": "stub_specificity",
+    "description": "match_mode 'any' succeeds when one of multiple predicates passes and ranks below 'all' multi-predicate stub",
+    "match_mode": "any",
+    "stub_all": { "match_mode": "all", "match_headers": { "x-tenant": "acme" }, "match_query": { "dry": "true" } },
+    "stub_any": { "match_mode": "any", "match_headers": { "x-tenant": "acme" }, "match_query": { "dry": "false" } },
+    "request": { "headers": { "X-Tenant": "acme" }, "query": { "dry": "true" } },
+    "expected": { "matched_stub": "stub_all", "specificity_winner": "stub_all" }
+  },
+  {
+    "id": "match-dynamic-expected-var",
+    "category": "dynamic_vars",
+    "description": "Expected operand supports ${vars.*} dynamic context substitution",
+    "operator": "equalTo",
+    "vars": { "expected_tenant": "tenant-alpha" },
+    "rule": { "target": "header:x-tenant-id", "operator": "equalTo", "expected": "${vars.expected_tenant}" },
+    "request": { "headers": { "X-Tenant-Id": "tenant-alpha" } },
+    "expected": { "matched": true }
+  },
+  {
+    "id": "match-graphql-operation-and-vars",
+    "category": "protocol_graphql",
+    "description": "GraphQL matcher routes by operationName and variables JSONPath",
+    "protocol": "graphql",
+    "match_type": "exact",
+    "operator": "equalTo",
+    "request": {
+      "method": "POST",
+      "path": "/graphql",
+      "body": {
+        "operationName": "GetOrder",
+        "variables": { "id": "ord_900" },
+        "query": "query GetOrder($id: ID!) { order(id: $id) { status } }"
+      }
+    },
+    "expected": { "matched": true, "operationName": "GetOrder" }
+  },
+  {
+    "id": "match-sse-stream-events",
+    "category": "protocol_sse",
+    "description": "SSE stub matches Accept header and emits ordered event frames",
+    "protocol": "sse",
+    "match_type": "exact",
+    "operator": "contains",
+    "request": {
+      "method": "GET",
+      "path": "/streams/orders",
+      "headers": { "Accept": "text/event-stream" }
+    },
+    "expected": {
+      "matched": true,
+      "events": [
+        { "event": "progress", "id": "1" },
+        { "event": "done", "id": "2" }
+      ]
+    }
+  },
+  {
+    "id": "match-ws-handshake-subprotocol",
+    "category": "protocol_websocket",
+    "description": "WebSocket handshake matches path and Sec-WebSocket-Protocol header",
+    "protocol": "websocket",
+    "match_type": "exact",
+    "operator": "equalTo",
+    "request": {
+      "method": "GET",
+      "path": "/ws/ticker",
+      "headers": { "Upgrade": "websocket", "Sec-WebSocket-Protocol": "simmock.json" }
+    },
+    "expected_status": 101
+  },
+  {
+    "id": "match-ws-on-connect-and-on-message",
+    "category": "protocol_websocket",
+    "description": "WebSocket on_connect sends welcome frame and on_message matches inbound 'ping'",
+    "protocol": "websocket",
+    "operator": "contains",
+    "inbound_frame": { "frame_type": "text", "payload": "{\"op\":\"ping\"}" },
+    "expected": {
+      "on_connect_count": 1,
+      "replies": [{ "frame_type": "text", "payload": "{\"op\":\"pong\"}" }]
+    }
+  },
+  {
+    "id": "match-grpc-unary-service-method-metadata",
+    "category": "protocol_grpc",
+    "description": "gRPC matcher routes /payment.PaymentService/Authorize and validates x-trace-id metadata",
+    "protocol": "grpc",
+    "match_type": "exact",
+    "operator": "exists",
+    "request": {
+      "path": "/payment.PaymentService/Authorize",
+      "metadata": { "x-trace-id": "tr-98765" },
+      "body_json": { "amount_cents": 2500, "currency": "CNY" }
+    },
+    "expected": { "matched": true, "grpc_status": "OK" }
+  },
+  {
+    "id": "match-grpc-server-streaming-body",
+    "category": "protocol_grpc",
+    "description": "gRPC server_streaming matches decoded protobuf JSON body predicate",
+    "protocol": "grpc",
+    "match_type": "exact",
+    "operator": "equalTo",
+    "request": {
+      "path": "/payment.PaymentService/WatchSettlements",
+      "body_json": { "merchant_id": "mch-101" }
+    },
+    "expected": { "matched": true, "call_type": "server_streaming" }
+  },
+  {
+    "id": "match-templatize-array-repeat",
+    "category": "templatize",
+    "description": "templatize collapses homogeneous JSON arrays into ${repeat(N)} AST directive",
+    "input": {
+      "items": [
+        { "id": 1, "name": "alpha" },
+        { "id": 2, "name": "beta" },
+        { "id": 3, "name": "gamma" }
+      ]
+    },
+    "expected": {
+      "has_repeat_directive": true,
+      "repeat_count": 3
+    }
+  },
+  {
+    "id": "match-templatize-uuid-and-mobile",
+    "category": "templatize",
+    "description": "templatize infers ${uuid()} and ${faker.mobile()} from sample payload",
+    "input": {
+      "request_id": "550e8400-e29b-41d4-a716-446655440000",
+      "phone": "13800138000"
+    },
+    "expected": {
+      "request_id": "${uuid()}",
+      "phone": "${faker.mobile()}"
+    }
+  },
+  {
+    "id": "match-schema-diff-missing-and-type-mismatch",
+    "category": "schema_diff",
+    "description": "schema_diff detects missing required key and number-vs-string type drift",
+    "expected_schema": { "order_no": "string", "amount": "number", "currency": "string" },
+    "actual_payload": { "order_no": "ORD-1", "amount": "99.5" },
+    "expected": {
+      "diff_count": 2,
+      "kinds": ["type_mismatch", "missing_field"]
+    }
+  },
+  {
+    "id": "match-schema-diff-exact-clean",
+    "category": "schema_diff",
+    "description": "schema_diff returns zero diffs when actual response matches mock contract",
+    "expected_schema": { "ok": "boolean", "code": "number" },
+    "actual_payload": { "ok": true, "code": 0 },
+    "expected": { "diff_count": 0 }
+  }
+]

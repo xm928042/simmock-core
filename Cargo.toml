@@ -7,6 +7,7 @@ members = [
     "crates/simmock-protocol",
     "crates/simmock-runner",
     "crates/simmock-cli",
+    "golden_tests",
 ]
 
 [workspace.package]
