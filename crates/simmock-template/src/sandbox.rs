@@ -17,6 +17,7 @@ use crate::error::{
     BILINGUAL_ERR_PREFIX,
 };
 use crate::functions::{register_builtin_functions, TemplateRuntimeState};
+use crate::http::GuardedHttpClient;
 
 const FORBIDDEN_CONTAINER_METHODS: &[&str] = &[
     "pop",
@@ -1062,6 +1063,20 @@ impl SandboxEvaluator {
     #[must_use]
     pub fn runtime_state(&self) -> &Arc<Mutex<TemplateRuntimeState>> {
         &self.runtime_state
+    }
+
+    /// Attaches a [`GuardedHttpClient`] to this evaluator's runtime state.
+    #[must_use]
+    pub fn with_http_client(self, client: GuardedHttpClient) -> Self {
+        self.set_http_client(Some(client));
+        self
+    }
+
+    /// Sets or clears the [`GuardedHttpClient`] on this evaluator's runtime state.
+    pub fn set_http_client(&self, client: Option<GuardedHttpClient>) {
+        if let Ok(mut guard) = self.runtime_state.lock() {
+            guard.set_http_client(client);
+        }
     }
 
     /// Returns an immutable reference to the underlying [`minijinja::Environment`].

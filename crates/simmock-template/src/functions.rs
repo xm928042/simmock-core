@@ -2,7 +2,7 @@
 //! and per-engine [`TemplateRuntimeState`] for `simmock-template`.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::budget::RenderBudget;
 use crate::error::{encode_jinja_error, BilingualError};
+use crate::http::{GuardedHttpClient, HttpExecutionError, HttpRequestSpec, HttpResponsePayload};
 use crate::sandbox::{jinja_to_json, json_to_jinja, DeferredFakerErrorObject, ReadOnlySeq};
 
 const ALPHANUMERIC_CHARSET: &[u8] =
@@ -74,13 +75,15 @@ impl SnowflakeGenerator {
 }
 
 /// Shared mutable runtime state for built-in template functions
-/// (seedable PRNG, monotonic Snowflake generator, `incr` counters, and active [`RenderBudget`]).
+/// (seedable PRNG, monotonic Snowflake generator, `incr` counters, active [`RenderBudget`],
+/// and optional [`GuardedHttpClient`]).
 #[derive(Debug)]
 pub struct TemplateRuntimeState {
     rng: SmallRng,
     snowflake: SnowflakeGenerator,
     incr_counters: HashMap<String, i64>,
     budget: RenderBudget,
+    http_client: Option<GuardedHttpClient>,
 }
 
 impl Default for TemplateRuntimeState {
@@ -98,6 +101,7 @@ impl TemplateRuntimeState {
             snowflake: SnowflakeGenerator::new(1),
             incr_counters: HashMap::new(),
             budget,
+            http_client: None,
         }
     }
 
@@ -109,7 +113,26 @@ impl TemplateRuntimeState {
             snowflake: SnowflakeGenerator::new(1),
             incr_counters: HashMap::new(),
             budget,
+            http_client: None,
         }
+    }
+
+    /// Attaches a [`GuardedHttpClient`] to this runtime state.
+    #[must_use]
+    pub fn with_http_client(mut self, client: GuardedHttpClient) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    /// Updates or clears the attached [`GuardedHttpClient`].
+    pub fn set_http_client(&mut self, client: Option<GuardedHttpClient>) {
+        self.http_client = client;
+    }
+
+    /// Returns the attached [`GuardedHttpClient`], if configured.
+    #[must_use]
+    pub fn http_client(&self) -> Option<&GuardedHttpClient> {
+        self.http_client.as_ref()
     }
 
     /// Returns the active [`RenderBudget`].
@@ -1181,7 +1204,399 @@ fn numeric_extremum(
     Ok(best.to_jinja())
 }
 
-/// Registers all 36 non-HTTP built-in template functions on the given [`minijinja::Environment`].
+fn map_lookup(map: &Value, key: &str) -> Result<Option<Value>, JinjaError> {
+    let val = map.get_item(&Value::from(key))?;
+    if val.is_undefined() {
+        return Ok(None);
+    }
+    check_no_deferred_error(&val)?;
+    Ok(Some(val))
+}
+
+fn extract_http_headers(func: &str, val: &Value) -> Result<BTreeMap<String, String>, JinjaError> {
+    if val.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    if val.kind() != ValueKind::Map {
+        return Err(invalid_arg(
+            func,
+            format!("headers 必须为对象映射，实际类型 `{}`", val.kind()),
+            format!("headers must be a map object, got `{}`", val.kind()),
+        ));
+    }
+    let mut out = BTreeMap::new();
+    for k in val.try_iter()? {
+        let Some(key_str) = k.as_str() else {
+            return Err(invalid_arg(
+                func,
+                "headers 键必须为字符串",
+                "header keys must be strings",
+            ));
+        };
+        let v = val.get_item(&k)?;
+        check_no_deferred_error(&v)?;
+        if v.is_undefined() {
+            return Err(JinjaError::from(ErrorKind::UndefinedError));
+        }
+        let val_str = match v.kind() {
+            ValueKind::String => v.as_str().unwrap_or_default().to_owned(),
+            ValueKind::Number | ValueKind::Bool => v.to_string(),
+            other => {
+                return Err(invalid_arg(
+                    func,
+                    format!("header `{key_str}` 的值必须为标量，实际类型 `{other}`"),
+                    format!("header `{key_str}` value must be a scalar, got `{other}`"),
+                ));
+            }
+        };
+        out.insert(key_str.to_owned(), val_str);
+    }
+    Ok(out)
+}
+
+fn extract_http_body(func: &str, val: &Value) -> Result<Option<String>, JinjaError> {
+    check_no_deferred_error(val)?;
+    if val.is_undefined() {
+        return Err(JinjaError::from(ErrorKind::UndefinedError));
+    }
+    if val.is_none() {
+        return Ok(None);
+    }
+    if let Some(s) = val.as_str() {
+        return Ok(Some(s.to_owned()));
+    }
+    let json_val =
+        jinja_to_json(val).map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
+    let serialized = serde_json::to_string(&json_val).map_err(|e| {
+        invalid_arg(
+            func,
+            format!("请求体 JSON 序列化失败：{e}"),
+            format!("failed to serialize request body as JSON: {e}"),
+        )
+    })?;
+    Ok(Some(serialized))
+}
+
+fn extract_http_timeout(func: &str, val: &Value) -> Result<Option<u64>, JinjaError> {
+    if val.is_none() {
+        return Ok(None);
+    }
+    let ms = expect_i64(func, val)?;
+    if ms <= 0 {
+        return Err(invalid_arg(
+            func,
+            "timeout_ms 必须大于 0",
+            "timeout_ms must be greater than 0",
+        ));
+    }
+    Ok(Some(ms as u64))
+}
+
+fn parse_opts_fields(
+    func: &str,
+    opts: &Value,
+    default_method: Option<&str>,
+    override_url: Option<&str>,
+) -> Result<HttpRequestSpec, JinjaError> {
+    if opts.kind() != ValueKind::Map {
+        return Err(invalid_arg(
+            func,
+            format!("请求选项 opts 必须为对象，实际类型 `{}`", opts.kind()),
+            format!("request opts must be an object, got `{}`", opts.kind()),
+        ));
+    }
+
+    let method = match map_lookup(opts, "method")? {
+        Some(v) if !v.is_none() => {
+            let m = expect_str(func, &v)?.trim().to_ascii_uppercase();
+            if m.is_empty() {
+                return Err(invalid_arg(
+                    func,
+                    "HTTP method 不能为空",
+                    "HTTP method must not be empty",
+                ));
+            }
+            m
+        }
+        _ => match default_method {
+            Some(m) => m.to_owned(),
+            None => {
+                return Err(invalid_arg(
+                    func,
+                    "请求选项缺少必填字段 `method`",
+                    "request opts missing required field `method`",
+                ));
+            }
+        },
+    };
+
+    let url = if let Some(u) = override_url {
+        u.to_owned()
+    } else {
+        match map_lookup(opts, "url")? {
+            Some(v) if !v.is_none() => expect_str(func, &v)?.to_owned(),
+            _ => {
+                return Err(invalid_arg(
+                    func,
+                    "请求选项缺少必填字段 `url`",
+                    "request opts missing required field `url`",
+                ));
+            }
+        }
+    };
+    if url.trim().is_empty() {
+        return Err(invalid_arg(
+            func,
+            "请求 URL 不能为空",
+            "request URL must not be empty",
+        ));
+    }
+
+    let headers = match map_lookup(opts, "headers")? {
+        Some(v) => extract_http_headers(func, &v)?,
+        None => BTreeMap::new(),
+    };
+    let body = match map_lookup(opts, "body")? {
+        Some(v) => extract_http_body(func, &v)?,
+        None => None,
+    };
+    let timeout_ms = match map_lookup(opts, "timeout_ms")? {
+        Some(v) => extract_http_timeout(func, &v)?,
+        None => None,
+    };
+
+    Ok(HttpRequestSpec {
+        method,
+        url,
+        headers,
+        body,
+        timeout_ms,
+    })
+}
+
+fn parse_url_and_optional_opts(func: &str, args: &[Value]) -> Result<HttpRequestSpec, JinjaError> {
+    if args.len() == 1 && args[0].kind() == ValueKind::Map {
+        return parse_opts_fields(func, &args[0], Some("GET"), None);
+    }
+    let url = expect_str(func, &args[0])?;
+    if url.trim().is_empty() {
+        return Err(invalid_arg(
+            func,
+            "请求 URL 不能为空",
+            "request URL must not be empty",
+        ));
+    }
+    if args.len() == 2 && !args[1].is_none() {
+        return parse_opts_fields(func, &args[1], Some("GET"), Some(url));
+    }
+    Ok(HttpRequestSpec {
+        method: "GET".to_owned(),
+        url: url.to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: None,
+    })
+}
+
+fn take_http_client_and_max_bytes(
+    state: &Arc<Mutex<TemplateRuntimeState>>,
+    func: &str,
+) -> Result<(GuardedHttpClient, usize), JinjaError> {
+    let guard = lock_state(state, func)?;
+    let max_bytes = guard.budget.max_output_bytes;
+    let client = guard.http_client().cloned().ok_or_else(|| {
+        encode_jinja_error(
+            ErrorKind::InvalidOperation,
+            &BilingualError::template_http_disabled(func),
+        )
+    })?;
+    Ok((client, max_bytes))
+}
+
+fn check_response_body_budget(
+    resp: &HttpResponsePayload,
+    max_bytes: usize,
+) -> Result<(), JinjaError> {
+    if resp.body.len() > max_bytes {
+        return Err(budget_exceeded(
+            format!(
+                "HTTP 响应体长度 {} 字节超出预算 {max_bytes}",
+                resp.body.len()
+            ),
+            format!(
+                "HTTP response body size ({}) exceeds max_output_bytes ({max_bytes})",
+                resp.body.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn response_to_jinja(resp: &HttpResponsePayload) -> Value {
+    let json_val = serde_json::json!({
+        "status": resp.status,
+        "headers": resp.headers,
+        "body": resp.body,
+        "json": resp.json,
+    });
+    json_to_jinja(&json_val)
+}
+
+fn register_http_functions(
+    env: &mut Environment<'static>,
+    state: &Arc<Mutex<TemplateRuntimeState>>,
+) {
+    let st = Arc::clone(state);
+    env.add_function("http_request", move |args: Rest<Value>| -> Result<Value, JinjaError> {
+        check_args_defined(&args)?;
+        expect_arity("http_request", &args, 1, 1)?;
+        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_request")?;
+        let spec = parse_opts_fields("http_request", &args[0], None, None)?;
+        let resp = client
+            .execute_blocking(spec)
+            .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
+        check_response_body_budget(&resp, max_bytes)?;
+        Ok(response_to_jinja(&resp))
+    });
+
+    let st = Arc::clone(state);
+    env.add_function("http_get", move |args: Rest<Value>| -> Result<Value, JinjaError> {
+        check_args_defined(&args)?;
+        expect_arity("http_get", &args, 1, 2)?;
+        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_get")?;
+        let url = expect_str("http_get", &args[0])?;
+        if url.trim().is_empty() {
+            return Err(invalid_arg(
+                "http_get",
+                "请求 URL 不能为空",
+                "request URL must not be empty",
+            ));
+        }
+        let mut spec = if args.len() == 2 && !args[1].is_none() {
+            parse_opts_fields("http_get", &args[1], Some("GET"), Some(url))?
+        } else {
+            HttpRequestSpec {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            }
+        };
+        spec.method = "GET".to_owned();
+        let resp = client
+            .execute_blocking(spec)
+            .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
+        check_response_body_budget(&resp, max_bytes)?;
+        Ok(response_to_jinja(&resp))
+    });
+
+    let st = Arc::clone(state);
+    env.add_function("http_post", move |args: Rest<Value>| -> Result<Value, JinjaError> {
+        check_args_defined(&args)?;
+        expect_arity("http_post", &args, 1, 3)?;
+        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_post")?;
+        let url = expect_str("http_post", &args[0])?;
+        if url.trim().is_empty() {
+            return Err(invalid_arg(
+                "http_post",
+                "请求 URL 不能为空",
+                "request URL must not be empty",
+            ));
+        }
+        let body_arg = if args.len() >= 2 {
+            extract_http_body("http_post", &args[1])?
+        } else {
+            None
+        };
+        let mut spec = if args.len() == 3 && !args[2].is_none() {
+            parse_opts_fields("http_post", &args[2], Some("POST"), Some(url))?
+        } else {
+            HttpRequestSpec {
+                method: "POST".to_owned(),
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            }
+        };
+        spec.method = "POST".to_owned();
+        if body_arg.is_some() {
+            spec.body = body_arg;
+        }
+        let resp = client
+            .execute_blocking(spec)
+            .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
+        check_response_body_budget(&resp, max_bytes)?;
+        Ok(response_to_jinja(&resp))
+    });
+
+    let st = Arc::clone(state);
+    env.add_function("http_require", move |args: Rest<Value>| -> Result<Value, JinjaError> {
+        check_args_defined(&args)?;
+        expect_arity("http_require", &args, 1, 2)?;
+        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_require")?;
+        let spec = parse_url_and_optional_opts("http_require", &args)?;
+        let resp = client
+            .execute_blocking(spec)
+            .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
+        check_response_body_budget(&resp, max_bytes)?;
+        if !(200..300).contains(&resp.status) {
+            let err = BilingualError::template_http_failed(
+                resp.status,
+                format!("http_require 要求 2xx 响应，实际收到状态码 {}", resp.status),
+            );
+            return Err(encode_jinja_error(ErrorKind::InvalidOperation, &err));
+        }
+        Ok(response_to_jinja(&resp))
+    });
+
+    let st = Arc::clone(state);
+    env.add_function("http_try", move |args: Rest<Value>| -> Result<Value, JinjaError> {
+        check_args_defined(&args)?;
+        expect_arity("http_try", &args, 1, 2)?;
+        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_try")?;
+        let spec = parse_url_and_optional_opts("http_try", &args)?;
+        match client.execute_detailed_blocking(spec) {
+            Ok(resp) => {
+                check_response_body_budget(&resp, max_bytes)?;
+                let ok = (200..300).contains(&resp.status);
+                let error_msg = if ok {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(format!(
+                        "HTTP request failed with status {}",
+                        resp.status
+                    ))
+                };
+                Ok(json_to_jinja(&serde_json::json!({
+                    "ok": ok,
+                    "status": resp.status,
+                    "headers": resp.headers,
+                    "body": resp.body,
+                    "json": resp.json,
+                    "error": error_msg,
+                })))
+            }
+            Err(HttpExecutionError::PolicyBlocked(blocked)) => {
+                Err(encode_jinja_error(ErrorKind::InvalidOperation, &blocked.error))
+            }
+            Err(HttpExecutionError::InvalidRequest(err)) => {
+                Err(encode_jinja_error(ErrorKind::InvalidOperation, &err))
+            }
+            Err(HttpExecutionError::Transport(err)) => Ok(json_to_jinja(&serde_json::json!({
+                "ok": false,
+                "status": serde_json::Value::Null,
+                "headers": {},
+                "body": "",
+                "json": serde_json::Value::Null,
+                "error": err.to_string(),
+            }))),
+        }
+    });
+}
+
+/// Registers all 41 built-in template functions (including `http_*`) on the given [`minijinja::Environment`].
 pub fn register_builtin_functions(
     env: &mut Environment<'static>,
     state: Arc<Mutex<TemplateRuntimeState>>,
@@ -1191,6 +1606,7 @@ pub fn register_builtin_functions(
     register_time_functions(env);
     register_encode_functions(env);
     register_utils_functions(env, &state);
+    register_http_functions(env, &state);
 }
 
 #[cfg(test)]

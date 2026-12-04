@@ -4,6 +4,7 @@ pub mod budget;
 pub mod catalog;
 pub mod error;
 pub mod functions;
+pub mod http;
 pub mod outbound;
 pub mod sandbox;
 
@@ -16,7 +17,15 @@ pub use error::{
     encode_jinja_error, extract_bilingual_error, BilingualError, BILINGUAL_ERR_PREFIX,
 };
 pub use functions::{register_builtin_functions, SnowflakeGenerator, TemplateRuntimeState};
-pub use outbound::{OutboundBlockedError, OutboundCaller, OutboundContext, OutboundPolicy};
+pub use http::{
+    GuardedHttpClient, HttpExecutionError, HttpRequestSpec, HttpResponsePayload, HttpTransport,
+    DEFAULT_HTTP_TIMEOUT_MS,
+};
+pub use outbound::{
+    is_restricted_ip, DesktopLocalPolicy, DnsResolver, IpCidr, OutboundBlockedError,
+    OutboundCaller, OutboundContext, OutboundPolicy, ServerStrictPolicy, SystemDnsResolver,
+    DEFAULT_MAX_HOPS,
+};
 pub use sandbox::{
     jinja_to_json, json_to_jinja, DeferredFakerErrorObject, FakerCallFactory, FakerObject,
     ReadOnlyMap, ReadOnlySeq, SandboxEvaluator,
