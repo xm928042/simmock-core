@@ -1,11 +1,13 @@
 //! Multi-protocol execution engine, scenario runner, and load-test core for SimMock.
 
 pub mod bank_guard;
+pub mod bank_manager;
 pub mod error;
 pub mod graphql;
 pub mod grpc;
 pub mod http_client;
 pub mod mock_server;
+pub mod redis_connector;
 pub mod secrets;
 pub mod sql_compiler;
 pub mod sql_connector;
@@ -17,6 +19,9 @@ pub use bank_guard::{
     analyze_sql_statement, analyze_sql_statement_for_dialect, validate_redis_command,
     validate_sql_access, validate_sql_access_for_dialect, SqlAnalysis, SqlDialect,
     SqlStatementKind,
+};
+pub use bank_manager::{
+    BankConnectorConfig, BankConnectorManager, BankOperationResult, DataSourceHealthReport,
 };
 pub use graphql::{
     GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GraphQlSchemaSummary,
@@ -34,6 +39,10 @@ pub use http_client::{
 };
 pub use mock_server::{
     MockMatchSource, MockServerConfig, MockServerHandle, MockTrafficEvent, RecordedStubEntry,
+};
+pub use redis_connector::{
+    connect_redis, execute_redis_command, parse_redis_db_index, ping_redis, redis_value_to_json,
+    RedisConnectContext, RedisExecutionResult, RedisPoolHandle,
 };
 pub use secrets::SecretProvider;
 pub use sql_compiler::{compile_parameterized_sql, CompiledSqlQuery, SqlBindValue};

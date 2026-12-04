@@ -2,8 +2,6 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-// Explicitly link Redis driver crate wired in this crate for the Redis connector module.
-use redis as _;
 
 use crate::error::{self, BilingualError};
 

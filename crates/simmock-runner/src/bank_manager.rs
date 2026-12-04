@@ -1,0 +1,1236 @@
+//! Unified Data Bank connector manager caching SQL pools and Redis handles.
+//!
+//! Coordinates datasource validation, lexical read-only guards, SQL parameterization &
+//! Redis argument template rendering, runtime [`SecretProvider`] lookup, per-call
+//! [`OutboundPolicy`] enforcement, timeouts, and [`CaptureRuleSpec`] JSONPath extraction.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use simmock_matcher::{eval_jsonpath, JsonPathResult};
+use simmock_protocol::{BankOperationSpec, BankOperationType, DataSourceSpec, DataSourceType};
+use simmock_template::{OutboundCaller, OutboundContext, OutboundPolicy, TemplateEngine};
+use tokio::sync::RwLock;
+
+use crate::bank_guard::{
+    validate_redis_command, validate_sql_access_for_dialect, SqlDialect, SqlStatementKind,
+};
+use crate::error::{self, BilingualError};
+use crate::redis_connector::{
+    connect_redis, execute_redis_command, ping_redis, RedisConnectContext, RedisExecutionResult,
+    RedisPoolHandle,
+};
+use crate::secrets::SecretProvider;
+use crate::sql_compiler::compile_parameterized_sql;
+use crate::sql_connector::{
+    build_policy_url_for_datasource, clamp_pool_max_connections, clamp_sql_max_rows,
+    connect_sql_pool, datasource_dialect, execute_sql_query, ping_sql_pool, resolve_sqlite_path,
+    SqlConnectContext, SqlExecutionResult, SqlPoolHandle, DEFAULT_BANK_POOL_CONNECTIONS,
+    DEFAULT_BANK_TIMEOUT_MS, DEFAULT_SQL_MAX_ROWS,
+};
+
+const SERVER_MANAGED_HOST: &str = "<server-managed>";
+
+/// Configuration for [`BankConnectorManager`].
+#[derive(Clone)]
+pub struct BankConnectorConfig {
+    outbound_policy: Arc<dyn OutboundPolicy>,
+    secret_provider: Arc<dyn SecretProvider>,
+    caller: OutboundCaller,
+    local_mock_port: Option<u16>,
+    max_connections_per_pool: u32,
+    default_timeout_ms: u64,
+    default_max_rows: u32,
+    sqlite_root: Option<PathBuf>,
+}
+
+impl fmt::Debug for BankConnectorConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BankConnectorConfig")
+            .field("caller", &self.caller)
+            .field("local_mock_port", &self.local_mock_port)
+            .field("max_connections_per_pool", &self.max_connections_per_pool)
+            .field("default_timeout_ms", &self.default_timeout_ms)
+            .field("default_max_rows", &self.default_max_rows)
+            .field("sqlite_root", &self.sqlite_root)
+            .finish()
+    }
+}
+
+impl BankConnectorConfig {
+    /// Creates a new configuration with required outbound policy and secret provider.
+    #[must_use]
+    pub fn new(
+        outbound_policy: Arc<dyn OutboundPolicy>,
+        secret_provider: Arc<dyn SecretProvider>,
+    ) -> Self {
+        Self {
+            outbound_policy,
+            secret_provider,
+            caller: OutboundCaller::RunnerStep,
+            local_mock_port: None,
+            max_connections_per_pool: DEFAULT_BANK_POOL_CONNECTIONS,
+            default_timeout_ms: DEFAULT_BANK_TIMEOUT_MS,
+            default_max_rows: DEFAULT_SQL_MAX_ROWS,
+            sqlite_root: None,
+        }
+    }
+
+    /// Overrides the [`OutboundCaller`] passed to [`OutboundPolicy::check_url`].
+    #[must_use]
+    pub const fn with_caller(mut self, caller: OutboundCaller) -> Self {
+        self.caller = caller;
+        self
+    }
+
+    /// Configures the local mock port for desktop companion loop prevention.
+    #[must_use]
+    pub const fn with_local_mock_port(mut self, local_mock_port: Option<u16>) -> Self {
+        self.local_mock_port = local_mock_port;
+        self
+    }
+
+    /// Sets max connections per SQL pool (clamped to `1..=32`).
+    #[must_use]
+    pub const fn with_max_connections_per_pool(mut self, max_connections: u32) -> Self {
+        self.max_connections_per_pool = clamp_pool_max_connections(max_connections);
+        self
+    }
+
+    /// Sets default operation/connect timeout in milliseconds (`0` falls back to default).
+    #[must_use]
+    pub const fn with_default_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.default_timeout_ms = if timeout_ms == 0 {
+            DEFAULT_BANK_TIMEOUT_MS
+        } else {
+            timeout_ms
+        };
+        self
+    }
+
+    /// Sets default SQL row cap (clamped to `1..=10_000`).
+    #[must_use]
+    pub const fn with_default_max_rows(mut self, max_rows: u32) -> Self {
+        self.default_max_rows = clamp_sql_max_rows(Some(max_rows));
+        self
+    }
+
+    /// Sets optional workspace root confining local SQLite files.
+    #[must_use]
+    pub fn with_sqlite_root(mut self, sqlite_root: Option<PathBuf>) -> Self {
+        self.sqlite_root = sqlite_root;
+        self
+    }
+
+    /// Returns the effective max connections per SQL pool.
+    #[must_use]
+    pub const fn max_connections_per_pool(&self) -> u32 {
+        self.max_connections_per_pool
+    }
+
+    /// Returns the default timeout in milliseconds.
+    #[must_use]
+    pub const fn default_timeout_ms(&self) -> u64 {
+        self.default_timeout_ms
+    }
+
+    /// Returns the default SQL max rows limit.
+    #[must_use]
+    pub const fn default_max_rows(&self) -> u32 {
+        self.default_max_rows
+    }
+
+    /// Returns the configured SQLite root directory, if any.
+    #[must_use]
+    pub fn sqlite_root(&self) -> Option<&Path> {
+        self.sqlite_root.as_deref()
+    }
+}
+
+/// Connectivity probe result returned by [`BankConnectorManager::test_connection`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DataSourceHealthReport {
+    /// Datasource key tested.
+    pub datasource_key: String,
+    /// Datasource engine type.
+    pub db_type: DataSourceType,
+    /// Whether the probe succeeded.
+    pub ok: bool,
+    /// Round-trip latency in milliseconds.
+    pub latency_ms: f64,
+}
+
+/// Structured result of executing a [`BankOperationSpec`] via [`BankConnectorManager`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BankOperationResult {
+    /// Executed operation key.
+    pub operation_key: String,
+    /// Target datasource key.
+    pub datasource_key: String,
+    /// Operation engine type (`db_query` or `redis_cmd`).
+    pub op_type: BankOperationType,
+    /// SQL execution details when `op_type == BankOperationType::DbQuery`.
+    pub sql: Option<SqlExecutionResult>,
+    /// Redis execution details when `op_type == BankOperationType::RedisCmd`.
+    pub redis: Option<RedisExecutionResult>,
+    /// Unified JSON representation evaluated by `capture_rules`.
+    pub result_json: serde_json::Value,
+    /// Variables extracted by `op.capture_rules`.
+    pub captured_vars: BTreeMap<String, serde_json::Value>,
+    /// End-to-end execution duration in milliseconds.
+    pub duration_ms: f64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PoolCacheKey {
+    datasource_key: String,
+    db_type: DataSourceType,
+    host: String,
+    port: Option<u16>,
+    database_name: String,
+    username: String,
+    secret_sha256: [u8; 32],
+}
+
+impl PoolCacheKey {
+    fn from_datasource(ds: &DataSourceSpec, secret: Option<&str>) -> Self {
+        let mut hasher = Sha256::new();
+        match secret {
+            Some(s) => {
+                hasher.update([1_u8]);
+                hasher.update(s.as_bytes());
+            }
+            None => {
+                hasher.update([0_u8]);
+            }
+        }
+        let digest = hasher.finalize();
+        let mut secret_sha256 = [0_u8; 32];
+        secret_sha256.copy_from_slice(&digest);
+
+        Self {
+            datasource_key: ds.key.clone(),
+            db_type: ds.db_type,
+            host: ds.host.trim().to_owned(),
+            port: ds.port,
+            database_name: ds.database_name.trim().to_owned(),
+            username: ds.username.trim().to_owned(),
+            secret_sha256,
+        }
+    }
+}
+
+/// Unified Data Bank connector manager with pool caching, policy enforcement, and variable capture.
+pub struct BankConnectorManager {
+    config: BankConnectorConfig,
+    sql_pools: RwLock<HashMap<PoolCacheKey, SqlPoolHandle>>,
+    redis_pools: RwLock<HashMap<PoolCacheKey, RedisPoolHandle>>,
+}
+
+impl fmt::Debug for BankConnectorManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BankConnectorManager")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl BankConnectorManager {
+    /// Creates a new [`BankConnectorManager`] with empty connection caches.
+    #[must_use]
+    pub fn new(config: BankConnectorConfig) -> Self {
+        Self {
+            config,
+            sql_pools: RwLock::new(HashMap::new()),
+            redis_pools: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn validate_datasource_runnable(ds: &DataSourceSpec) -> Result<(), BilingualError> {
+        if !ds.is_enabled {
+            return Err(error::datasource_disabled(&ds.key));
+        }
+        if ds.host.trim() == SERVER_MANAGED_HOST || ds.database_name.trim() == SERVER_MANAGED_HOST {
+            return Err(error::datasource_server_managed(&ds.key));
+        }
+        Ok(())
+    }
+
+    async fn resolve_secret(&self, ds: &DataSourceSpec) -> Result<Option<String>, BilingualError> {
+        if let Some(secret_ref) = ds.secret_ref.as_deref().filter(|s| !s.trim().is_empty()) {
+            let secret = self.config.secret_provider.require_secret(secret_ref).await?;
+            Ok(Some(secret))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn enforce_outbound_policy(&self, ds: &DataSourceSpec) -> Result<(), BilingualError> {
+        let policy_url = build_policy_url_for_datasource(ds)?;
+        let outbound_ctx = OutboundContext {
+            caller: Some(self.config.caller),
+            local_mock_port: self.config.local_mock_port,
+            hop_count: 0,
+        };
+        self.config
+            .outbound_policy
+            .check_url(&policy_url, &outbound_ctx)
+            .await
+            .map_err(BilingualError::from)
+    }
+
+    fn remaining_timeout_ms(deadline: Instant, total_timeout_ms: u64) -> Result<u64, BilingualError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(error::timeout(
+                format!("数据银行操作超时（{total_timeout_ms} ms）"),
+                format!("Data Bank operation timed out after {total_timeout_ms} ms"),
+            ));
+        }
+        let rem = deadline.saturating_duration_since(now).as_millis();
+        Ok(u64::try_from(rem).unwrap_or(u64::MAX).max(1))
+    }
+
+    async fn get_or_connect_sql_pool(
+        &self,
+        ds: &DataSourceSpec,
+        secret: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<SqlPoolHandle, BilingualError> {
+        let key = PoolCacheKey::from_datasource(ds, secret);
+        let cached = {
+            let guard = self.sql_pools.read().await;
+            guard.get(&key).cloned()
+        };
+
+        if let Some(pool) = cached {
+            if ds.db_type == DataSourceType::Sqlite {
+                // Re-verify sqlite_root containment on every use in case of filesystem symlink changes.
+                let _ = resolve_sqlite_path(ds, self.config.sqlite_root.as_deref())?;
+            } else {
+                // Always re-check OutboundPolicy even on cache hit so policy changes take effect immediately.
+                self.enforce_outbound_policy(ds).await?;
+            }
+            return Ok(pool);
+        }
+
+        let ctx = SqlConnectContext {
+            outbound_policy: self.config.outbound_policy.as_ref(),
+            caller: self.config.caller,
+            local_mock_port: self.config.local_mock_port,
+            max_connections: self.config.max_connections_per_pool,
+            timeout_ms,
+            sqlite_root: self.config.sqlite_root.as_deref(),
+        };
+        let created = connect_sql_pool(ds, secret, &ctx).await?;
+
+        let (selected, redundant) = {
+            let mut guard = self.sql_pools.write().await;
+            if let Some(existing) = guard.get(&key).cloned() {
+                (existing, Some(created))
+            } else {
+                guard.insert(key, created.clone());
+                (created, None)
+            }
+        };
+
+        if let Some(extra) = redundant {
+            extra.close().await;
+        }
+        Ok(selected)
+    }
+
+    async fn get_or_connect_redis_handle(
+        &self,
+        ds: &DataSourceSpec,
+        secret: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<RedisPoolHandle, BilingualError> {
+        let key = PoolCacheKey::from_datasource(ds, secret);
+        let cached = {
+            let guard = self.redis_pools.read().await;
+            guard.get(&key).cloned()
+        };
+
+        if let Some(handle) = cached {
+            // Always re-check OutboundPolicy even on cache hit so policy changes take effect immediately.
+            self.enforce_outbound_policy(ds).await?;
+            return Ok(handle);
+        }
+
+        let ctx = RedisConnectContext {
+            outbound_policy: self.config.outbound_policy.as_ref(),
+            caller: self.config.caller,
+            local_mock_port: self.config.local_mock_port,
+            timeout_ms,
+        };
+        let created = connect_redis(ds, secret, &ctx).await?;
+
+        let selected = {
+            let mut guard = self.redis_pools.write().await;
+            if let Some(existing) = guard.get(&key).cloned() {
+                existing
+            } else {
+                guard.insert(key, created.clone());
+                created
+            }
+        };
+        Ok(selected)
+    }
+
+    /// Executes a [`BankOperationSpec`] against `ds` with template evaluation, safety guards,
+    /// runtime secret lookup, policy checks, and JSONPath variable capture.
+    pub async fn execute_operation(
+        &self,
+        ds: &DataSourceSpec,
+        op: &BankOperationSpec,
+        template_ctx: &serde_json::Value,
+        explicit_params: &[serde_json::Value],
+    ) -> Result<BankOperationResult, BilingualError> {
+        let started = Instant::now();
+
+        // 1. Validate datasource availability and operation/datasource engine compatibility.
+        Self::validate_datasource_runnable(ds)?;
+        match (op.op_type, ds.db_type) {
+            (
+                BankOperationType::DbQuery,
+                DataSourceType::Mysql | DataSourceType::Postgres | DataSourceType::Sqlite,
+            )
+            | (BankOperationType::RedisCmd, DataSourceType::Redis) => {}
+            (BankOperationType::DbQuery, DataSourceType::Redis) => {
+                return Err(error::datasource_type_mismatch(
+                    format!("操作 `{}` 为 SQL 查询，不能对 Redis 数据源 `{}` 执行", op.key, ds.key),
+                    format!(
+                        "Operation `{}` is a SQL query and cannot run on Redis datasource `{}`",
+                        error::sanitize_ascii(&op.key),
+                        error::sanitize_ascii(&ds.key)
+                    ),
+                ));
+            }
+            (BankOperationType::RedisCmd, other) => {
+                return Err(error::datasource_type_mismatch(
+                    format!(
+                        "操作 `{}` 为 Redis 命令，不能对 `{other:?}` 数据源 `{}` 执行",
+                        op.key, ds.key
+                    ),
+                    format!(
+                        "Operation `{}` is a Redis command and cannot run on `{other:?}` datasource `{}`",
+                        error::sanitize_ascii(&op.key),
+                        error::sanitize_ascii(&ds.key)
+                    ),
+                ));
+            }
+        }
+
+        let effective_timeout = if op.timeout_ms > 0 {
+            op.timeout_ms
+        } else {
+            self.config.default_timeout_ms
+        };
+
+        // 2. Run lexical read-only guards and template compilation BEFORE any secret lookup or connection.
+        enum PreparedOperation {
+            Sql {
+                compiled: crate::sql_compiler::CompiledSqlQuery,
+                kind: SqlStatementKind,
+            },
+            Redis {
+                command: String,
+                args: Vec<String>,
+            },
+        }
+
+        let prepared = match op.op_type {
+            BankOperationType::DbQuery => {
+                let dialect: SqlDialect = datasource_dialect(ds.db_type)?;
+                let sql_text = op.sql_text.as_deref().unwrap_or("");
+                let pre_analysis = validate_sql_access_for_dialect(sql_text, dialect, op.is_write)?;
+                let mut engine = TemplateEngine::new();
+                let compiled = compile_parameterized_sql(
+                    sql_text,
+                    dialect,
+                    &mut engine,
+                    template_ctx,
+                    explicit_params,
+                )?;
+                let post_analysis =
+                    validate_sql_access_for_dialect(&compiled.sql, dialect, op.is_write)?;
+                let kind = if pre_analysis.kind == SqlStatementKind::Write
+                    || post_analysis.kind == SqlStatementKind::Write
+                {
+                    SqlStatementKind::Write
+                } else {
+                    SqlStatementKind::ReadOnly
+                };
+                PreparedOperation::Sql { compiled, kind }
+            }
+            BankOperationType::RedisCmd => {
+                let raw_cmd = op.redis_command.as_deref().unwrap_or("");
+                let raw_args = op.redis_args.as_deref().unwrap_or(&[]);
+                let mut engine = TemplateEngine::new();
+                let mut rendered_args = Vec::with_capacity(raw_args.len());
+                for arg in raw_args {
+                    if arg.contains("${") {
+                        let rendered = engine.render_text(arg, template_ctx)?;
+                        rendered_args.push(rendered);
+                    } else {
+                        rendered_args.push(arg.clone());
+                    }
+                }
+                let normalized_cmd = validate_redis_command(raw_cmd, &rendered_args, op.is_write)?;
+                PreparedOperation::Redis {
+                    command: normalized_cmd,
+                    args: rendered_args,
+                }
+            }
+        };
+
+        // 3. Execute within overall timeout budget (secret lookup + policy check + pool + execution).
+        let deadline = Instant::now() + Duration::from_millis(effective_timeout);
+        let exec_fut = async {
+            let secret = self.resolve_secret(ds).await?;
+
+            match prepared {
+                PreparedOperation::Sql { compiled, kind } => {
+                    let rem_connect = Self::remaining_timeout_ms(deadline, effective_timeout)?;
+                    let pool = self
+                        .get_or_connect_sql_pool(ds, secret.as_deref(), rem_connect)
+                        .await?;
+                    let rem_exec = Self::remaining_timeout_ms(deadline, effective_timeout)?;
+                    let max_rows = Some(
+                        op.max_rows
+                            .filter(|&n| n > 0)
+                            .unwrap_or(self.config.default_max_rows),
+                    );
+                    let sql_res = execute_sql_query(
+                        &pool,
+                        &compiled,
+                        kind,
+                        max_rows,
+                        rem_exec,
+                        secret.as_deref(),
+                    )
+                    .await?;
+                    Ok::<_, BilingualError>((Some(sql_res), None))
+                }
+                PreparedOperation::Redis { command, args } => {
+                    let rem_connect = Self::remaining_timeout_ms(deadline, effective_timeout)?;
+                    let handle = self
+                        .get_or_connect_redis_handle(ds, secret.as_deref(), rem_connect)
+                        .await?;
+                    let rem_exec = Self::remaining_timeout_ms(deadline, effective_timeout)?;
+                    let redis_res = execute_redis_command(
+                        &handle,
+                        &command,
+                        &args,
+                        rem_exec,
+                        secret.as_deref(),
+                    )
+                    .await?;
+                    Ok::<_, BilingualError>((None, Some(redis_res)))
+                }
+            }
+        };
+
+        let (sql, redis) = tokio::time::timeout(Duration::from_millis(effective_timeout), exec_fut)
+            .await
+            .map_err(|_| {
+                error::timeout(
+                    format!("数据银行操作 `{}` 执行超时（{effective_timeout} ms）", op.key),
+                    format!(
+                        "Data Bank operation `{}` timed out after {effective_timeout} ms",
+                        error::sanitize_ascii(&op.key)
+                    ),
+                )
+            })??;
+
+        // 4. Build unified JSON result and apply capture_rules via simmock_matcher::eval_jsonpath.
+        let result_json = match (&sql, &redis) {
+            (Some(sql_res), None) => serde_json::to_value(sql_res).map_err(|err| {
+                error::protocol_error(
+                    format!("SQL 结果序列化失败：{err}"),
+                    format!(
+                        "Failed to serialize SQL result: {}",
+                        error::sanitize_ascii(&err.to_string())
+                    ),
+                )
+            })?,
+            (None, Some(redis_res)) => serde_json::json!({
+                "command": redis_res.command,
+                "value": redis_res.value,
+            }),
+            _ => serde_json::Value::Null,
+        };
+
+        let mut captured_vars = BTreeMap::new();
+        for rule in &op.capture_rules {
+            match eval_jsonpath(&result_json, &rule.path)? {
+                JsonPathResult::Present(val) => {
+                    captured_vars.insert(rule.var.clone(), val.into_owned());
+                }
+                JsonPathResult::Absent => {}
+            }
+        }
+
+        Ok(BankOperationResult {
+            operation_key: op.key.clone(),
+            datasource_key: ds.key.clone(),
+            op_type: op.op_type,
+            sql,
+            redis,
+            result_json,
+            captured_vars,
+            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Probes connectivity to `ds` (`SELECT 1` for SQL, `PING` for Redis).
+    pub async fn test_connection(
+        &self,
+        ds: &DataSourceSpec,
+    ) -> Result<DataSourceHealthReport, BilingualError> {
+        Self::validate_datasource_runnable(ds)?;
+
+        let total_timeout = self.config.default_timeout_ms;
+        let deadline = Instant::now() + Duration::from_millis(total_timeout);
+
+        let probe_fut = async {
+            let secret = self.resolve_secret(ds).await?;
+            let latency_ms = match ds.db_type {
+                DataSourceType::Sqlite | DataSourceType::Mysql | DataSourceType::Postgres => {
+                    let rem_connect = Self::remaining_timeout_ms(deadline, total_timeout)?;
+                    let pool = self
+                        .get_or_connect_sql_pool(ds, secret.as_deref(), rem_connect)
+                        .await?;
+                    let rem_ping = Self::remaining_timeout_ms(deadline, total_timeout)?;
+                    ping_sql_pool(&pool, rem_ping, secret.as_deref()).await?
+                }
+                DataSourceType::Redis => {
+                    let rem_connect = Self::remaining_timeout_ms(deadline, total_timeout)?;
+                    let handle = self
+                        .get_or_connect_redis_handle(ds, secret.as_deref(), rem_connect)
+                        .await?;
+                    let rem_ping = Self::remaining_timeout_ms(deadline, total_timeout)?;
+                    ping_redis(&handle, rem_ping, secret.as_deref()).await?
+                }
+            };
+
+            Ok(DataSourceHealthReport {
+                datasource_key: ds.key.clone(),
+                db_type: ds.db_type,
+                ok: true,
+                latency_ms,
+            })
+        };
+
+        tokio::time::timeout(Duration::from_millis(total_timeout), probe_fut)
+            .await
+            .map_err(|_| {
+                error::timeout(
+                    format!("数据源 `{}` 连通性探测超时（{total_timeout} ms）", ds.key),
+                    format!(
+                        "Datasource `{}` health check timed out after {total_timeout} ms",
+                        error::sanitize_ascii(&ds.key)
+                    ),
+                )
+            })?
+    }
+
+    /// Drains cached handles and gracefully closes all SQL pools.
+    pub async fn close_all(&self) {
+        let sql_handles: Vec<SqlPoolHandle> = {
+            let mut guard = self.sql_pools.write().await;
+            guard.drain().map(|(_, pool)| pool).collect()
+        };
+        {
+            let mut guard = self.redis_pools.write().await;
+            guard.clear();
+        }
+        for pool in sql_handles {
+            pool.close().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use simmock_protocol::{
+        BankOperationSpec, BankOperationType, CaptureRuleSpec, DataSourceSpec, DataSourceType,
+        EnvironmentScope,
+    };
+    use simmock_template::{
+        DesktopLocalPolicy, OutboundBlockedError, OutboundContext, OutboundPolicy,
+    };
+
+    use super::*;
+    use crate::redis_connector::test_resp_server::MockRespServer;
+
+    struct TrackingSecretProvider {
+        secrets: HashMap<String, String>,
+        lookups: AtomicUsize,
+    }
+
+    impl TrackingSecretProvider {
+        fn new(entries: &[(&str, &str)]) -> Self {
+            let secrets = entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            Self {
+                secrets,
+                lookups: AtomicUsize::new(0),
+            }
+        }
+
+        fn lookup_count(&self) -> usize {
+            self.lookups.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SecretProvider for TrackingSecretProvider {
+        async fn get_secret(&self, secret_ref: &str) -> Result<Option<String>, BilingualError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            Ok(self.secrets.get(secret_ref).cloned())
+        }
+    }
+
+    struct TogglePolicy {
+        allow: AtomicBool,
+        checks: AtomicUsize,
+    }
+
+    impl TogglePolicy {
+        fn new(initial_allow: bool) -> Self {
+            Self {
+                allow: AtomicBool::new(initial_allow),
+                checks: AtomicUsize::new(0),
+            }
+        }
+
+        fn set_allow(&self, allow: bool) {
+            self.allow.store(allow, Ordering::SeqCst);
+        }
+
+        fn check_count(&self) -> usize {
+            self.checks.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundPolicy for TogglePolicy {
+        async fn check_url(
+            &self,
+            url: &url::Url,
+            _ctx: &OutboundContext,
+        ) -> Result<(), OutboundBlockedError> {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            if self.allow.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(OutboundBlockedError {
+                    url: url.to_string(),
+                    reason: "policy_revoked".to_owned(),
+                    error: BilingualError::new(
+                        "outbound.ssrf_blocked",
+                        "出站策略已撤销，禁止访问目标地址",
+                        "Outbound policy revoked; target host is blocked",
+                    ),
+                })
+            }
+        }
+    }
+
+    fn sqlite_ds(key: &str) -> DataSourceSpec {
+        DataSourceSpec {
+            key: key.to_owned(),
+            name: "In-Memory SQLite".to_owned(),
+            scope: EnvironmentScope::Local,
+            managed_by_server: false,
+            db_type: DataSourceType::Sqlite,
+            host: String::new(),
+            port: None,
+            database_name: ":memory:".to_owned(),
+            username: String::new(),
+            secret_ref: None,
+            is_enabled: true,
+        }
+    }
+
+    fn redis_ds(key: &str, port: u16, db: &str, secret_ref: Option<&str>) -> DataSourceSpec {
+        DataSourceSpec {
+            key: key.to_owned(),
+            name: "Local Redis".to_owned(),
+            scope: EnvironmentScope::Local,
+            managed_by_server: false,
+            db_type: DataSourceType::Redis,
+            host: "127.0.0.1".to_owned(),
+            port: Some(port),
+            database_name: db.to_owned(),
+            username: String::new(),
+            secret_ref: secret_ref.map(str::to_owned),
+            is_enabled: true,
+        }
+    }
+
+    fn sql_op(
+        key: &str,
+        ds_key: &str,
+        sql: &str,
+        is_write: bool,
+        captures: Vec<CaptureRuleSpec>,
+    ) -> BankOperationSpec {
+        BankOperationSpec {
+            key: key.to_owned(),
+            name: key.to_owned(),
+            op_type: BankOperationType::DbQuery,
+            datasource_key: ds_key.to_owned(),
+            sql_text: Some(sql.to_owned()),
+            redis_command: None,
+            redis_args: None,
+            timeout_ms: 5_000,
+            max_rows: None,
+            is_write,
+            capture_rules: captures,
+        }
+    }
+
+    fn redis_op(
+        key: &str,
+        ds_key: &str,
+        cmd: &str,
+        args: &[&str],
+        is_write: bool,
+        captures: Vec<CaptureRuleSpec>,
+    ) -> BankOperationSpec {
+        BankOperationSpec {
+            key: key.to_owned(),
+            name: key.to_owned(),
+            op_type: BankOperationType::RedisCmd,
+            datasource_key: ds_key.to_owned(),
+            sql_text: None,
+            redis_command: Some(cmd.to_owned()),
+            redis_args: Some(args.iter().map(|s| (*s).to_owned()).collect()),
+            timeout_ms: 5_000,
+            max_rows: None,
+            is_write,
+            capture_rules: captures,
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_e2e_pool_reuse_parameterized_capture_and_read_only_guard() {
+        let secrets = Arc::new(TrackingSecretProvider::new(&[]));
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let manager = BankConnectorManager::new(BankConnectorConfig::new(policy, secrets.clone()));
+        let ds = sqlite_ds("mem_orders");
+
+        // 1. Read-only mode blocks CREATE TABLE before secret lookup or pool creation.
+        let mut ds_with_secret = ds.clone();
+        ds_with_secret.secret_ref = Some("missing_ref".to_owned());
+        let create_ro = sql_op(
+            "create_ro",
+            &ds.key,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL)",
+            false,
+            vec![],
+        );
+        let err = manager
+            .execute_operation(&ds_with_secret, &create_ro, &json!({}), &[])
+            .await
+            .expect_err("is_write=false must block DDL before secret lookup");
+        assert_eq!(err.code, "runner.write_not_allowed");
+        assert_eq!(secrets.lookup_count(), 0);
+
+        // 2. CREATE TABLE with is_write=true
+        let create_op = sql_op(
+            "create_orders",
+            &ds.key,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL)",
+            true,
+            vec![],
+        );
+        manager
+            .execute_operation(&ds, &create_op, &json!({}), &[])
+            .await
+            .expect("create table");
+
+        // 3. INSERT using `${vars.*}` template parameterization & capture `$.affected_rows`
+        let insert_op = sql_op(
+            "insert_order",
+            &ds.key,
+            "INSERT INTO orders (id, status) VALUES (${vars.id}, ${vars.status})",
+            true,
+            vec![CaptureRuleSpec {
+                var: "inserted_count".to_owned(),
+                path: "$.affected_rows".to_owned(),
+            }],
+        );
+        let insert_res = manager
+            .execute_operation(
+                &ds,
+                &insert_op,
+                &json!({ "vars": { "id": 101, "status": "PAID" } }),
+                &[],
+            )
+            .await
+            .expect("insert order");
+        assert_eq!(insert_res.op_type, BankOperationType::DbQuery);
+        assert_eq!(
+            insert_res.sql.as_ref().expect("sql result").affected_rows,
+            1
+        );
+        assert_eq!(insert_res.captured_vars.get("inserted_count"), Some(&json!(1)));
+
+        // 4. SELECT on the SAME cached :memory: pool + capture `$.rows[0].status` & skip absent path
+        let select_op = sql_op(
+            "select_order",
+            &ds.key,
+            "SELECT id, status FROM orders WHERE id = ${vars.id}",
+            false,
+            vec![
+                CaptureRuleSpec {
+                    var: "order_status".to_owned(),
+                    path: "$.rows[0].status".to_owned(),
+                },
+                CaptureRuleSpec {
+                    var: "missing_field".to_owned(),
+                    path: "$.rows[0].nonexistent".to_owned(),
+                },
+            ],
+        );
+        let select_res = manager
+            .execute_operation(&ds, &select_op, &json!({ "vars": { "id": 101 } }), &[])
+            .await
+            .expect("select order");
+        assert_eq!(
+            select_res.captured_vars.get("order_status"),
+            Some(&json!("PAID"))
+        );
+        assert!(!select_res.captured_vars.contains_key("missing_field"));
+
+        // 5. test_connection & close_all
+        let health = manager.test_connection(&ds).await.expect("test connection");
+        assert!(health.ok);
+        assert_eq!(health.datasource_key, ds.key);
+        assert_eq!(health.db_type, DataSourceType::Sqlite);
+        assert!(health.latency_ms >= 0.0);
+
+        manager.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn redis_e2e_template_args_guard_capture_and_policy_recheck_on_cache_hit() {
+        let server = MockRespServer::start(None, Some("redis-secret-42")).await;
+        let secrets = Arc::new(TrackingSecretProvider::new(&[(
+            "keychain://redis_local",
+            "redis-secret-42",
+        )]));
+        let policy = Arc::new(TogglePolicy::new(true));
+        let manager = BankConnectorManager::new(BankConnectorConfig::new(
+            policy.clone(),
+            secrets.clone(),
+        ));
+        let ds = redis_ds(
+            "cache_main",
+            server.addr.port(),
+            "2",
+            Some("keychain://redis_local"),
+        );
+
+        // 1. Read-only blocks SET before secret lookup or connection
+        let set_ro = redis_op(
+            "set_ro",
+            &ds.key,
+            "SET",
+            &["order:${vars.order_id}", "${vars.status}"],
+            false,
+            vec![],
+        );
+        let err = manager
+            .execute_operation(
+                &ds,
+                &set_ro,
+                &json!({ "vars": { "order_id": 77, "status": "SHIPPED" } }),
+                &[],
+            )
+            .await
+            .expect_err("SET must be rejected when is_write=false");
+        assert_eq!(err.code, "runner.write_not_allowed");
+        assert_eq!(secrets.lookup_count(), 0);
+        assert_eq!(server.connection_count(), 0);
+
+        // 2. SET with is_write=true renders template args and caches Redis handle
+        let set_rw = redis_op(
+            "set_rw",
+            &ds.key,
+            "SET",
+            &["order:${vars.order_id}", "${vars.status}"],
+            true,
+            vec![],
+        );
+        let set_res = manager
+            .execute_operation(
+                &ds,
+                &set_rw,
+                &json!({ "vars": { "order_id": 77, "status": "SHIPPED" } }),
+                &[],
+            )
+            .await
+            .expect("SET with is_write=true");
+        assert_eq!(set_res.op_type, BankOperationType::RedisCmd);
+        assert_eq!(set_res.result_json, json!({ "command": "SET", "value": "OK" }));
+        assert_eq!(server.connection_count(), 1);
+
+        // 3. GET reuses cached Redis handle & extracts `$.value`
+        let get_op = redis_op(
+            "get_order",
+            &ds.key,
+            "GET",
+            &["order:${vars.order_id}"],
+            false,
+            vec![CaptureRuleSpec {
+                var: "cached_status".to_owned(),
+                path: "$.value".to_owned(),
+            }],
+        );
+        let get_res = manager
+            .execute_operation(&ds, &get_op, &json!({ "vars": { "order_id": 77 } }), &[])
+            .await
+            .expect("GET");
+        assert_eq!(
+            get_res.captured_vars.get("cached_status"),
+            Some(&json!("SHIPPED"))
+        );
+        assert_eq!(server.connection_count(), 1, "expected cached Redis handle reuse");
+
+        // 4. test_connection succeeds while policy allows
+        let health = manager.test_connection(&ds).await.expect("redis ping health");
+        assert!(health.ok);
+        assert_eq!(health.db_type, DataSourceType::Redis);
+
+        // 5. Revoking OutboundPolicy MUST block even when pool handle is already cached!
+        let checks_before = policy.check_count();
+        policy.set_allow(false);
+        let blocked = manager
+            .execute_operation(&ds, &get_op, &json!({ "vars": { "order_id": 77 } }), &[])
+            .await
+            .expect_err("revoked policy must block cached handle");
+        assert_eq!(blocked.code, "outbound.ssrf_blocked");
+        assert!(policy.check_count() > checks_before);
+
+        manager.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn validates_disabled_server_managed_type_mismatch_missing_secret_and_bad_jsonpath() {
+        let secrets = Arc::new(TrackingSecretProvider::new(&[]));
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let manager = BankConnectorManager::new(BankConnectorConfig::new(policy, secrets));
+
+        // 1. Disabled datasource
+        let mut disabled = sqlite_ds("ds_disabled");
+        disabled.is_enabled = false;
+        let op = sql_op("q", &disabled.key, "SELECT 1", false, vec![]);
+        let err = manager
+            .execute_operation(&disabled, &op, &json!({}), &[])
+            .await
+            .expect_err("disabled ds must fail");
+        assert_eq!(err.code, "runner.datasource_disabled");
+        assert!(err.en.is_ascii());
+
+        // 2. Server-managed placeholder
+        let managed = DataSourceSpec {
+            key: "ds_server".to_owned(),
+            name: "Managed PG".to_owned(),
+            scope: EnvironmentScope::Server,
+            managed_by_server: true,
+            db_type: DataSourceType::Postgres,
+            host: "<server-managed>".to_owned(),
+            port: Some(5432),
+            database_name: "prod".to_owned(),
+            username: "ro".to_owned(),
+            secret_ref: Some("server-preset://pg".to_owned()),
+            is_enabled: true,
+        };
+        let err = manager
+            .execute_operation(&managed, &op, &json!({}), &[])
+            .await
+            .expect_err("server-managed placeholder must fail");
+        assert_eq!(err.code, "runner.datasource_server_managed");
+        assert!(err.en.is_ascii());
+
+        // 3. Operation type vs datasource type mismatch
+        let sqlite = sqlite_ds("ds_sqlite");
+        let r_op = redis_op("r", &sqlite.key, "GET", &["k"], false, vec![]);
+        let err = manager
+            .execute_operation(&sqlite, &r_op, &json!({}), &[])
+            .await
+            .expect_err("RedisCmd on SQLite must fail");
+        assert_eq!(err.code, "runner.datasource_type_mismatch");
+        assert!(err.en.is_ascii());
+
+        let redis = redis_ds("ds_redis", 6379, "0", None);
+        let err = manager
+            .execute_operation(&redis, &op, &json!({}), &[])
+            .await
+            .expect_err("DbQuery on Redis must fail");
+        assert_eq!(err.code, "runner.datasource_type_mismatch");
+        assert!(err.en.is_ascii());
+
+        // 4. Missing secret
+        let mut need_secret = sqlite_ds("ds_secret");
+        need_secret.secret_ref = Some("keychain://does_not_exist".to_owned());
+        let err = manager
+            .execute_operation(&need_secret, &op, &json!({}), &[])
+            .await
+            .expect_err("missing secret must fail");
+        assert_eq!(err.code, "runner.secret_not_found");
+        assert!(err.en.is_ascii());
+
+        // 5. Invalid JSONPath in capture_rules returns clean bilingual error
+        let bad_capture = sql_op(
+            "bad_jp",
+            &sqlite.key,
+            "SELECT 1 AS ok",
+            false,
+            vec![CaptureRuleSpec {
+                var: "x".to_owned(),
+                path: "$..recursive_unsupported".to_owned(),
+            }],
+        );
+        let err = manager
+            .execute_operation(&sqlite, &bad_capture, &json!({}), &[])
+            .await
+            .expect_err("invalid JSONPath must fail");
+        assert_eq!(err.code, "matcher.invalid_jsonpath");
+        assert!(err.en.is_ascii());
+    }
+
+    #[tokio::test]
+    async fn config_clamps_limits_passes_explicit_params_and_guards_rendered_redis_subcommands() {
+        let secrets = Arc::new(TrackingSecretProvider::new(&[]));
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let cfg = BankConnectorConfig::new(policy, secrets)
+            .with_max_connections_per_pool(999)
+            .with_default_timeout_ms(0)
+            .with_default_max_rows(2);
+        assert_eq!(cfg.max_connections_per_pool(), 32);
+        assert_eq!(cfg.default_timeout_ms(), DEFAULT_BANK_TIMEOUT_MS);
+        assert_eq!(cfg.default_max_rows(), 2);
+
+        let manager = BankConnectorManager::new(cfg);
+        let debug_str = format!("{manager:?}");
+        assert!(debug_str.contains("BankConnectorManager"));
+
+        // Explicit params + default_max_rows truncation on SQLite
+        let ds = sqlite_ds("mem_explicit");
+        manager
+            .execute_operation(
+                &ds,
+                &sql_op(
+                    "ddl",
+                    &ds.key,
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT)",
+                    true,
+                    vec![],
+                ),
+                &json!({}),
+                &[],
+            )
+            .await
+            .expect("create table");
+
+        for (id, tag) in [(1, "a"), (2, "b"), (3, "c")] {
+            manager
+                .execute_operation(
+                    &ds,
+                    &sql_op(
+                        "ins",
+                        &ds.key,
+                        "INSERT INTO items (id, tag) VALUES (?, ?)",
+                        true,
+                        vec![],
+                    ),
+                    &json!({}),
+                    &[json!(id), json!(tag)],
+                )
+                .await
+                .expect("insert with explicit params");
+        }
+
+        let sel = manager
+            .execute_operation(
+                &ds,
+                &sql_op("sel", &ds.key, "SELECT id, tag FROM items ORDER BY id", false, vec![]),
+                &json!({}),
+                &[],
+            )
+            .await
+            .expect("select truncated");
+        let sql_res = sel.sql.expect("sql res");
+        assert_eq!(sql_res.row_count, 2);
+        assert!(sql_res.truncated);
+
+        // Rendered Redis subcommand guard blocks non-allowlisted OBJECT subcommand before connect
+        let redis = redis_ds("r_guard", 6379, "0", None);
+        let obj_op = redis_op(
+            "obj_help",
+            &redis.key,
+            "OBJECT",
+            &["${vars.sub}", "k1"],
+            false,
+            vec![],
+        );
+        let err = manager
+            .execute_operation(&redis, &obj_op, &json!({ "vars": { "sub": "HELP" } }), &[])
+            .await
+            .expect_err("rendered OBJECT HELP must be blocked in read-only mode");
+        assert_eq!(err.code, "runner.write_not_allowed");
+
+        // Raw non-template Redis args (including scalar rendering & untouched literals)
+        let server = MockRespServer::start(None, None).await;
+        let live_redis = redis_ds("r_live", server.addr.port(), "0", None);
+        let set_scalar = redis_op(
+            "set_scalar",
+            &live_redis.key,
+            "SET",
+            &["raw$literal", "${vars.num}"],
+            true,
+            vec![],
+        );
+        manager
+            .execute_operation(&live_redis, &set_scalar, &json!({ "vars": { "num": 42 } }), &[])
+            .await
+            .expect("SET with scalar template and raw literal");
+        let get_scalar = redis_op(
+            "get_scalar",
+            &live_redis.key,
+            "GET",
+            &["raw$literal"],
+            false,
+            vec![CaptureRuleSpec {
+                var: "val".to_owned(),
+                path: "$.value".to_owned(),
+            }],
+        );
+        let got = manager
+            .execute_operation(&live_redis, &get_scalar, &json!({}), &[])
+            .await
+            .expect("GET raw literal");
+        assert_eq!(got.captured_vars.get("val"), Some(&json!("42")));
+
+        manager.close_all().await;
+    }
+}
