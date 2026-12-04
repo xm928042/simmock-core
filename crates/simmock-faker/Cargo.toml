@@ -13,3 +13,5 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 schemars = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }

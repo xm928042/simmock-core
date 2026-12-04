@@ -1,11 +1,17 @@
 //! Locale-aware synthetic data generators for SimMock.
 
+pub mod catalog;
+pub mod error;
 pub mod locales;
+pub mod types;
 
+pub use catalog::{find_method_doc, method_catalog, FakerMethodDoc};
+pub use error::FakerError;
 pub use locales::{
     by_short, resolve_locale, FakerLocale, LocaleResolution, DEFAULT_LOCALE_CODE,
     EMBEDDED_LOCALES, FALLBACK_LOCALE_CODE,
 };
+pub use types::{FakerArg, FakerValue};
 
 /// Returns the crate identifier for diagnostic smoke checks.
 #[must_use]
@@ -15,10 +21,18 @@ pub const fn crate_name() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::crate_name;
+    use super::{crate_name, FakerError};
 
     #[test]
     fn exposes_crate_name() {
         assert_eq!(crate_name(), "simmock-faker");
+    }
+
+    #[test]
+    fn faker_error_builders_use_expected_codes() {
+        assert_eq!(
+            FakerError::missing_parens("name").code,
+            "faker.missing_parens"
+        );
     }
 }

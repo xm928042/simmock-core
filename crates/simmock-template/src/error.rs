@@ -30,3 +30,35 @@ impl BilingualError {
         }
     }
 }
+
+impl From<simmock_faker::FakerError> for BilingualError {
+    fn from(err: simmock_faker::FakerError) -> Self {
+        Self {
+            code: err.code,
+            zh: err.zh,
+            en: err.en,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BilingualError;
+    use simmock_faker::FakerError;
+
+    #[test]
+    fn converts_faker_error_into_bilingual_error_losslessly() {
+        let faker_err = FakerError::unknown_member("foo", "zh_CN");
+        let expected_zh = faker_err.zh.clone();
+        let expected_en = faker_err.en.clone();
+        let converted = BilingualError::from(faker_err);
+        assert_eq!(converted.code, "faker.unknown_member");
+        assert_eq!(converted.zh, expected_zh);
+        assert_eq!(converted.en, expected_en);
+
+        let json = serde_json::to_string(&converted).expect("serialize converted error");
+        let round_trip: BilingualError =
+            serde_json::from_str(&json).expect("deserialize converted error");
+        assert_eq!(round_trip, converted);
+    }
+}
