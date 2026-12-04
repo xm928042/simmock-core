@@ -1,0 +1,1723 @@
+//! Full-protocol single-port bidirectional E2E integration suite for `simmock-runner`.
+//!
+//! Verifies real loopback TCP/HTTP/1.1/HTTP/2/WebSocket/SSE/GraphQL/gRPC traffic
+//! across all five protocols hosted simultaneously on a single `MockServerHandle` port,
+//! alongside `OutboundPolicy` SSRF/self-loop enforcement, upstream passthrough recording,
+//! live hot-reload, graceful shutdown, and `MockTrafficEvent` telemetry.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use simmock_matcher::{MatchMode, MatchOperator, MatchType, WsFrameMessage};
+use simmock_protocol::{
+    ApiSpec, BankSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, ExampleStub,
+    GrpcCallType, GrpcMethodSpec, ProjectMeta, ProtocolKind, SimMockProjectEnvelope, SseEventSpec,
+    UpstreamProxySpec, WsFrameSpec, WsFrameType, WsIntervalPushSpec, WsOnMessageRule, WsRulesSpec,
+    PROJECT_FORMAT,
+};
+use simmock_runner::{
+    DynamicProtoRegistry, GraphQlClient, GraphQlClientRequest, GrpcClient, GrpcClientRequest,
+    MockMatchSource, MockServerConfig, MockServerHandle, MockTrafficEvent, RunnerHttpClient,
+    RunnerHttpRequest, SseClient, SseClientRequest, SseReceivedEvent, WsClient, WsClientRequest,
+};
+use simmock_template::{
+    DesktopLocalPolicy, DnsResolver, OutboundBlockedError, OutboundCaller, OutboundContext,
+    OutboundPolicy, ServerStrictPolicy,
+};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+const COMMERCE_PROTO: &str = r#"
+syntax = "proto3";
+package demo;
+
+message QuoteRequest {
+  string sku = 1;
+  int32 quantity = 2;
+}
+
+message QuoteReply {
+  string sku = 1;
+  string note = 2;
+}
+
+message BatchReply {
+  int32 count = 1;
+  string summary = 2;
+}
+
+service Commerce {
+  rpc GetQuote (QuoteRequest) returns (QuoteReply);
+  rpc StreamQuotes (QuoteRequest) returns (stream QuoteReply);
+  rpc BatchQuotes (stream QuoteRequest) returns (BatchReply);
+  rpc ChatQuotes (stream QuoteRequest) returns (stream QuoteReply);
+  rpc UnregisteredMethod (QuoteRequest) returns (QuoteReply);
+}
+"#;
+
+const HOT_RELOAD_INITIAL_PROTO: &str = r#"
+syntax = "proto3";
+package hot;
+
+message HelloReq {
+  string who = 1;
+}
+
+message HelloResp {
+  string greeting = 1;
+}
+
+service Greeter {
+  rpc Hello (HelloReq) returns (HelloResp);
+}
+"#;
+
+const HOT_RELOAD_UPDATED_PROTO: &str = r#"
+syntax = "proto3";
+package hot;
+
+message HelloReq {
+  string who = 1;
+}
+
+message HelloResp {
+  string greeting = 1;
+  string badge = 2;
+}
+
+service Greeter {
+  rpc Hello (HelloReq) returns (HelloResp);
+  rpc Farewell (HelloReq) returns (HelloResp);
+}
+"#;
+
+/// Static DNS resolver used in SSRF redirect tests so tests never depend on external DNS.
+struct StaticLoopbackResolver;
+
+#[async_trait::async_trait]
+impl DnsResolver for StaticLoopbackResolver {
+    async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<IpAddr>, std::io::Error> {
+        Ok(vec![IpAddr::from([127, 0, 0, 1])])
+    }
+}
+
+/// Permits the initial mock server hop while delegating every other destination (including
+/// redirect targets) to `ServerStrictPolicy`, proving per-hop SSRF re-evaluation.
+struct FirstHopOnlyStrictPolicy {
+    allowed_first_port: u16,
+    strict: ServerStrictPolicy,
+}
+
+impl FirstHopOnlyStrictPolicy {
+    fn new(allowed_first_port: u16) -> Self {
+        Self {
+            allowed_first_port,
+            strict: ServerStrictPolicy::with_resolver(Arc::new(StaticLoopbackResolver)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboundPolicy for FirstHopOnlyStrictPolicy {
+    async fn check_url(
+        &self,
+        url: &url::Url,
+        ctx: &OutboundContext,
+    ) -> Result<(), OutboundBlockedError> {
+        if url.port() == Some(self.allowed_first_port) {
+            return Ok(());
+        }
+        self.strict.check_url(url, ctx).await
+    }
+}
+
+fn empty_stub(name: &str, status_code: u16, response_body: &str) -> ExampleStub {
+    ExampleStub {
+        name: name.to_owned(),
+        match_headers: BTreeMap::new(),
+        match_query: BTreeMap::new(),
+        match_body: BTreeMap::new(),
+        match_mode: MatchMode::All,
+        match_path_params: BTreeMap::new(),
+        pre_steps: Vec::new(),
+        status_code,
+        response_headers: BTreeMap::new(),
+        response_body: response_body.to_owned(),
+        response_format: "json".to_owned(),
+        response_delay: 0,
+        delay_strategy: "fixed".to_owned(),
+        delay_min: 0,
+        delay_max: 0,
+        asset_delivery: "inline".to_owned(),
+        is_recorded: false,
+        sort_order: 0,
+        is_default: true,
+        sse_events: None,
+        ws_rules: None,
+    }
+}
+
+fn base_api(
+    protocol: ProtocolKind,
+    method: &str,
+    path: &str,
+    match_type: MatchType,
+    examples: Vec<ExampleStub>,
+) -> ApiSpec {
+    ApiSpec {
+        protocol,
+        directory_path: String::new(),
+        method: method.to_owned(),
+        path: path.to_owned(),
+        match_type,
+        priority: 0,
+        name: format!("{method} {path}"),
+        description: String::new(),
+        sort_order: 0,
+        pre_steps: Vec::new(),
+        post_steps: Vec::new(),
+        grpc: None,
+        assertions: Vec::new(),
+        examples,
+    }
+}
+
+fn base_project(
+    code: &str,
+    environments: Vec<EnvironmentSpec>,
+    apis: Vec<ApiSpec>,
+    upstream_proxy: Option<UpstreamProxySpec>,
+) -> SimMockProjectEnvelope {
+    let mut global_headers = BTreeMap::new();
+    global_headers.insert("X-SimMock-Suite".to_owned(), "multiproto-e2e".to_owned());
+
+    SimMockProjectEnvelope {
+        format: PROJECT_FORMAT.to_owned(),
+        exported_at: "2026-12-04T00:00:00Z".to_owned(),
+        project: ProjectMeta {
+            code: code.to_owned(),
+            name: format!("SimMock {code}"),
+            description: String::new(),
+            faker_locale: "zh_CN".to_owned(),
+            base_path: String::new(),
+            default_port: 0,
+            global_headers,
+            upstream_proxy,
+        },
+        directories: Vec::new(),
+        environments,
+        apis,
+        bank: BankSpec::default(),
+        scenarios: Vec::new(),
+        load_plans: Vec::new(),
+        assets_manifest: Vec::new(),
+    }
+}
+
+fn local_env(slug: &str, is_default: bool, vars: Vec<(&str, &str)>) -> EnvironmentSpec {
+    EnvironmentSpec {
+        slug: slug.to_owned(),
+        name: slug.to_owned(),
+        scope: EnvironmentScope::Local,
+        is_default,
+        variables: vars
+            .into_iter()
+            .map(|(k, v)| EnvVariableSpec {
+                key: k.to_owned(),
+                default_value: Some(v.to_owned()),
+                is_secret: false,
+                description: String::new(),
+            })
+            .collect(),
+    }
+}
+
+/// Spawns a sentinel TCP listener that only counts accepted connections without serving traffic.
+async fn spawn_sentinel_listener() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sentinel loopback listener");
+    let port = listener.local_addr().expect("sentinel local_addr").port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepts);
+
+    let task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    (port, accepts, task)
+}
+
+fn drain_traffic_events(rx: &mut mpsc::Receiver<MockTrafficEvent>) -> Vec<MockTrafficEvent> {
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    events
+}
+
+#[tokio::test]
+async fn single_port_five_protocols_bidirectional_e2e_and_telemetry() {
+    let (sentinel_port, sentinel_accepts, sentinel_task) = spawn_sentinel_listener().await;
+
+    // 1. HTTP APIs: template/Faker rendering, custom headers, normal 302 redirect, and SSRF 302 redirect.
+    let mut http_order_stub = empty_stub(
+        "create_order",
+        200,
+        r#"{"order_id":"${request.path_params.id}","env":"${vars.GREETING}","customer":"${faker.name()}","vip":{"$if":"${request.body.vip}","$then":true,"$else":false}}"#,
+    );
+    http_order_stub
+        .response_headers
+        .insert("X-Order-Handler".to_owned(), "simmock-http".to_owned());
+    let http_post_order = base_api(
+        ProtocolKind::Http,
+        "POST",
+        "/api/orders/{id}",
+        MatchType::Template,
+        vec![http_order_stub],
+    );
+
+    let http_get_order = base_api(
+        ProtocolKind::Http,
+        "GET",
+        "/api/orders/{id}",
+        MatchType::Template,
+        vec![empty_stub(
+            "get_order",
+            200,
+            r#"{"order_id":"${request.path_params.id}","status":"redirected-ok"}"#,
+        )],
+    );
+
+    let mut redirect_ok_stub = empty_stub("redirect_ok", 302, "");
+    redirect_ok_stub
+        .response_headers
+        .insert("Location".to_owned(), "/api/orders/from-redirect".to_owned());
+    let http_redirect_ok = base_api(
+        ProtocolKind::Http,
+        "GET",
+        "/api/redirect-ok",
+        MatchType::Exact,
+        vec![redirect_ok_stub],
+    );
+
+    let mut redirect_ssrf_stub = empty_stub("redirect_ssrf", 302, "");
+    redirect_ssrf_stub.response_headers.insert(
+        "Location".to_owned(),
+        format!("http://127.0.0.1:{sentinel_port}/internal-secret"),
+    );
+    let http_redirect_ssrf = base_api(
+        ProtocolKind::Http,
+        "GET",
+        "/api/redirect-ssrf",
+        MatchType::Exact,
+        vec![redirect_ssrf_stub],
+    );
+
+    // 2. GraphQL API: Query with operationName + variables AND standard Introspection __schema.
+    let mut gql_order_stub = empty_stub(
+        "get_order_gql",
+        200,
+        r#"{"data":{"order":{"id":"${graphql.variables.id}","op":"${graphql.operationName}","owner":"${faker.name()}"}}}"#,
+    );
+    gql_order_stub.is_default = false;
+    gql_order_stub
+        .match_body
+        .insert("operationName".to_owned(), json!("GetOrder"));
+    gql_order_stub
+        .match_body
+        .insert("jsonpath:$.variables.id".to_owned(), json!("ord-900"));
+
+    let introspection_payload = json!({
+        "data": {
+            "__schema": {
+                "queryType": { "name": "Query" },
+                "mutationType": { "name": "Mutation" },
+                "subscriptionType": null,
+                "types": [
+                    {
+                        "kind": "OBJECT",
+                        "name": "Query",
+                        "fields": [{ "name": "order" }, { "name": "orders" }]
+                    },
+                    {
+                        "kind": "OBJECT",
+                        "name": "Order",
+                        "fields": [{ "name": "id" }, { "name": "owner" }]
+                    },
+                    {
+                        "kind": "OBJECT",
+                        "name": "Mutation",
+                        "fields": [{ "name": "cancelOrder" }]
+                    },
+                    {
+                        "kind": "OBJECT",
+                        "name": "__Schema",
+                        "fields": [{ "name": "types" }]
+                    },
+                    {
+                        "kind": "OBJECT",
+                        "name": "__Type",
+                        "fields": [{ "name": "name" }]
+                    }
+                ]
+            }
+        }
+    });
+    let mut gql_introspect_stub = empty_stub(
+        "introspection",
+        200,
+        &introspection_payload.to_string(),
+    );
+    gql_introspect_stub.is_default = false;
+    gql_introspect_stub
+        .match_body
+        .insert("operationName".to_owned(), json!("IntrospectionQuery"));
+
+    let graphql_api = base_api(
+        ProtocolKind::Graphql,
+        "POST",
+        "/graphql",
+        MatchType::Exact,
+        vec![gql_order_stub, gql_introspect_stub],
+    );
+
+    // 3. SSE APIs: GET streaming (incremental delays + multi-line data + event/id),
+    // POST streaming (JSON body template rendering), plus HTTP text/event-stream route for retry:.
+    let mut sse_get_stub = empty_stub("sse_get_stream", 200, "");
+    sse_get_stub.sse_events = Some(vec![
+        SseEventSpec {
+            event: "status".to_owned(),
+            id: Some("evt-1".to_owned()),
+            delay_ms: 0,
+            data: "line-one\nline-two".to_owned(),
+        },
+        SseEventSpec {
+            event: "progress".to_owned(),
+            id: Some("evt-2".to_owned()),
+            delay_ms: 80,
+            data: "topic:${request.query.topic}".to_owned(),
+        },
+        SseEventSpec {
+            event: "done".to_owned(),
+            id: Some("evt-3".to_owned()),
+            delay_ms: 20,
+            data: "finished".to_owned(),
+        },
+    ]);
+    let sse_get_api = base_api(
+        ProtocolKind::Sse,
+        "GET",
+        "/events/stream",
+        MatchType::Exact,
+        vec![sse_get_stub],
+    );
+
+    let mut sse_post_stub = empty_stub("sse_post_stream", 200, "");
+    sse_post_stub.sse_events = Some(vec![
+        SseEventSpec {
+            event: "delta".to_owned(),
+            id: Some("p-1".to_owned()),
+            delay_ms: 0,
+            data: r#"{"prompt":"${request.body.prompt}","chunk":1}"#.to_owned(),
+        },
+        SseEventSpec {
+            event: "complete".to_owned(),
+            id: Some("p-2".to_owned()),
+            delay_ms: 15,
+            data: r#"{"model":"${request.body.model}","done":true}"#.to_owned(),
+        },
+    ]);
+    let sse_post_api = base_api(
+        ProtocolKind::Sse,
+        "POST",
+        "/events/stream",
+        MatchType::Exact,
+        vec![sse_post_stub],
+    );
+
+    let mut sse_retry_stub = empty_stub(
+        "sse_retry_wire",
+        200,
+        "retry: 2500\nevent: notice\nid: r-1\ndata: alpha\ndata: beta\n\n",
+    );
+    sse_retry_stub.response_format = "text".to_owned();
+    sse_retry_stub
+        .response_headers
+        .insert("content-type".to_owned(), "text/event-stream".to_owned());
+    let sse_retry_http_api = base_api(
+        ProtocolKind::Http,
+        "GET",
+        "/events/retry-wire",
+        MatchType::Exact,
+        vec![sse_retry_stub],
+    );
+
+    // 4. WebSocket API: subprotocol negotiation, on_connect, text/binary on_message (including
+    // base64:-prefixed UTF-8 binary roundtrip safety), and interval_push.
+    let mut ws_stub = empty_stub("ws_chat", 101, "");
+    ws_stub
+        .response_headers
+        .insert("sec-websocket-protocol".to_owned(), "simmock.chat".to_owned());
+    ws_stub.ws_rules = Some(WsRulesSpec {
+        on_connect: vec![WsFrameSpec {
+            frame_type: WsFrameType::Text,
+            payload: "welcome:${vars.GREETING}".to_owned(),
+        }],
+        on_message: vec![
+            WsOnMessageRule {
+                match_operator: MatchOperator::EqualTo,
+                match_value: "ping-chat".to_owned(),
+                reply_delay_ms: 0,
+                replies: vec![WsFrameSpec {
+                    frame_type: WsFrameType::Text,
+                    payload: "pong:${message.payload}".to_owned(),
+                }],
+            },
+            WsOnMessageRule {
+                match_operator: MatchOperator::EqualTo,
+                match_value: "plain-bin".to_owned(),
+                reply_delay_ms: 0,
+                replies: vec![WsFrameSpec {
+                    frame_type: WsFrameType::Binary,
+                    payload: "ack-plain-bin".to_owned(),
+                }],
+            },
+            WsOnMessageRule {
+                match_operator: MatchOperator::Matches,
+                match_value: "^base64:".to_owned(),
+                reply_delay_ms: 0,
+                replies: vec![WsFrameSpec {
+                    frame_type: WsFrameType::Binary,
+                    payload: "${message.payload}".to_owned(),
+                }],
+            },
+        ],
+        interval_push: Some(WsIntervalPushSpec {
+            enabled: true,
+            interval_ms: 60,
+            payload: "tick:${vars.GREETING}".to_owned(),
+        }),
+    });
+    let ws_api = base_api(
+        ProtocolKind::Websocket,
+        "GET",
+        "/ws/chat",
+        MatchType::Exact,
+        vec![ws_stub],
+    );
+
+    // 5. gRPC APIs (all 4 GrpcCallType modes hosted on the SAME port).
+    let mut unary_stub = empty_stub(
+        "unary_quote",
+        200,
+        r#"{"sku":"${request.body.sku}","note":"unary:${request.headers['x-tenant']}"}"#,
+    );
+    unary_stub
+        .response_headers
+        .insert("x-grpc-trace".to_owned(), "unary-ok".to_owned());
+    let mut grpc_unary = base_api(
+        ProtocolKind::Grpc,
+        "POST",
+        "/demo.Commerce/GetQuote",
+        MatchType::Exact,
+        vec![unary_stub],
+    );
+    grpc_unary.grpc = Some(GrpcMethodSpec {
+        proto_asset_key: "commerce.proto".to_owned(),
+        service: "demo.Commerce".to_owned(),
+        method_name: "GetQuote".to_owned(),
+        call_type: GrpcCallType::Unary,
+        use_reflection: false,
+    });
+
+    let mut server_stream_stub = empty_stub(
+        "server_stream_quotes",
+        200,
+        r#"[{"sku":"${request.body.sku}","note":"chunk-1"},{"sku":"${request.body.sku}","note":"chunk-2"}]"#,
+    );
+    server_stream_stub
+        .response_headers
+        .insert("x-grpc-mode".to_owned(), "server-stream".to_owned());
+    let mut grpc_server_stream = base_api(
+        ProtocolKind::Grpc,
+        "POST",
+        "/demo.Commerce/StreamQuotes",
+        MatchType::Exact,
+        vec![server_stream_stub],
+    );
+    grpc_server_stream.grpc = Some(GrpcMethodSpec {
+        proto_asset_key: "commerce.proto".to_owned(),
+        service: "demo.Commerce".to_owned(),
+        method_name: "StreamQuotes".to_owned(),
+        call_type: GrpcCallType::ServerStreaming,
+        use_reflection: false,
+    });
+
+    let mut client_stream_stub = empty_stub(
+        "client_stream_batch",
+        200,
+        r#"{"count":3,"summary":"first:${request.messages[0].sku}|last:${request.messages[2].sku}"}"#,
+    );
+    client_stream_stub
+        .response_headers
+        .insert("x-grpc-mode".to_owned(), "client-stream".to_owned());
+    let mut grpc_client_stream = base_api(
+        ProtocolKind::Grpc,
+        "POST",
+        "/demo.Commerce/BatchQuotes",
+        MatchType::Exact,
+        vec![client_stream_stub],
+    );
+    grpc_client_stream.grpc = Some(GrpcMethodSpec {
+        proto_asset_key: "commerce.proto".to_owned(),
+        service: "demo.Commerce".to_owned(),
+        method_name: "BatchQuotes".to_owned(),
+        call_type: GrpcCallType::ClientStreaming,
+        use_reflection: false,
+    });
+
+    let mut bidi_stream_stub = empty_stub(
+        "bidi_stream_chat",
+        200,
+        r#"{"sku":"${request.body.sku}","note":"bidi-${request.frame_index}"}"#,
+    );
+    bidi_stream_stub
+        .response_headers
+        .insert("x-grpc-mode".to_owned(), "bidi-stream".to_owned());
+    let mut grpc_bidi_stream = base_api(
+        ProtocolKind::Grpc,
+        "POST",
+        "/demo.Commerce/ChatQuotes",
+        MatchType::Exact,
+        vec![bidi_stream_stub],
+    );
+    grpc_bidi_stream.grpc = Some(GrpcMethodSpec {
+        proto_asset_key: "commerce.proto".to_owned(),
+        service: "demo.Commerce".to_owned(),
+        method_name: "ChatQuotes".to_owned(),
+        call_type: GrpcCallType::BidiStreaming,
+        use_reflection: false,
+    });
+
+    let project = base_project(
+        "five-proto-e2e",
+        vec![local_env(
+            "local-dev",
+            true,
+            vec![("GREETING", "hello-simmock")],
+        )],
+        vec![
+            http_post_order,
+            http_get_order,
+            http_redirect_ok,
+            http_redirect_ssrf,
+            graphql_api,
+            sse_get_api,
+            sse_post_api,
+            sse_retry_http_api,
+            ws_api,
+            grpc_unary,
+            grpc_server_stream,
+            grpc_client_stream,
+            grpc_bidi_stream,
+        ],
+        None,
+    );
+
+    let mut proto_sources = BTreeMap::new();
+    proto_sources.insert("commerce.proto".to_owned(), COMMERCE_PROTO.to_owned());
+
+    let (traffic_tx, mut traffic_rx) = mpsc::channel::<MockTrafficEvent>(128);
+    let server = MockServerHandle::start(
+        MockServerConfig::new(project, Arc::new(DesktopLocalPolicy::new()))
+            .with_proto_sources(proto_sources.clone())
+            .with_traffic_tx(traffic_tx),
+    )
+    .await
+    .expect("single-port five-protocol mock server starts");
+
+    let port = server.port();
+    let base_http = format!("http://127.0.0.1:{port}");
+    let desktop_policy: Arc<dyn OutboundPolicy> = Arc::new(DesktopLocalPolicy::new());
+
+    // -----------------------------------------------------------------------
+    // A. HTTP: DesktopLocalPolicy + RunnerStep allows local mock port, template/Faker,
+    // custom headers, HttpTimingBreakdown, normal redirect, and ServerStrictPolicy SSRF blocks.
+    // -----------------------------------------------------------------------
+    let http_client = RunnerHttpClient::new(Arc::clone(&desktop_policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(port);
+
+    let mut order_req = RunnerHttpRequest::new("POST", format!("{base_http}/api/orders/ord-42"));
+    order_req
+        .headers
+        .insert("Content-Type".to_owned(), "application/json".to_owned());
+    order_req.body = Some(br#"{"vip":true}"#.to_vec());
+
+    let order_resp = http_client
+        .execute(order_req)
+        .await
+        .expect("RunnerStep targeting local mock port must be allowed");
+    assert_eq!(order_resp.status, 200);
+    assert_eq!(
+        order_resp.headers.get("x-order-handler").map(String::as_str),
+        Some("simmock-http")
+    );
+    assert_eq!(
+        order_resp.headers.get("x-simmock-suite").map(String::as_str),
+        Some("multiproto-e2e")
+    );
+    let order_json = order_resp.json().expect("HTTP order response is valid JSON");
+    assert_eq!(order_json["order_id"], "ord-42");
+    assert_eq!(order_json["env"], "hello-simmock");
+    assert_eq!(order_json["vip"], true);
+    assert!(
+        order_json["customer"]
+            .as_str()
+            .is_some_and(|name| !name.trim().is_empty()),
+        "faker.name() must render a non-empty customer name"
+    );
+    assert!(order_resp.timings.total_ms >= 0.0);
+    assert!(order_resp.timings.dns_ms >= 0.0);
+    assert!(order_resp.timings.tcp_ms >= 0.0);
+    assert!(order_resp.timings.ttfb_ms >= 0.0);
+    assert!(order_resp.timings.download_ms >= 0.0);
+    assert_eq!(order_resp.timings.tls_ms, 0.0);
+
+    // HTTP redirect following on the same port.
+    let redir_resp = http_client
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("{base_http}/api/redirect-ok"),
+        ))
+        .await
+        .expect("normal relative 302 redirect follows cleanly");
+    assert_eq!(redir_resp.status, 200);
+    assert_eq!(
+        redir_resp.final_url,
+        format!("{base_http}/api/orders/from-redirect")
+    );
+    assert_eq!(
+        redir_resp.json(),
+        Some(json!({"order_id": "from-redirect", "status": "redirected-ok"}))
+    );
+
+    // ServerStrictPolicy blocks direct 127.0.0.1 BEFORE dialing.
+    let strict_http = RunnerHttpClient::new(
+        Arc::new(ServerStrictPolicy::with_resolver(Arc::new(
+            StaticLoopbackResolver,
+        ))),
+        OutboundCaller::RunnerStep,
+    );
+    let direct_block = strict_http
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("http://127.0.0.1:{sentinel_port}/secret"),
+        ))
+        .await
+        .expect_err("ServerStrictPolicy must block direct loopback request");
+    assert_eq!(direct_block.code, "outbound.ssrf_blocked");
+    assert_eq!(sentinel_accepts.load(Ordering::SeqCst), 0);
+
+    // ServerStrictPolicy blocks 302 -> http://127.0.0.1:<sentinel_port>/internal-secret BEFORE dialing.
+    let redirect_guard_client = RunnerHttpClient::new(
+        Arc::new(FirstHopOnlyStrictPolicy::new(port)),
+        OutboundCaller::RunnerStep,
+    );
+    let redirect_block = redirect_guard_client
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("{base_http}/api/redirect-ssrf"),
+        ))
+        .await
+        .expect_err("302 redirect to loopback must be blocked before dialing");
+    assert_eq!(redirect_block.code, "outbound.ssrf_blocked");
+    assert_eq!(sentinel_accepts.load(Ordering::SeqCst), 0);
+
+    // -----------------------------------------------------------------------
+    // B. GraphQL + Introspection on the SAME port.
+    // -----------------------------------------------------------------------
+    let gql_client = GraphQlClient::new(Arc::clone(&desktop_policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(port);
+
+    let gql_resp = gql_client
+        .execute(GraphQlClientRequest {
+            url: format!("{base_http}/graphql"),
+            query: "query GetOrder($id: ID!) { order(id: $id) { id owner } }".to_owned(),
+            operation_name: Some("GetOrder".to_owned()),
+            variables: Some(json!({ "id": "ord-900" })),
+            headers: BTreeMap::new(),
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .expect("GraphQL query succeeds");
+    assert_eq!(gql_resp.status, 200);
+    assert!(gql_resp.errors.is_empty());
+    let gql_data = gql_resp.data.expect("GraphQL response has data");
+    assert_eq!(gql_data["order"]["id"], "ord-900");
+    assert_eq!(gql_data["order"]["op"], "GetOrder");
+    assert!(gql_data["order"]["owner"]
+        .as_str()
+        .is_some_and(|owner| !owner.trim().is_empty()));
+
+    let schema_summary = gql_client
+        .introspect(&format!("{base_http}/graphql"), BTreeMap::new(), Some(5_000))
+        .await
+        .expect("GraphQL introspection succeeds");
+    assert_eq!(schema_summary.query_type.as_deref(), Some("Query"));
+    assert_eq!(schema_summary.mutation_type.as_deref(), Some("Mutation"));
+    assert_eq!(schema_summary.subscription_type, None);
+    let type_names: Vec<&str> = schema_summary
+        .types
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(type_names, vec!["Query", "Order", "Mutation"]);
+    assert!(
+        schema_summary.types.iter().all(|t| !t.name.starts_with("__")),
+        "GraphQlSchemaSummary must filter out __* built-in types"
+    );
+
+    // -----------------------------------------------------------------------
+    // C. SSE (GET incremental + multi-line data + event/id, POST JSON body, and retry: wire).
+    // -----------------------------------------------------------------------
+    let sse_client = SseClient::new(Arc::clone(&desktop_policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(port);
+
+    let (sse_tx, mut sse_rx) = mpsc::channel::<SseReceivedEvent>(16);
+    let sse_get_req = SseClientRequest {
+        url: format!("{base_http}/events/stream?topic=orders"),
+        method: "GET".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: Some(5_000),
+        max_events: Some(10),
+    };
+    let sse_client_bg = sse_client.clone();
+    let sse_task = tokio::spawn(async move {
+        sse_client_bg
+            .execute_streaming(sse_get_req, Some(sse_tx))
+            .await
+    });
+
+    // Verify first SSE frame arrives incrementally BEFORE the delayed second/third frames finish.
+    let first_live_event = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .expect("first SSE frame arrives before timeout")
+        .expect("first SSE frame delivered on live channel");
+    let first_arrived_at = Instant::now();
+    assert_eq!(first_live_event.event.as_deref(), Some("status"));
+    assert_eq!(first_live_event.id.as_deref(), Some("evt-1"));
+    assert_eq!(first_live_event.data, "line-one\nline-two");
+
+    let mut live_events = vec![first_live_event];
+    while let Some(ev) = sse_rx.recv().await {
+        live_events.push(ev);
+    }
+    let stream_finished_at = Instant::now();
+    let sse_get_res = sse_task
+        .await
+        .expect("SSE streaming task joins cleanly")
+        .expect("SSE GET stream succeeds");
+    assert_eq!(sse_get_res.status, 200);
+    assert!(!sse_get_res.timed_out);
+    assert!(!sse_get_res.truncated_by_max_events);
+    assert_eq!(live_events.len(), 3);
+    assert_eq!(sse_get_res.events, live_events);
+    assert_eq!(sse_get_res.events[1].event.as_deref(), Some("progress"));
+    assert_eq!(sse_get_res.events[1].id.as_deref(), Some("evt-2"));
+    assert_eq!(sse_get_res.events[1].data, "topic:orders");
+    assert_eq!(sse_get_res.events[2].event.as_deref(), Some("done"));
+    assert_eq!(sse_get_res.events[2].id.as_deref(), Some("evt-3"));
+    assert_eq!(sse_get_res.events[2].data, "finished");
+    assert!(
+        stream_finished_at.duration_since(first_arrived_at) >= Duration::from_millis(40),
+        "first SSE event must arrive incrementally before delayed trailing frames finish"
+    );
+
+    // SSE POST with JSON body template rendering.
+    let (sse_post_tx, mut sse_post_rx) = mpsc::channel::<SseReceivedEvent>(8);
+    let mut sse_post_headers = BTreeMap::new();
+    sse_post_headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+    let sse_post_res = sse_client
+        .execute_streaming(
+            SseClientRequest {
+                url: format!("{base_http}/events/stream"),
+                method: "POST".to_owned(),
+                headers: sse_post_headers,
+                body: Some(br#"{"prompt":"summarize-orders","model":"sim-fast"}"#.to_vec()),
+                timeout_ms: Some(5_000),
+                max_events: Some(10),
+            },
+            Some(sse_post_tx),
+        )
+        .await
+        .expect("SSE POST stream succeeds");
+    let mut post_live = Vec::new();
+    while let Some(ev) = sse_post_rx.recv().await {
+        post_live.push(ev);
+    }
+    assert_eq!(sse_post_res.status, 200);
+    assert_eq!(post_live, sse_post_res.events);
+    assert_eq!(sse_post_res.events.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sse_post_res.events[0].data).ok(),
+        Some(json!({"prompt": "summarize-orders", "chunk": 1}))
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&sse_post_res.events[1].data).ok(),
+        Some(json!({"model": "sim-fast", "done": true}))
+    );
+
+    // SSE wire retry: field + multi-line data + event/id through SseClient::execute_streaming.
+    let (retry_tx, mut retry_rx) = mpsc::channel::<SseReceivedEvent>(4);
+    let retry_res = sse_client
+        .execute_streaming(
+            SseClientRequest::new(format!("{base_http}/events/retry-wire")),
+            Some(retry_tx),
+        )
+        .await
+        .expect("SSE retry wire stream succeeds");
+    let retry_live = retry_rx
+        .recv()
+        .await
+        .expect("retry SSE event emitted on live channel");
+    assert_eq!(retry_res.status, 200);
+    assert_eq!(retry_res.events.len(), 1);
+    assert_eq!(retry_live, retry_res.events[0]);
+    assert_eq!(retry_live.event.as_deref(), Some("notice"));
+    assert_eq!(retry_live.id.as_deref(), Some("r-1"));
+    assert_eq!(retry_live.data, "alpha\nbeta");
+    assert_eq!(retry_live.retry_ms, Some(2500));
+
+    // -----------------------------------------------------------------------
+    // D. WebSocket: subprotocol negotiation, on_connect, text + binary (including
+    // base64:-prefixed UTF-8 binary roundtrip safety), interval_push via live channel, clean Close.
+    // -----------------------------------------------------------------------
+    let ws_client = WsClient::new(Arc::clone(&desktop_policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(port);
+
+    let prefixed_utf8_raw = b"base64:literal-utf8-binary-payload";
+    let prefixed_utf8_encoded = format!("base64:{}", BASE64_STANDARD.encode(prefixed_utf8_raw));
+
+    let (ws_tx, mut ws_rx) = mpsc::channel::<WsFrameMessage>(16);
+    let ws_req = WsClientRequest {
+        url: format!("ws://127.0.0.1:{port}/ws/chat"),
+        headers: BTreeMap::new(),
+        subprotocols: vec!["simmock.chat".to_owned(), "fallback.chat".to_owned()],
+        outbound_frames: vec![
+            WsFrameMessage {
+                frame_type: "text".to_owned(),
+                payload: "ping-chat".to_owned(),
+            },
+            WsFrameMessage {
+                frame_type: "binary".to_owned(),
+                payload: "plain-bin".to_owned(),
+            },
+            WsFrameMessage {
+                frame_type: "binary".to_owned(),
+                payload: prefixed_utf8_encoded.clone(),
+            },
+        ],
+        // Expect: 1 on_connect + 3 on_message replies + 1 interval_push tick = 5 frames.
+        expected_receive_count: Some(5),
+        timeout_ms: Some(5_000),
+    };
+
+    let ws_res = ws_client
+        .execute_with_channel(ws_req, Some(ws_tx))
+        .await
+        .expect("WebSocket full-duplex session succeeds");
+    let mut ws_live_frames = Vec::new();
+    while let Some(frame) = ws_rx.recv().await {
+        ws_live_frames.push(frame);
+    }
+
+    assert_eq!(ws_res.status_code, 101);
+    assert_eq!(
+        ws_res.negotiated_subprotocol.as_deref(),
+        Some("simmock.chat")
+    );
+    assert!(ws_res.closed_cleanly, "WebSocket session must close cleanly");
+    assert!(!ws_res.timed_out);
+    assert_eq!(ws_res.received_frames.len(), 5);
+    assert_eq!(ws_live_frames, ws_res.received_frames);
+    assert_eq!(ws_res.received_frames[0].frame_type, "text");
+    assert_eq!(ws_res.received_frames[0].payload, "welcome:hello-simmock");
+    assert!(
+        ws_res
+            .received_frames
+            .iter()
+            .any(|f| f.frame_type == "text" && f.payload == "pong:ping-chat"),
+        "expected text on_message reply"
+    );
+    assert!(
+        ws_res
+            .received_frames
+            .iter()
+            .any(|f| f.frame_type == "binary" && f.payload == "ack-plain-bin"),
+        "expected plain UTF-8 binary on_message reply"
+    );
+    let roundtrip_binary = ws_res
+        .received_frames
+        .iter()
+        .find(|f| f.frame_type == "binary" && f.payload == prefixed_utf8_encoded)
+        .expect("base64:-prefixed UTF-8 binary frame must roundtrip safely");
+    let decoded_raw = BASE64_STANDARD
+        .decode(
+            roundtrip_binary
+                .payload
+                .strip_prefix("base64:")
+                .expect("binary payload preserves base64: prefix"),
+        )
+        .expect("valid base64 roundtrip payload");
+    assert_eq!(decoded_raw.as_slice(), prefixed_utf8_raw);
+    assert!(
+        ws_res
+            .received_frames
+            .iter()
+            .any(|f| f.frame_type == "text" && f.payload == "tick:hello-simmock"),
+        "expected interval_push heartbeat frame"
+    );
+
+    // -----------------------------------------------------------------------
+    // E. gRPC: ALL 4 GrpcCallType modes + unmatched method NOT_FOUND on the SAME port.
+    // -----------------------------------------------------------------------
+    let registry = DynamicProtoRegistry::from_proto_sources(&["commerce.proto"], &proto_sources)
+        .expect("compile commerce.proto purely in Rust");
+    let grpc_client = GrpcClient::new(Arc::clone(&desktop_policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(port);
+
+    // 1) Unary
+    let mut unary_meta = BTreeMap::new();
+    unary_meta.insert("x-tenant".to_owned(), "acme".to_owned());
+    let unary_resp = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base_http.clone(),
+                service: "demo.Commerce".to_owned(),
+                method_name: "GetQuote".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: unary_meta,
+                request_messages: vec![json!({"sku": "SKU-100", "quantity": 2})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("gRPC Unary succeeds");
+    assert_eq!(unary_resp.http_status, 200);
+    assert_eq!(unary_resp.grpc_status, 0);
+    assert_eq!(unary_resp.grpc_status_name, "OK");
+    assert_eq!(
+        unary_resp.response_headers.get("x-grpc-trace").map(String::as_str),
+        Some("unary-ok")
+    );
+    assert_eq!(
+        unary_resp.response_messages,
+        vec![json!({"sku": "SKU-100", "note": "unary:acme"})]
+    );
+
+    // 2) ServerStreaming
+    let server_stream_resp = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base_http.clone(),
+                service: "demo.Commerce".to_owned(),
+                method_name: "StreamQuotes".to_owned(),
+                call_type: GrpcCallType::ServerStreaming,
+                metadata: BTreeMap::new(),
+                request_messages: vec![json!({"sku": "SKU-200", "quantity": 5})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("gRPC ServerStreaming succeeds");
+    assert_eq!(server_stream_resp.grpc_status, 0);
+    assert_eq!(server_stream_resp.grpc_status_name, "OK");
+    assert_eq!(
+        server_stream_resp
+            .response_headers
+            .get("x-grpc-mode")
+            .map(String::as_str),
+        Some("server-stream")
+    );
+    assert_eq!(
+        server_stream_resp.response_messages,
+        vec![
+            json!({"sku": "SKU-200", "note": "chunk-1"}),
+            json!({"sku": "SKU-200", "note": "chunk-2"}),
+        ]
+    );
+
+    // 3) ClientStreaming
+    let client_stream_resp = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base_http.clone(),
+                service: "demo.Commerce".to_owned(),
+                method_name: "BatchQuotes".to_owned(),
+                call_type: GrpcCallType::ClientStreaming,
+                metadata: BTreeMap::new(),
+                request_messages: vec![
+                    json!({"sku": "A-1", "quantity": 1}),
+                    json!({"sku": "B-2", "quantity": 2}),
+                    json!({"sku": "C-3", "quantity": 3}),
+                ],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("gRPC ClientStreaming succeeds");
+    assert_eq!(client_stream_resp.grpc_status, 0);
+    assert_eq!(client_stream_resp.grpc_status_name, "OK");
+    assert_eq!(
+        client_stream_resp
+            .response_headers
+            .get("x-grpc-mode")
+            .map(String::as_str),
+        Some("client-stream")
+    );
+    assert_eq!(
+        client_stream_resp.response_messages,
+        vec![json!({"count": 3, "summary": "first:A-1|last:C-3"})]
+    );
+
+    // 4) BidiStreaming
+    let bidi_resp = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base_http.clone(),
+                service: "demo.Commerce".to_owned(),
+                method_name: "ChatQuotes".to_owned(),
+                call_type: GrpcCallType::BidiStreaming,
+                metadata: BTreeMap::new(),
+                request_messages: vec![
+                    json!({"sku": "X-1", "quantity": 1}),
+                    json!({"sku": "Y-2", "quantity": 4}),
+                ],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("gRPC BidiStreaming succeeds");
+    assert_eq!(bidi_resp.grpc_status, 0);
+    assert_eq!(bidi_resp.grpc_status_name, "OK");
+    assert_eq!(
+        bidi_resp
+            .response_headers
+            .get("x-grpc-mode")
+            .map(String::as_str),
+        Some("bidi-stream")
+    );
+    assert_eq!(
+        bidi_resp.response_messages,
+        vec![
+            json!({"sku": "X-1", "note": "bidi-0"}),
+            json!({"sku": "Y-2", "note": "bidi-1"}),
+        ]
+    );
+
+    // 5) Unmatched gRPC method -> grpc_status == 5 (NOT_FOUND) + percent-decoded grpc_message.
+    let not_found_resp = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base_http,
+                service: "demo.Commerce".to_owned(),
+                method_name: "UnregisteredMethod".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: BTreeMap::new(),
+                request_messages: vec![json!({"sku": "MISSING", "quantity": 1})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("unmatched gRPC method returns HTTP/2 NOT_FOUND trailer");
+    assert_eq!(not_found_resp.http_status, 200);
+    assert_eq!(not_found_resp.grpc_status, 5);
+    assert_eq!(not_found_resp.grpc_status_name, "NOT_FOUND");
+    assert_eq!(
+        not_found_resp.grpc_message.as_deref(),
+        Some("gRPC method not found")
+    );
+    assert!(not_found_resp.response_messages.is_empty());
+
+    // -----------------------------------------------------------------------
+    // F. Traffic Telemetry: verify all 5 ProtocolKinds recorded with accurate metadata.
+    // -----------------------------------------------------------------------
+    let events = drain_traffic_events(&mut traffic_rx);
+    assert!(
+        events.iter().all(|ev| ev.port == port),
+        "all telemetry events must carry the single-port listener port"
+    );
+
+    let seen_protocols: BTreeSet<String> = events
+        .iter()
+        .map(|ev| format!("{:?}", ev.protocol))
+        .collect();
+    for expected in ["Http", "Graphql", "Sse", "Websocket", "Grpc"] {
+        assert!(
+            seen_protocols.contains(expected),
+            "missing MockTrafficEvent for protocol {expected}; seen={seen_protocols:?}"
+        );
+    }
+
+    assert!(events.iter().any(|ev| {
+        ev.protocol == ProtocolKind::Http
+            && ev.match_source == MockMatchSource::Stub
+            && ev.matched_api_key.as_deref() == Some("POST:/api/orders/{id}")
+            && ev.status_code == 200
+    }));
+    assert!(events.iter().any(|ev| {
+        ev.protocol == ProtocolKind::Graphql
+            && ev.match_source == MockMatchSource::Stub
+            && ev.matched_api_key.as_deref() == Some("POST:/graphql")
+            && ev.status_code == 200
+    }));
+    assert!(events.iter().any(|ev| {
+        ev.protocol == ProtocolKind::Sse
+            && ev.match_source == MockMatchSource::Stub
+            && ev.matched_api_key.as_deref() == Some("GET:/events/stream")
+            && ev.status_code == 200
+    }));
+    assert!(events.iter().any(|ev| {
+        ev.protocol == ProtocolKind::Sse
+            && ev.match_source == MockMatchSource::Stub
+            && ev.matched_api_key.as_deref() == Some("POST:/events/stream")
+            && ev.status_code == 200
+    }));
+    assert!(events.iter().any(|ev| {
+        ev.protocol == ProtocolKind::Websocket
+            && ev.match_source == MockMatchSource::Stub
+            && ev.matched_api_key.as_deref() == Some("GET:/ws/chat")
+            && ev.status_code == 101
+    }));
+    for grpc_key in [
+        "/demo.Commerce/GetQuote",
+        "/demo.Commerce/StreamQuotes",
+        "/demo.Commerce/BatchQuotes",
+        "/demo.Commerce/ChatQuotes",
+    ] {
+        assert!(
+            events.iter().any(|ev| {
+                ev.protocol == ProtocolKind::Grpc
+                    && ev.match_source == MockMatchSource::Stub
+                    && ev.matched_api_key.as_deref() == Some(grpc_key)
+                    && ev.status_code == 200
+            }),
+            "missing gRPC MockTrafficEvent for {grpc_key}"
+        );
+    }
+    assert!(events.iter().any(|ev| {
+        ev.protocol == ProtocolKind::Grpc
+            && ev.match_source == MockMatchSource::Miss
+            && ev.matched_api_key.is_none()
+            && ev.path == "/demo.Commerce/UnregisteredMethod"
+            && ev.status_code == 200
+    }));
+
+    sentinel_task.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn security_guards_ssrf_all_clients_self_loop_and_passthrough_recording() {
+    // -----------------------------------------------------------------------
+    // 1. ServerStrictPolicy blocks ALL 5 clients targeting 127.0.0.1 BEFORE TCP connect.
+    // -----------------------------------------------------------------------
+    let (sentinel_port, sentinel_accepts, sentinel_task) = spawn_sentinel_listener().await;
+    let strict_policy: Arc<dyn OutboundPolicy> = Arc::new(ServerStrictPolicy::with_resolver(
+        Arc::new(StaticLoopbackResolver),
+    ));
+
+    let http_err = RunnerHttpClient::new(Arc::clone(&strict_policy), OutboundCaller::RunnerStep)
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("http://127.0.0.1:{sentinel_port}/http-secret"),
+        ))
+        .await
+        .expect_err("RunnerHttpClient must block 127.0.0.1 under ServerStrictPolicy");
+    assert_eq!(http_err.code, "outbound.ssrf_blocked");
+
+    let gql_err = GraphQlClient::new(Arc::clone(&strict_policy), OutboundCaller::RunnerStep)
+        .execute(GraphQlClientRequest {
+            url: format!("http://127.0.0.1:{sentinel_port}/graphql"),
+            query: "{ health }".to_owned(),
+            ..GraphQlClientRequest::default()
+        })
+        .await
+        .expect_err("GraphQlClient must block 127.0.0.1 under ServerStrictPolicy");
+    assert_eq!(gql_err.code, "outbound.ssrf_blocked");
+
+    let sse_err = SseClient::new(Arc::clone(&strict_policy), OutboundCaller::RunnerStep)
+        .execute(SseClientRequest::new(format!(
+            "http://127.0.0.1:{sentinel_port}/events"
+        )))
+        .await
+        .expect_err("SseClient must block 127.0.0.1 under ServerStrictPolicy");
+    assert_eq!(sse_err.code, "outbound.ssrf_blocked");
+
+    let ws_err = WsClient::new(Arc::clone(&strict_policy), OutboundCaller::RunnerStep)
+        .execute(WsClientRequest::new(format!(
+            "ws://127.0.0.1:{sentinel_port}/ws"
+        )))
+        .await
+        .expect_err("WsClient must block 127.0.0.1 under ServerStrictPolicy");
+    assert_eq!(ws_err.code, "outbound.ssrf_blocked");
+
+    let mut proto_sources = BTreeMap::new();
+    proto_sources.insert("commerce.proto".to_owned(), COMMERCE_PROTO.to_owned());
+    let registry = DynamicProtoRegistry::from_proto_sources(&["commerce.proto"], &proto_sources)
+        .expect("compile proto for SSRF test");
+    let grpc_err = GrpcClient::new(Arc::clone(&strict_policy), OutboundCaller::RunnerStep)
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: format!("http://127.0.0.1:{sentinel_port}"),
+                service: "demo.Commerce".to_owned(),
+                method_name: "GetQuote".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: BTreeMap::new(),
+                request_messages: vec![json!({"sku": "SSRF", "quantity": 1})],
+                timeout_ms: Some(2_000),
+            },
+        )
+        .await
+        .expect_err("GrpcClient must block 127.0.0.1 under ServerStrictPolicy");
+    assert_eq!(grpc_err.code, "outbound.ssrf_blocked");
+
+    assert_eq!(
+        sentinel_accepts.load(Ordering::SeqCst),
+        0,
+        "ServerStrictPolicy must block all 5 clients before establishing any TCP socket"
+    );
+    sentinel_task.abort();
+
+    // -----------------------------------------------------------------------
+    // 2. Upstream proxy passthrough on Miss + record_on_miss (MockMatchSource::Proxy).
+    // -----------------------------------------------------------------------
+    let mut upstream_stub = empty_stub(
+        "upstream_catalog",
+        200,
+        r#"{"source":"origin-upstream","page":"${request.query.page}"}"#,
+    );
+    upstream_stub
+        .response_headers
+        .insert("X-Upstream-Origin".to_owned(), "real-backend".to_owned());
+    let upstream_project = base_project(
+        "origin-upstream",
+        vec![],
+        vec![base_api(
+            ProtocolKind::Http,
+            "GET",
+            "/upstream/items",
+            MatchType::Exact,
+            vec![upstream_stub],
+        )],
+        None,
+    );
+    let upstream = MockServerHandle::start(MockServerConfig::new(
+        upstream_project,
+        Arc::new(DesktopLocalPolicy::new()),
+    ))
+    .await
+    .expect("upstream server starts");
+    let upstream_base = format!("http://127.0.0.1:{}", upstream.port());
+
+    let front_project = base_project(
+        "front-proxy",
+        vec![local_env(
+            "upstream-env",
+            true,
+            vec![("BASE_URL", &upstream_base)],
+        )],
+        vec![],
+        Some(UpstreamProxySpec {
+            enabled: true,
+            target_env_slug: "upstream-env".to_owned(),
+            record_on_miss: true,
+        }),
+    );
+
+    let (front_traffic_tx, mut front_traffic_rx) = mpsc::channel::<MockTrafficEvent>(32);
+    let front = MockServerHandle::start(
+        MockServerConfig::new(front_project, Arc::new(DesktopLocalPolicy::new()))
+            .with_traffic_tx(front_traffic_tx),
+    )
+    .await
+    .expect("front proxy mock server starts");
+    let front_port = front.port();
+    let front_base = format!("http://127.0.0.1:{front_port}");
+
+    let client = RunnerHttpClient::new(
+        Arc::new(DesktopLocalPolicy::new()),
+        OutboundCaller::RunnerStep,
+    )
+    .with_local_mock_port(front_port);
+
+    let proxy_resp = client
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("{front_base}/upstream/items?page=2"),
+        ))
+        .await
+        .expect("miss forwards to upstream server");
+    assert_eq!(proxy_resp.status, 200);
+    assert_eq!(
+        proxy_resp
+            .headers
+            .get("x-upstream-origin")
+            .map(String::as_str),
+        Some("real-backend")
+    );
+    assert_eq!(
+        proxy_resp.json(),
+        Some(json!({"source": "origin-upstream", "page": "2"}))
+    );
+
+    let recorded = front.recorded_stubs().await;
+    assert_eq!(recorded.len(), 1, "record_on_miss must capture proxied stub");
+    assert_eq!(recorded[0].protocol, ProtocolKind::Http);
+    assert_eq!(recorded[0].method, "GET");
+    assert_eq!(recorded[0].path, "/upstream/items");
+    assert_eq!(recorded[0].api_key, "GET:/upstream/items");
+    assert!(recorded[0].example.is_recorded);
+    assert_eq!(recorded[0].example.status_code, 200);
+
+    let proxy_events = drain_traffic_events(&mut front_traffic_rx);
+    assert!(
+        proxy_events.iter().any(|ev| {
+            ev.port == front_port
+                && ev.protocol == ProtocolKind::Http
+                && ev.match_source == MockMatchSource::Proxy
+                && ev.path == "/upstream/items"
+                && ev.status_code == 200
+        }),
+        "proxied miss must emit MockMatchSource::Proxy telemetry"
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. DesktopLocalPolicy + MockPassthrough blocks X-SimMock-Hop >= 5, malformed hop,
+    // and self-loop back to own local_mock_port (all returning 502).
+    // -----------------------------------------------------------------------
+    for bad_hop in ["5", "9", "invalid-hop", "-1", "99999999999999999999999999"] {
+        let mut hop_req =
+            RunnerHttpRequest::new("GET", format!("{front_base}/upstream/items?page=3"));
+        hop_req
+            .headers
+            .insert("X-SimMock-Hop".to_owned(), bad_hop.to_owned());
+        let hop_resp = client
+            .execute(hop_req)
+            .await
+            .expect("hop guard returns 502 response");
+        assert_eq!(
+            hop_resp.status, 502,
+            "X-SimMock-Hop `{bad_hop}` must be rejected with 502"
+        );
+        let body = hop_resp.json().expect("502 error body is valid JSON");
+        assert_eq!(
+            body["error"]["code"], "outbound.self_loop",
+            "X-SimMock-Hop `{bad_hop}` must fail closed with outbound.self_loop"
+        );
+    }
+
+    // Reconfigure front server's upstream BASE_URL to point back to its OWN local_mock_port.
+    let self_loop_project = base_project(
+        "front-proxy",
+        vec![local_env(
+            "upstream-env",
+            true,
+            vec![("BASE_URL", &front_base)],
+        )],
+        vec![],
+        Some(UpstreamProxySpec {
+            enabled: true,
+            target_env_slug: "upstream-env".to_owned(),
+            record_on_miss: false,
+        }),
+    );
+    front
+        .reload_project(self_loop_project, BTreeMap::new())
+        .await
+        .expect("reload front server with self-loop upstream URL");
+
+    let self_loop_resp = client
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("{front_base}/miss/self-loop"),
+        ))
+        .await
+        .expect("self-loop guard returns 502 response");
+    assert_eq!(self_loop_resp.status, 502);
+    let self_loop_json = self_loop_resp
+        .json()
+        .expect("self-loop 502 error body is valid JSON");
+    assert_eq!(self_loop_json["error"]["code"], "outbound.self_loop");
+
+    front.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_hot_reload_updates_http_and_grpc_without_rebinding_and_shuts_down_cleanly() {
+    let initial_http = base_api(
+        ProtocolKind::Http,
+        "GET",
+        "/api/config",
+        MatchType::Exact,
+        vec![empty_stub(
+            "config_initial",
+            200,
+            r#"{"phase":"initial","enabled":false}"#,
+        )],
+    );
+    let mut initial_grpc = base_api(
+        ProtocolKind::Grpc,
+        "POST",
+        "/hot.Greeter/Hello",
+        MatchType::Exact,
+        vec![empty_stub(
+            "hello_initial",
+            200,
+            r#"{"greeting":"initial:${request.body.who}"}"#,
+        )],
+    );
+    initial_grpc.grpc = Some(GrpcMethodSpec {
+        proto_asset_key: "greeter.proto".to_owned(),
+        service: "hot.Greeter".to_owned(),
+        method_name: "Hello".to_owned(),
+        call_type: GrpcCallType::Unary,
+        use_reflection: false,
+    });
+
+    let mut initial_protos = BTreeMap::new();
+    initial_protos.insert(
+        "greeter.proto".to_owned(),
+        HOT_RELOAD_INITIAL_PROTO.to_owned(),
+    );
+
+    let initial_project = base_project(
+        "hot-reload-e2e",
+        vec![],
+        vec![initial_http, initial_grpc],
+        None,
+    );
+    let server = MockServerHandle::start(
+        MockServerConfig::new(initial_project, Arc::new(DesktopLocalPolicy::new()))
+            .with_proto_sources(initial_protos.clone()),
+    )
+    .await
+    .expect("hot-reload mock server starts");
+
+    let initial_port = server.port();
+    let base_http = format!("http://127.0.0.1:{initial_port}");
+    let desktop_policy: Arc<dyn OutboundPolicy> = Arc::new(DesktopLocalPolicy::new());
+    let http_client = RunnerHttpClient::new(Arc::clone(&desktop_policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(initial_port);
+    let grpc_client = GrpcClient::new(Arc::clone(&desktop_policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(initial_port);
+
+    let initial_registry =
+        DynamicProtoRegistry::from_proto_sources(&["greeter.proto"], &initial_protos)
+            .expect("compile initial greeter.proto");
+
+    let http_before = http_client
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("{base_http}/api/config"),
+        ))
+        .await
+        .expect("initial HTTP request succeeds");
+    assert_eq!(http_before.status, 200);
+    assert_eq!(
+        http_before.json(),
+        Some(json!({"phase": "initial", "enabled": false}))
+    );
+
+    let grpc_before = grpc_client
+        .invoke(
+            &initial_registry,
+            GrpcClientRequest {
+                endpoint: base_http.clone(),
+                service: "hot.Greeter".to_owned(),
+                method_name: "Hello".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: BTreeMap::new(),
+                request_messages: vec![json!({"who": "alice"})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("initial gRPC request succeeds");
+    assert_eq!(grpc_before.grpc_status, 0);
+    assert_eq!(
+        grpc_before.response_messages,
+        vec![json!({"greeting": "initial:alice"})]
+    );
+
+    // Hot-reload BOTH HTTP route and gRPC .proto schema + routes on the running port.
+    let updated_http = base_api(
+        ProtocolKind::Http,
+        "GET",
+        "/api/config",
+        MatchType::Exact,
+        vec![empty_stub(
+            "config_reloaded",
+            200,
+            r#"{"phase":"reloaded","enabled":true}"#,
+        )],
+    );
+    let mut updated_hello_grpc = base_api(
+        ProtocolKind::Grpc,
+        "POST",
+        "/hot.Greeter/Hello",
+        MatchType::Exact,
+        vec![empty_stub(
+            "hello_reloaded",
+            200,
+            r#"{"greeting":"reloaded:${request.body.who}","badge":"live"}"#,
+        )],
+    );
+    updated_hello_grpc.grpc = Some(GrpcMethodSpec {
+        proto_asset_key: "greeter.proto".to_owned(),
+        service: "hot.Greeter".to_owned(),
+        method_name: "Hello".to_owned(),
+        call_type: GrpcCallType::Unary,
+        use_reflection: false,
+    });
+    let mut updated_farewell_grpc = base_api(
+        ProtocolKind::Grpc,
+        "POST",
+        "/hot.Greeter/Farewell",
+        MatchType::Exact,
+        vec![empty_stub(
+            "farewell_reloaded",
+            200,
+            r#"{"greeting":"bye:${request.body.who}","badge":"new-rpc"}"#,
+        )],
+    );
+    updated_farewell_grpc.grpc = Some(GrpcMethodSpec {
+        proto_asset_key: "greeter.proto".to_owned(),
+        service: "hot.Greeter".to_owned(),
+        method_name: "Farewell".to_owned(),
+        call_type: GrpcCallType::Unary,
+        use_reflection: false,
+    });
+
+    let mut updated_protos = BTreeMap::new();
+    updated_protos.insert(
+        "greeter.proto".to_owned(),
+        HOT_RELOAD_UPDATED_PROTO.to_owned(),
+    );
+    let updated_project = base_project(
+        "hot-reload-e2e",
+        vec![],
+        vec![updated_http, updated_hello_grpc, updated_farewell_grpc],
+        None,
+    );
+
+    server
+        .reload_project(updated_project.clone(), updated_protos.clone())
+        .await
+        .expect("live hot-reload succeeds");
+    assert_eq!(
+        server.port(),
+        initial_port,
+        "reload_project must keep the exact same bound TCP port"
+    );
+
+    // Confirm invalid .proto reload fails atomically without disturbing the active reloaded snapshot.
+    let mut broken_protos = BTreeMap::new();
+    broken_protos.insert(
+        "greeter.proto".to_owned(),
+        "syntax = \"proto3\"; broken syntax {{{".to_owned(),
+    );
+    let broken_err = server
+        .reload_project(updated_project, broken_protos)
+        .await
+        .expect_err("invalid .proto reload must return compile error");
+    assert_eq!(broken_err.code, "runner.proto_compile_failed");
+    assert_eq!(server.port(), initial_port);
+
+    let http_after = http_client
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("{base_http}/api/config"),
+        ))
+        .await
+        .expect("reloaded HTTP request succeeds immediately");
+    assert_eq!(http_after.status, 200);
+    assert_eq!(
+        http_after.json(),
+        Some(json!({"phase": "reloaded", "enabled": true}))
+    );
+
+    let updated_registry =
+        DynamicProtoRegistry::from_proto_sources(&["greeter.proto"], &updated_protos)
+            .expect("compile updated greeter.proto");
+
+    let grpc_hello_after = grpc_client
+        .invoke(
+            &updated_registry,
+            GrpcClientRequest {
+                endpoint: base_http.clone(),
+                service: "hot.Greeter".to_owned(),
+                method_name: "Hello".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: BTreeMap::new(),
+                request_messages: vec![json!({"who": "alice"})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("reloaded gRPC Hello succeeds immediately");
+    assert_eq!(grpc_hello_after.grpc_status, 0);
+    assert_eq!(
+        grpc_hello_after.response_messages,
+        vec![json!({"greeting": "reloaded:alice", "badge": "live"})]
+    );
+
+    let grpc_farewell_after = grpc_client
+        .invoke(
+            &updated_registry,
+            GrpcClientRequest {
+                endpoint: base_http,
+                service: "hot.Greeter".to_owned(),
+                method_name: "Farewell".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: BTreeMap::new(),
+                request_messages: vec![json!({"who": "alice"})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("newly added gRPC Farewell succeeds immediately after hot-reload");
+    assert_eq!(grpc_farewell_after.grpc_status, 0);
+    assert_eq!(
+        grpc_farewell_after.response_messages,
+        vec![json!({"greeting": "bye:alice", "badge": "new-rpc"})]
+    );
+
+    // Verify graceful shutdown completes promptly without hanging tasks.
+    let shutdown_start = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), server.shutdown())
+        .await
+        .expect("graceful shutdown must complete promptly with no hanging tasks");
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(2),
+        "shutdown completed in {:?}",
+        shutdown_start.elapsed()
+    );
+}
