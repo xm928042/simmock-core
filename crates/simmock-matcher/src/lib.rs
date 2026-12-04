@@ -11,7 +11,7 @@ pub use error::{
     compile_linear_regex, invalid_jsonpath, invalid_regex, invalid_route, template_eval_failed,
     REGEX_SIZE_LIMIT,
 };
-pub use route::{match_route, RouteCandidate, RouteMatchResult, RouteRequest};
+pub use route::{match_route, CompiledRoutes, RouteCandidate, RouteMatchResult, RouteRequest};
 
 /// Route path matching strategy ordered by precedence (`Exact > Template > Contains > Regex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

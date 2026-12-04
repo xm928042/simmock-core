@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::error::compile_linear_regex;
+use simmock_template::BilingualError;
+
+use crate::error::{compile_linear_regex, invalid_route};
 use crate::{MatchDiagnostics, MatchType};
 
 /// A declared route competing for an incoming request.
@@ -53,8 +55,8 @@ pub struct RouteMatchResult {
     pub diagnostics: MatchDiagnostics,
 }
 
-const METHOD_WORDS: [&str; 9] = [
-    "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ANY", "*",
+const METHOD_WORDS: [&str; 11] = [
+    "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "ANY", "*",
 ];
 
 impl RouteCandidate {
@@ -128,8 +130,155 @@ fn match_template(pattern: &str, path: &str) -> Option<BTreeMap<String, String>>
     Some(params)
 }
 
+#[derive(Debug, Clone)]
+enum CompiledStrategy {
+    Exact(String),
+    Template(String),
+    Contains(Result<String, BilingualError>),
+    Regex(Result<regex::Regex, BilingualError>),
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRoute {
+    api_key: String,
+    match_type: MatchType,
+    priority: i32,
+    sort_order: i32,
+    method: Option<String>,
+    strategy: CompiledStrategy,
+}
+
+/// Precompiled set of [`RouteCandidate`] entries for repeated request matching without recompiling regexes.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledRoutes {
+    routes: Vec<CompiledRoute>,
+}
+
+impl CompiledRoutes {
+    /// Parses route candidates once and precompiles regex/contains strategies.
+    #[must_use]
+    pub fn new(candidates: &[RouteCandidate]) -> Self {
+        let routes = candidates
+            .iter()
+            .map(|candidate| {
+                let method = candidate.effective_method().map(str::to_owned);
+                let pattern = candidate.effective_pattern();
+                let strategy = match candidate.match_type {
+                    MatchType::Exact => CompiledStrategy::Exact(pattern.to_owned()),
+                    MatchType::Template => CompiledStrategy::Template(pattern.to_owned()),
+                    MatchType::Contains => {
+                        if pattern.is_empty() {
+                            CompiledStrategy::Contains(Err(invalid_route(
+                                &candidate.api_key,
+                                "contains pattern must not be empty",
+                            )))
+                        } else {
+                            CompiledStrategy::Contains(Ok(pattern.to_owned()))
+                        }
+                    }
+                    MatchType::Regex => CompiledStrategy::Regex(compile_linear_regex(pattern)),
+                };
+                CompiledRoute {
+                    api_key: candidate.api_key.clone(),
+                    match_type: candidate.match_type,
+                    priority: candidate.priority,
+                    sort_order: candidate.sort_order,
+                    method,
+                    strategy,
+                }
+            })
+            .collect();
+        Self { routes }
+    }
+
+    /// Selects the best matching route for `request` against the precompiled candidates.
+    ///
+    /// Winners are ordered by `MatchType::precedence() DESC`, then `priority DESC`, then
+    /// `sort_order ASC`, then `api_key ASC`. Invalid regex or empty contains candidates are skipped
+    /// and reported in [`MatchDiagnostics::errors`] without aborting evaluation of other candidates.
+    #[must_use]
+    pub fn match_route(&self, request: &RouteRequest) -> RouteMatchResult {
+        let mut diagnostics = MatchDiagnostics::default();
+        let mut hits: Vec<(&CompiledRoute, BTreeMap<String, String>)> = Vec::new();
+        let request_method = request.method.trim();
+
+        for candidate in &self.routes {
+            if let Some(method) = candidate.method.as_deref() {
+                if !method.eq_ignore_ascii_case(request_method) {
+                    continue;
+                }
+            }
+            let params = match &candidate.strategy {
+                CompiledStrategy::Exact(pattern) => (request.path == *pattern).then(BTreeMap::new),
+                CompiledStrategy::Template(pattern) => match_template(pattern, &request.path),
+                CompiledStrategy::Contains(Ok(pattern)) => {
+                    request.path.contains(pattern.as_str()).then(BTreeMap::new)
+                }
+                CompiledStrategy::Contains(Err(err)) => {
+                    diagnostics.reasons.push(format!(
+                        "candidate `{}` skipped: empty contains pattern",
+                        candidate.api_key
+                    ));
+                    diagnostics.errors.push(err.clone());
+                    None
+                }
+                CompiledStrategy::Regex(Ok(re)) => re.is_match(&request.path).then(BTreeMap::new),
+                CompiledStrategy::Regex(Err(err)) => {
+                    diagnostics.reasons.push(format!(
+                        "candidate `{}` skipped: invalid regex",
+                        candidate.api_key
+                    ));
+                    diagnostics.errors.push(err.clone());
+                    None
+                }
+            };
+            if let Some(params) = params {
+                hits.push((candidate, params));
+            }
+        }
+
+        hits.sort_by(|(a, _), (b, _)| {
+            b.match_type
+                .precedence()
+                .cmp(&a.match_type.precedence())
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| a.api_key.cmp(&b.api_key))
+        });
+
+        let hit_count = hits.len();
+        let Some((winner, path_params)) = hits.into_iter().next() else {
+            diagnostics.reasons.push(format!(
+                "no route matched {} {}",
+                request.method, request.path
+            ));
+            return RouteMatchResult {
+                diagnostics,
+                ..RouteMatchResult::default()
+            };
+        };
+
+        diagnostics.matched = true;
+        diagnostics.matched_api_key = Some(winner.api_key.clone());
+        diagnostics.match_type = Some(winner.match_type);
+        diagnostics.score = route_score(winner);
+        diagnostics.reasons.push(format!(
+            "route `{}` won via {:?} (priority {}, sort_order {}) among {hit_count} matching candidate(s)",
+            winner.api_key, winner.match_type, winner.priority, winner.sort_order
+        ));
+
+        RouteMatchResult {
+            matched: true,
+            api_key: Some(winner.api_key.clone()),
+            match_type: Some(winner.match_type),
+            path_params,
+            diagnostics,
+        }
+    }
+}
+
 /// Computes the diagnostic specificity score (`precedence * 1_000_000 + clamped priority`).
-fn route_score(candidate: &RouteCandidate) -> u32 {
+fn route_score(candidate: &CompiledRoute) -> u32 {
     let priority = u32::try_from(candidate.priority.clamp(0, 999_999)).unwrap_or(0);
     u32::from(candidate.match_type.precedence()) * 1_000_000 + priority
 }
@@ -137,79 +286,11 @@ fn route_score(candidate: &RouteCandidate) -> u32 {
 /// Selects the best matching route for `request`.
 ///
 /// Winners are ordered by `MatchType::precedence() DESC`, then `priority DESC`, then
-/// `sort_order ASC`, then `api_key ASC`. Invalid regex candidates are skipped and reported in
-/// [`MatchDiagnostics::errors`] without aborting evaluation of other candidates.
+/// `sort_order ASC`, then `api_key ASC`. Invalid regex or empty contains candidates are skipped
+/// and reported in [`MatchDiagnostics::errors`] without aborting evaluation of other candidates.
 #[must_use]
 pub fn match_route(candidates: &[RouteCandidate], request: &RouteRequest) -> RouteMatchResult {
-    let mut diagnostics = MatchDiagnostics::default();
-    let mut hits: Vec<(&RouteCandidate, BTreeMap<String, String>)> = Vec::new();
-    let request_method = request.method.trim();
-
-    for candidate in candidates {
-        if let Some(method) = candidate.effective_method() {
-            if !method.eq_ignore_ascii_case(request_method) {
-                continue;
-            }
-        }
-        let pattern = candidate.effective_pattern();
-        let params = match candidate.match_type {
-            MatchType::Exact => (request.path == pattern).then(BTreeMap::new),
-            MatchType::Template => match_template(pattern, &request.path),
-            MatchType::Contains => request.path.contains(pattern).then(BTreeMap::new),
-            MatchType::Regex => match compile_linear_regex(pattern) {
-                Ok(re) => re.is_match(&request.path).then(BTreeMap::new),
-                Err(err) => {
-                    diagnostics.reasons.push(format!(
-                        "candidate `{}` skipped: invalid regex",
-                        candidate.api_key
-                    ));
-                    diagnostics.errors.push(err);
-                    None
-                }
-            },
-        };
-        if let Some(params) = params {
-            hits.push((candidate, params));
-        }
-    }
-
-    hits.sort_by(|(a, _), (b, _)| {
-        b.match_type
-            .precedence()
-            .cmp(&a.match_type.precedence())
-            .then_with(|| b.priority.cmp(&a.priority))
-            .then_with(|| a.sort_order.cmp(&b.sort_order))
-            .then_with(|| a.api_key.cmp(&b.api_key))
-    });
-
-    let hit_count = hits.len();
-    let Some((winner, path_params)) = hits.into_iter().next() else {
-        diagnostics.reasons.push(format!(
-            "no route matched {} {}",
-            request.method, request.path
-        ));
-        return RouteMatchResult {
-            diagnostics,
-            ..RouteMatchResult::default()
-        };
-    };
-
-    diagnostics.matched = true;
-    diagnostics.matched_api_key = Some(winner.api_key.clone());
-    diagnostics.match_type = Some(winner.match_type);
-    diagnostics.score = route_score(winner);
-    diagnostics.reasons.push(format!(
-        "route `{}` won via {:?} (priority {}, sort_order {}) among {hit_count} matching candidate(s)",
-        winner.api_key, winner.match_type, winner.priority, winner.sort_order
-    ));
-
-    RouteMatchResult {
-        matched: true,
-        api_key: Some(winner.api_key.clone()),
-        match_type: Some(winner.match_type),
-        path_params,
-        diagnostics,
-    }
+    CompiledRoutes::new(candidates).match_route(request)
 }
 
 #[cfg(test)]
@@ -432,5 +513,96 @@ mod tests {
         let result = match_route(&[], &req("GET", "/"));
         assert!(!result.matched);
         assert!(result.diagnostics.errors.is_empty());
+    }
+
+    #[test]
+    fn compiled_routes_repeated_matches_and_errors_are_stable() {
+        let compiled = CompiledRoutes::new(&[
+            cand("GET:^/orders/[0-9", MatchType::Regex, 100, 0),
+            cand("GET:^/orders/[0-9]+$", MatchType::Regex, 10, 0),
+            cand("POST:/orders/{id}", MatchType::Template, 0, 0),
+        ]);
+
+        let first = compiled.match_route(&req("GET", "/orders/42"));
+        assert_winner(&first, "GET:^/orders/[0-9]+$", MatchType::Regex);
+        assert_eq!(first.diagnostics.errors.len(), 1);
+        assert_eq!(first.diagnostics.errors[0].code, "matcher.invalid_regex");
+
+        for _ in 0..3 {
+            let repeated = compiled.match_route(&req("GET", "/orders/42"));
+            assert_eq!(repeated, first);
+        }
+
+        let no_match = compiled.match_route(&req("GET", "/other"));
+        assert!(!no_match.matched);
+        assert_eq!(no_match.diagnostics.errors.len(), 1);
+        assert_eq!(no_match.diagnostics.errors[0].code, "matcher.invalid_regex");
+
+        let post = compiled.match_route(&req("POST", "/orders/99"));
+        assert_winner(&post, "POST:/orders/{id}", MatchType::Template);
+        assert_eq!(post.path_params.get("id").map(String::as_str), Some("99"));
+        assert!(post.diagnostics.errors.is_empty());
+    }
+
+    #[test]
+    fn trace_and_connect_methods_are_parsed_from_api_key() {
+        let compiled = CompiledRoutes::new(&[
+            cand("TRACE:/x", MatchType::Exact, 0, 0),
+            cand("CONNECT:/tunnel", MatchType::Exact, 0, 0),
+        ]);
+
+        let trace_hit = compiled.match_route(&req("TRACE", "/x"));
+        assert_winner(&trace_hit, "TRACE:/x", MatchType::Exact);
+        let trace_lower = compiled.match_route(&req("trace", "/x"));
+        assert_winner(&trace_lower, "TRACE:/x", MatchType::Exact);
+        assert!(!compiled.match_route(&req("GET", "/x")).matched);
+
+        let connect_hit = compiled.match_route(&req("CONNECT", "/tunnel"));
+        assert_winner(&connect_hit, "CONNECT:/tunnel", MatchType::Exact);
+        assert!(!compiled.match_route(&req("GET", "/tunnel")).matched);
+    }
+
+    #[test]
+    fn empty_contains_pattern_skips_with_invalid_route_error() {
+        let compiled = CompiledRoutes::new(&[
+            cand("GET:contains:", MatchType::Contains, 100, 0),
+            cand("GET:^/users/.*$", MatchType::Regex, 0, 0),
+        ]);
+
+        let result = compiled.match_route(&req("GET", "/users/42"));
+        assert_winner(&result, "GET:^/users/.*$", MatchType::Regex);
+        assert_eq!(result.diagnostics.errors.len(), 1);
+        assert_eq!(result.diagnostics.errors[0].code, "matcher.invalid_route");
+        assert!(!result.diagnostics.errors[0].zh.is_empty());
+        assert!(!result.diagnostics.errors[0].en.is_empty());
+        assert_eq!(compiled.match_route(&req("GET", "/users/42")), result);
+
+        let alone = match_route(
+            &[cand("GET:contains:", MatchType::Contains, 0, 0)],
+            &req("GET", "/anything"),
+        );
+        assert!(!alone.matched);
+        assert_eq!(alone.diagnostics.errors.len(), 1);
+        assert_eq!(alone.diagnostics.errors[0].code, "matcher.invalid_route");
+
+        let explicit_empty = CompiledRoutes::new(&[RouteCandidate {
+            api_key: "custom-contains".to_owned(),
+            match_type: MatchType::Contains,
+            priority: 0,
+            sort_order: 0,
+            method: Some("POST".to_owned()),
+            pattern: Some(String::new()),
+        }]);
+        let explicit_res = explicit_empty.match_route(&req("POST", "/anything"));
+        assert!(!explicit_res.matched);
+        assert_eq!(explicit_res.diagnostics.errors.len(), 1);
+        assert_eq!(
+            explicit_res.diagnostics.errors[0].code,
+            "matcher.invalid_route"
+        );
+        assert_eq!(
+            explicit_empty.match_route(&req("POST", "/anything")),
+            explicit_res
+        );
     }
 }
