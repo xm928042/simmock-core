@@ -1,5 +1,6 @@
 //! Multi-protocol execution engine, scenario runner, and load-test core for SimMock.
 
+pub mod bank_guard;
 pub mod error;
 pub mod graphql;
 pub mod grpc;
@@ -10,6 +11,10 @@ pub mod sse;
 pub mod websocket;
 pub mod worker;
 
+pub use bank_guard::{
+    analyze_sql_statement, validate_redis_command, validate_sql_access, SqlAnalysis,
+    SqlStatementKind,
+};
 pub use graphql::{
     GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GraphQlSchemaSummary,
     GraphQlTypeSummary,

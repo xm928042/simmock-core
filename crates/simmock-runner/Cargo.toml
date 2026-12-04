@@ -41,3 +41,5 @@ prost-reflect = { workspace = true }
 rand = { workspace = true }
 chrono = { workspace = true }
 sha1 = { workspace = true }
+sqlx = { workspace = true }
+redis = { workspace = true }

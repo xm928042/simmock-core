@@ -71,3 +71,7 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 protox = "0.9"
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
+
+# Data bank connectors (SQL + Redis; pure Rust ring/webpki TLS, zero aws-lc-rs)
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "mysql", "postgres", "sqlite", "chrono", "json"] }
+redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
