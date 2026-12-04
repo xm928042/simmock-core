@@ -1,6 +1,7 @@
 //! Sandboxed template evaluation and JSON AST directives for SimMock.
 
 pub mod budget;
+pub mod catalog;
 pub mod error;
 pub mod outbound;
 
@@ -8,7 +9,10 @@ pub use budget::{
     RenderBudget, DEFAULT_MAX_DEPTH, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_REPEAT_ITEMS,
     DEFAULT_TIMEOUT_MS,
 };
-pub use error::BilingualError;
+pub use catalog::{builtin_function_catalog, find_builtin_function_doc, BuiltinFunctionDoc};
+pub use error::{
+    encode_jinja_error, extract_bilingual_error, BilingualError, BILINGUAL_ERR_PREFIX,
+};
 pub use outbound::{OutboundBlockedError, OutboundCaller, OutboundContext, OutboundPolicy};
 
 /// Returns the crate identifier for diagnostic smoke checks.

@@ -48,3 +48,9 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 rand = { version = "0.8", features = ["small_rng"] }
 regex = "1"
+minijinja = { version = "2", features = ["builtins", "json"] }
+md-5 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+percent-encoding = "2"

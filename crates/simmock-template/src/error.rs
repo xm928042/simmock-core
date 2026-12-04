@@ -1,7 +1,12 @@
 //! Bilingual error payload shared across all SimMock core crates.
 
+use std::error::Error as StdError;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Sentinel prefix embedded in `minijinja::Error` details to transport structured [`BilingualError`]s losslessly.
+pub const BILINGUAL_ERR_PREFIX: &str = "SIMMOCK_BILINGUAL_ERR::";
 
 /// Structured bilingual error returned by SimMock core engines and validators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, thiserror::Error)]
@@ -28,6 +33,213 @@ impl BilingualError {
             zh: zh.into(),
             en: en.into(),
         }
+    }
+
+    /// Creates a `"template.undefined_variable"` error.
+    #[must_use]
+    pub fn template_undefined_variable(
+        detail_zh: impl Into<String>,
+        detail_en: impl Into<String>,
+    ) -> Self {
+        Self::new("template.undefined_variable", detail_zh, detail_en)
+    }
+
+    /// Creates a `"template.forbidden_method"` error for blocked mutable container methods.
+    #[must_use]
+    pub fn template_forbidden_method(method: impl AsRef<str>) -> Self {
+        let method = method.as_ref();
+        Self::new(
+            "template.forbidden_method",
+            format!("沙箱禁止调用容器可变方法 `.{method}()`"),
+            format!("Sandbox forbids calling mutable container method `.{method}()`"),
+        )
+    }
+
+    /// Creates a `"template.budget_exceeded"` error.
+    #[must_use]
+    pub fn template_budget_exceeded(
+        reason_zh: impl Into<String>,
+        reason_en: impl Into<String>,
+    ) -> Self {
+        Self::new("template.budget_exceeded", reason_zh, reason_en)
+    }
+
+    /// Creates a `"template.invalid_argument"` error for a template function or operation.
+    #[must_use]
+    pub fn template_invalid_argument(
+        func: impl AsRef<str>,
+        reason_zh: impl Into<String>,
+        reason_en: impl Into<String>,
+    ) -> Self {
+        let func = func.as_ref();
+        Self::new(
+            "template.invalid_argument",
+            format!("函数 `{func}` 参数无效：{}", reason_zh.into()),
+            format!("Invalid argument for `{func}`: {}", reason_en.into()),
+        )
+    }
+
+    /// Creates a `"template.syntax_error"` error.
+    #[must_use]
+    pub fn template_syntax_error(
+        reason_zh: impl Into<String>,
+        reason_en: impl Into<String>,
+    ) -> Self {
+        Self::new("template.syntax_error", reason_zh, reason_en)
+    }
+
+    /// Creates a `"template.directive_repeat_object_key"` error when `$repeat` is used as an object key.
+    #[must_use]
+    pub fn template_directive_repeat_object_key() -> Self {
+        Self::new(
+            "template.directive_repeat_object_key",
+            "不允许将 `$repeat` 作为对象键，请改为数组首元素 `\"${repeat(...)}\"`",
+            "`$repeat` cannot be used as an object key; use `\"${repeat(...)}\"` as the first array element",
+        )
+    }
+
+    /// Creates a `"template.directive_homoglyph"` error for non-ASCII homoglyph directive keys.
+    #[must_use]
+    pub fn template_directive_homoglyph(key: impl AsRef<str>) -> Self {
+        let key = key.as_ref();
+        Self::new(
+            "template.directive_homoglyph",
+            format!("指令键 `{key}` 包含非 ASCII 同形字字符，请改用标准 ASCII 指令名"),
+            format!("Directive key `{key}` contains non-ASCII homoglyph characters; use standard ASCII directive names"),
+        )
+    }
+
+    /// Creates a `"template.directive_typo"` error with a suggested valid directive name.
+    #[must_use]
+    pub fn template_directive_typo(
+        key: impl AsRef<str>,
+        suggestion: impl AsRef<str>,
+    ) -> Self {
+        let key = key.as_ref();
+        let suggestion = suggestion.as_ref();
+        Self::new(
+            "template.directive_typo",
+            format!("未知指令 `{key}`，你是否想写 `{suggestion}`？"),
+            format!("Unknown directive `{key}`; did you mean `{suggestion}`?"),
+        )
+    }
+
+    /// Creates a `"template.unknown_directive"` error.
+    #[must_use]
+    pub fn template_unknown_directive(key: impl AsRef<str>) -> Self {
+        let key = key.as_ref();
+        Self::new(
+            "template.unknown_directive",
+            format!("未注册的模板指令 `{key}`"),
+            format!("Unknown template directive `{key}`"),
+        )
+    }
+
+    /// Creates a `"template.http_disabled"` error when `http_*` is called without an `HttpTransport`.
+    #[must_use]
+    pub fn template_http_disabled(func: impl AsRef<str>) -> Self {
+        let func = func.as_ref();
+        Self::new(
+            "template.http_disabled",
+            format!("当前模板引擎未注入 HttpTransport，无法调用 `{func}`"),
+            format!("Cannot call `{func}` because no HttpTransport is configured for this template engine"),
+        )
+    }
+
+    /// Creates a `"template.http_failed"` error for failed outbound `http_*` calls.
+    #[must_use]
+    pub fn template_http_failed(status: u16, detail: impl AsRef<str>) -> Self {
+        let detail = detail.as_ref();
+        Self::new(
+            "template.http_failed",
+            format!("HTTP 请求失败（状态码 {status}）：{detail}"),
+            format!("HTTP request failed (status {status}): {detail}"),
+        )
+    }
+}
+
+/// Encodes a [`BilingualError`] into a [`minijinja::Error`] via the JSON sentinel prefix.
+#[must_use]
+pub fn encode_jinja_error(kind: minijinja::ErrorKind, err: &BilingualError) -> minijinja::Error {
+    let payload = match serde_json::to_string(err) {
+        Ok(json) => format!("{BILINGUAL_ERR_PREFIX}{json}"),
+        Err(_) => format!(
+            "{BILINGUAL_ERR_PREFIX}{}",
+            serde_json::json!({
+                "code": err.code,
+                "zh": err.zh,
+                "en": err.en,
+            })
+        ),
+    };
+    minijinja::Error::new(kind, payload)
+}
+
+fn decode_sentinel_from_str(text: &str) -> Option<BilingualError> {
+    let idx = text.find(BILINGUAL_ERR_PREFIX)?;
+    let rest = &text[idx + BILINGUAL_ERR_PREFIX.len()..];
+    let mut de = serde_json::Deserializer::from_str(rest);
+    BilingualError::deserialize(&mut de).ok()
+}
+
+/// Extracts a [`BilingualError`] from a [`minijinja::Error`], decoding the JSON sentinel if present
+/// or mapping `minijinja::ErrorKind` cleanly to a structured fallback error.
+#[must_use]
+pub fn extract_bilingual_error(err: &minijinja::Error) -> BilingualError {
+    if let Some(detail) = err.detail() {
+        if let Some(decoded) = decode_sentinel_from_str(detail) {
+            return decoded;
+        }
+    }
+
+    let display = err.to_string();
+    if let Some(decoded) = decode_sentinel_from_str(&display) {
+        return decoded;
+    }
+
+    let mut source = StdError::source(err);
+    while let Some(inner) = source {
+        if let Some(decoded) = decode_sentinel_from_str(&inner.to_string()) {
+            return decoded;
+        }
+        source = inner.source();
+    }
+
+    let detail_msg = err
+        .detail()
+        .map(str::to_string)
+        .unwrap_or_else(|| display);
+
+    match err.kind() {
+        minijinja::ErrorKind::UndefinedError => BilingualError::template_undefined_variable(
+            format!("未定义的模板变量：{detail_msg}"),
+            detail_msg,
+        ),
+        minijinja::ErrorKind::SyntaxError | minijinja::ErrorKind::BadEscape => {
+            BilingualError::template_syntax_error(
+                format!("模板语法错误：{detail_msg}"),
+                detail_msg,
+            )
+        }
+        minijinja::ErrorKind::MissingArgument
+        | minijinja::ErrorKind::TooManyArguments
+        | minijinja::ErrorKind::InvalidOperation
+        | minijinja::ErrorKind::BadSerialization
+        | minijinja::ErrorKind::CannotUnpack
+        | minijinja::ErrorKind::UnknownFunction
+        | minijinja::ErrorKind::UnknownMethod
+        | minijinja::ErrorKind::UnknownFilter
+        | minijinja::ErrorKind::UnknownTest
+        | minijinja::ErrorKind::NonKey
+        | minijinja::ErrorKind::NonPrimitive => BilingualError::template_invalid_argument(
+            "template",
+            format!("模板求值操作或参数无效：{detail_msg}"),
+            detail_msg,
+        ),
+        _ => BilingualError::template_syntax_error(
+            format!("模板求值错误：{detail_msg}"),
+            detail_msg,
+        ),
     }
 }
 
@@ -60,5 +272,95 @@ mod tests {
         let round_trip: BilingualError =
             serde_json::from_str(&json).expect("deserialize converted error");
         assert_eq!(round_trip, converted);
+    }
+
+    #[test]
+    fn encodes_and_extracts_bilingual_error_losslessly_through_minijinja() {
+        let original = BilingualError::template_invalid_argument(
+            "random_int",
+            "min 不能大于 max",
+            "min must not exceed max",
+        );
+        let jinja_err = super::encode_jinja_error(minijinja::ErrorKind::InvalidOperation, &original);
+        let raw_display = jinja_err.to_string();
+        assert!(raw_display.contains(super::BILINGUAL_ERR_PREFIX));
+
+        let extracted = super::extract_bilingual_error(&jinja_err);
+        assert_eq!(extracted, original);
+    }
+
+    #[test]
+    fn extracts_bilingual_error_from_wrapped_or_fallback_minijinja_errors() {
+        let undef = minijinja::Error::new(
+            minijinja::ErrorKind::UndefinedError,
+            "variable 'missing_field' is undefined",
+        );
+        let extracted_undef = super::extract_bilingual_error(&undef);
+        assert_eq!(extracted_undef.code, "template.undefined_variable");
+        assert!(extracted_undef.en.contains("missing_field"));
+
+        let syntax = minijinja::Error::new(
+            minijinja::ErrorKind::SyntaxError,
+            "unexpected end of template",
+        );
+        let extracted_syntax = super::extract_bilingual_error(&syntax);
+        assert_eq!(extracted_syntax.code, "template.syntax_error");
+        assert!(extracted_syntax.en.contains("unexpected end of template"));
+    }
+
+    #[test]
+    fn structured_error_constructors_produce_expected_codes_and_bilingual_text() {
+        let cases = [
+            (
+                BilingualError::template_undefined_variable("缺少字段", "missing field"),
+                "template.undefined_variable",
+            ),
+            (
+                BilingualError::template_forbidden_method("pop"),
+                "template.forbidden_method",
+            ),
+            (
+                BilingualError::template_budget_exceeded("超出深度", "depth exceeded"),
+                "template.budget_exceeded",
+            ),
+            (
+                BilingualError::template_invalid_argument("len", "参数无效", "invalid argument"),
+                "template.invalid_argument",
+            ),
+            (
+                BilingualError::template_syntax_error("语法错误", "syntax error"),
+                "template.syntax_error",
+            ),
+            (
+                BilingualError::template_directive_repeat_object_key(),
+                "template.directive_repeat_object_key",
+            ),
+            (
+                BilingualError::template_directive_homoglyph("$іf"),
+                "template.directive_homoglyph",
+            ),
+            (
+                BilingualError::template_directive_typo("$swtich", "$switch"),
+                "template.directive_typo",
+            ),
+            (
+                BilingualError::template_unknown_directive("$foo"),
+                "template.unknown_directive",
+            ),
+            (
+                BilingualError::template_http_disabled("http_get"),
+                "template.http_disabled",
+            ),
+            (
+                BilingualError::template_http_failed(502, "bad gateway"),
+                "template.http_failed",
+            ),
+        ];
+
+        for (err, expected_code) in cases {
+            assert_eq!(err.code, expected_code);
+            assert!(!err.zh.trim().is_empty());
+            assert!(!err.en.trim().is_empty());
+        }
     }
 }
