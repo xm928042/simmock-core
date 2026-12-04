@@ -184,27 +184,27 @@
     }
   },
   {
-    "id": "faker-locale-de-fr-es-pt-ru",
+    "id": "faker-locale-de-de",
     "category": "locale_resolution",
-    "description": "Embedded European and LatAm locales de_DE, fr_FR, es_ES, pt_BR, ru_RU resolve by short code",
+    "description": "Embedded locale de_DE and short_code de resolve cleanly",
     "locale_tag": "de_DE",
-    "short_code": "ru",
+    "short_code": "de",
     "expected": {
       "resolved_code": "de_DE",
       "used_fallback": false,
-      "by_short_code": "ru_RU"
+      "by_short_code": "de_DE"
     }
   },
   {
-    "id": "faker-locale-fr-es-pt",
+    "id": "faker-locale-fr-fr",
     "category": "locale_resolution",
-    "description": "Embedded fr_FR, es_ES, pt_BR resolve with short code pt -> pt_BR",
+    "description": "Embedded locale fr_FR and short_code fr resolve cleanly",
     "locale_tag": "fr_FR",
-    "short_code": "pt",
+    "short_code": "fr",
     "expected": {
       "resolved_code": "fr_FR",
       "used_fallback": false,
-      "by_short_code": "pt_BR"
+      "by_short_code": "fr_FR"
     }
   },
   {
@@ -217,6 +217,30 @@
       "resolved_code": "es_ES",
       "used_fallback": false,
       "by_short_code": "es_ES"
+    }
+  },
+  {
+    "id": "faker-locale-pt-br",
+    "category": "locale_resolution",
+    "description": "Embedded locale pt_BR and short_code pt resolve cleanly",
+    "locale_tag": "pt_BR",
+    "short_code": "pt",
+    "expected": {
+      "resolved_code": "pt_BR",
+      "used_fallback": false,
+      "by_short_code": "pt_BR"
+    }
+  },
+  {
+    "id": "faker-locale-ru-ru",
+    "category": "locale_resolution",
+    "description": "Embedded locale ru_RU and short_code ru resolve cleanly",
+    "locale_tag": "ru_RU",
+    "short_code": "ru",
+    "expected": {
+      "resolved_code": "ru_RU",
+      "used_fallback": false,
+      "by_short_code": "ru_RU"
     }
   },
   {

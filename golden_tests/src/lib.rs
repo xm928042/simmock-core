@@ -1,12 +1,14 @@
 //! Cross-host golden fixture corpus and integrity guards for SimMock.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::Value;
-use simmock_faker::{by_short, resolve_locale, EMBEDDED_LOCALES};
+use regex::Regex;
+use simmock_faker::{by_short, resolve_locale, FakerLocale, EMBEDDED_LOCALES};
 use simmock_matcher::{MatchMode, MatchOperator, MatchType};
 use simmock_protocol::{
     project_canonical_sha256, validate_project_secrets, EnvironmentScope, SimMockProjectEnvelope,
@@ -66,6 +68,13 @@ pub fn load_fixture_array(filename: &str) -> (String, Vec<Value>) {
         .unwrap_or_else(|| panic!("Golden fixture {filename} root must be a JSON array"))
         .clone();
     (raw, array)
+}
+
+/// Compiles a golden fixture regex pattern, panicking with the case id on invalid syntax.
+#[must_use]
+pub fn compile_golden_regex(case_id: &str, pattern: &str) -> Regex {
+    Regex::new(pattern)
+        .unwrap_or_else(|err| panic!("{case_id}: invalid golden regex `{pattern}`: {err}"))
 }
 
 /// Asserts that a raw fixture file contains zero version suffix markers (`v1`/`v2`/`v3`/`schema_version`/`schema_v`).
@@ -231,22 +240,33 @@ pub fn verify_protocol_contracts() -> (usize, usize) {
     (positive_count, negative_count)
 }
 
+fn static_locale_code(locale: &'static FakerLocale) -> &'static str {
+    match &locale.code {
+        Cow::Borrowed(s) => s,
+        Cow::Owned(_) => panic!("embedded locale code must be static"),
+    }
+}
+
 /// Verifies locale resolution fixtures against `simmock-faker`.
 pub fn verify_faker_locales() -> usize {
     assert_eq!(EMBEDDED_LOCALES.len(), 12);
     let (_raw, cases) = load_fixture_array("faker_cn_and_locales.json");
 
     let mut locale_checks = 0usize;
+    let mut visited_resolved: HashSet<&'static str> = HashSet::new();
+    let mut visited_short: HashSet<&'static str> = HashSet::new();
+
     for case in &cases {
         let case_id = case["id"].as_str().expect("case id");
         if let Some(locale_tag) = case.get("locale_tag") {
             locale_checks += 1;
             let input = locale_tag.as_str();
             let resolved = resolve_locale(input);
+            let resolved_code = static_locale_code(resolved.locale);
 
             if let Some(expected_code) = case["expected"]["resolved_code"].as_str() {
                 assert_eq!(
-                    resolved.locale.code, expected_code,
+                    resolved_code, expected_code,
                     "{case_id} resolved locale mismatch"
                 );
             }
@@ -261,15 +281,36 @@ pub fn verify_faker_locales() -> usize {
                     "{case_id} warning presence mismatch"
                 );
             }
+            if !resolved.used_fallback {
+                visited_resolved.insert(resolved_code);
+            }
         }
 
         if let Some(short) = case.get("short_code").and_then(Value::as_str) {
             locale_checks += 1;
             let expected_code = case["expected"]["by_short_code"].as_str();
-            let actual = by_short(short).map(|l| l.code.as_ref());
+            let resolved_short = by_short(short);
+            let actual = resolved_short.map(static_locale_code);
             assert_eq!(actual, expected_code, "{case_id} by_short({short}) mismatch");
+            if let Some(code) = actual {
+                visited_short.insert(code);
+            }
         }
     }
+
+    for embedded in &EMBEDDED_LOCALES {
+        let code = static_locale_code(embedded);
+        assert!(
+            visited_resolved.contains(code),
+            "EMBEDDED_LOCALES entry `{code}` was not visited via locale_tag resolution"
+        );
+        assert!(
+            visited_short.contains(code),
+            "EMBEDDED_LOCALES entry `{code}` was not visited via by_short resolution"
+        );
+    }
+    assert_eq!(visited_resolved.len(), EMBEDDED_LOCALES.len());
+    assert_eq!(visited_short.len(), EMBEDDED_LOCALES.len());
 
     locale_checks
 }
