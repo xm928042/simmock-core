@@ -587,6 +587,12 @@ pub struct ScenarioStepSpec {
     /// Optional body template overriding the target API default payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_body: Option<String>,
+    /// Target variable name when `kind == ScenarioStepKind::SetVar`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub var_name: Option<String>,
+    /// Expression or literal value assigned when `kind == ScenarioStepKind::SetVar`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
     /// Optional delay duration when `kind == ScenarioStepKind::Delay`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u64>,

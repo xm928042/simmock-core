@@ -1,7 +1,7 @@
 use simmock_protocol::{
     validate_load_report, validate_project_secrets, BankVariableScope, BankVariableSpec,
     DataSourceSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadReportEnvelope,
-    SimMockProjectEnvelope,
+    ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
 };
 
 const FULL_PROJECT_JSON: &str = r#"{
@@ -651,7 +651,7 @@ fn reject_bank_secret_with_plaintext_value_and_invalid_datasource_scope() {
 fn reject_invalid_load_report_format_and_generate_schemas() {
     let mut report: LoadReportEnvelope =
         serde_json::from_str(LOAD_REPORT_JSON).expect("deserialize load report");
-    report.format = "simmock-load-report-v2".to_string();
+    report.format = "simmock-load-report-invalid".to_string();
     let err = validate_load_report(&report).expect_err("invalid load report format must fail");
     assert_eq!(err.code, "protocol.invalid_format");
 
@@ -661,4 +661,29 @@ fn reject_invalid_load_report_format_and_generate_schemas() {
     let report_schema_json = serde_json::to_value(&report_schema).expect("serialize report schema");
     assert_eq!(project_schema_json["title"], "SimMockProjectEnvelope");
     assert_eq!(report_schema_json["title"], "LoadReportEnvelope");
+}
+
+#[test]
+fn roundtrip_set_var_scenario_step() {
+    let raw_step = r#"{
+      "id": "step-set-trace",
+      "kind": "set_var",
+      "var_name": "trace_id",
+      "value": "${uuid_short()}",
+      "assertions": []
+    }"#;
+
+    let step: ScenarioStepSpec = serde_json::from_str(raw_step).expect("deserialize set_var step");
+    assert_eq!(step.kind, ScenarioStepKind::SetVar);
+    assert_eq!(step.var_name.as_deref(), Some("trace_id"));
+    assert_eq!(
+        step.value,
+        Some(serde_json::Value::String("${uuid_short()}".to_string()))
+    );
+
+    let expected_value: serde_json::Value =
+        serde_json::from_str(raw_step).expect("parse expected step json");
+    let actual_value: serde_json::Value =
+        serde_json::to_value(&step).expect("serialize step to json value");
+    assert_eq!(actual_value, expected_value);
 }
