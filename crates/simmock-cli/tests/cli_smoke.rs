@@ -1,13 +1,41 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempPathGuard(PathBuf);
+
+impl TempPathGuard {
+    fn new(name: &str) -> Self {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "simmock_cli_smoke_{}_{}_{}",
+            std::process::id(),
+            seq,
+            name
+        ));
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = fs::remove_dir_all(&self.0);
+        } else {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
 
 fn cli_bin() -> &'static str {
     env!("CARGO_BIN_EXE_simmock-cli")
-}
-
-fn temp_file_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("simmock_cli_smoke_{}_{}", std::process::id(), name))
 }
 
 fn valid_project_json() -> &'static str {
@@ -182,16 +210,15 @@ fn subcommand_help_flags_succeed() {
 
 #[test]
 fn validate_accepts_valid_project_and_rejects_plaintext_secret() {
-    let valid_path = temp_file_path("valid.json");
-    fs::write(&valid_path, valid_project_json()).expect("write valid fixture");
+    let valid_guard = TempPathGuard::new("valid.json");
+    fs::write(valid_guard.path(), valid_project_json()).expect("write valid fixture");
 
     let ok_out = Command::new(cli_bin())
         .arg("validate")
-        .arg(&valid_path)
+        .arg(valid_guard.path())
         .arg("--strict")
         .output()
         .expect("run validate on valid fixture");
-    let _ = fs::remove_file(&valid_path);
 
     assert!(
         ok_out.status.success(),
@@ -199,15 +226,14 @@ fn validate_accepts_valid_project_and_rejects_plaintext_secret() {
         String::from_utf8_lossy(&ok_out.stderr)
     );
 
-    let leak_path = temp_file_path("leak.json");
-    fs::write(&leak_path, secret_leaking_project_json()).expect("write leaking fixture");
+    let leak_guard = TempPathGuard::new("leak.json");
+    fs::write(leak_guard.path(), secret_leaking_project_json()).expect("write leaking fixture");
 
     let err_out = Command::new(cli_bin())
         .arg("validate")
-        .arg(&leak_path)
+        .arg(leak_guard.path())
         .output()
         .expect("run validate on leaking fixture");
-    let _ = fs::remove_file(&leak_path);
 
     assert!(
         !err_out.status.success(),
@@ -217,6 +243,99 @@ fn validate_accepts_valid_project_and_rejects_plaintext_secret() {
     assert!(
         stderr.contains("protocol.secret_plaintext_forbidden"),
         "expected structured secret error in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn validate_resolves_workspace_directory() {
+    let dir_guard = TempPathGuard::new("workspace_dir");
+    fs::create_dir_all(dir_guard.path()).expect("create temp workspace dir");
+    let project_file = dir_guard.path().join("simmock.project.json");
+    fs::write(&project_file, valid_project_json()).expect("write simmock.project.json");
+
+    let out = Command::new(cli_bin())
+        .arg("validate")
+        .arg(dir_guard.path())
+        .output()
+        .expect("run validate on directory");
+    assert!(
+        out.status.success(),
+        "expected directory validate to succeed, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("simmock.project.json"));
+}
+
+#[test]
+fn validate_strict_rejects_empty_project_code() {
+    let empty_code_json = valid_project_json().replace("\"smoke-project\"", "\"   \"");
+    let guard = TempPathGuard::new("empty_code.json");
+    fs::write(guard.path(), empty_code_json).expect("write empty code fixture");
+
+    let out = Command::new(cli_bin())
+        .arg("validate")
+        .arg(guard.path())
+        .arg("--strict")
+        .output()
+        .expect("run validate --strict");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("protocol.empty_project_code"),
+        "expected protocol.empty_project_code, got: {stderr}"
+    );
+}
+
+#[test]
+fn validate_rejects_malformed_json() {
+    let guard = TempPathGuard::new("malformed.json");
+    fs::write(guard.path(), "{not valid json").expect("write malformed json");
+
+    let out = Command::new(cli_bin())
+        .arg("validate")
+        .arg(guard.path())
+        .output()
+        .expect("run validate on malformed json");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cli.invalid_json"),
+        "expected cli.invalid_json, got: {stderr}"
+    );
+}
+
+#[test]
+fn validate_rejects_datasource_plaintext_password() {
+    let ds_password_json = valid_project_json().replace(
+        "\"datasources\": []",
+        r#""datasources": [
+      {
+        "key": "ds-orders",
+        "name": "Orders DB",
+        "scope": "local",
+        "db_type": "mysql",
+        "host": "127.0.0.1",
+        "port": 3306,
+        "database_name": "orders",
+        "username": "root",
+        "password": "plaintext-password"
+      }
+    ]"#,
+    );
+    let guard = TempPathGuard::new("ds_password.json");
+    fs::write(guard.path(), ds_password_json).expect("write datasource password fixture");
+
+    let out = Command::new(cli_bin())
+        .arg("validate")
+        .arg(guard.path())
+        .output()
+        .expect("run validate on datasource password fixture");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("protocol.secret_plaintext_forbidden"),
+        "expected protocol.secret_plaintext_forbidden, got: {stderr}"
     );
 }
 

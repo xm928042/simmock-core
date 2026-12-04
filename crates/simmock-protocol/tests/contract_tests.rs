@@ -1,8 +1,9 @@
 use simmock_protocol::{
     canonical_sha256, project_canonical_sha256, render_project_schema_json,
-    render_typescript_contracts, validate_load_report, validate_project_secrets, BankVariableScope,
-    BankVariableSpec, DataSourceSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec,
-    LoadReportEnvelope, ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
+    render_typescript_contracts, validate_load_report, validate_project_json_secrets,
+    validate_project_secrets, BankVariableScope, BankVariableSpec, DataSourceSpec, DataSourceType,
+    EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadReportEnvelope, ScenarioStepKind,
+    ScenarioStepSpec, SimMockProjectEnvelope,
 };
 
 const FULL_PROJECT_JSON: &str = r#"{
@@ -749,4 +750,249 @@ fn generated_schema_and_ts_contracts_have_no_drift() {
         committed_ts, expected_ts,
         "TypeScript contract drift detected. Run: cargo run -p simmock-protocol --bin gen-contracts"
     );
+}
+
+#[test]
+fn reject_datasource_plaintext_credential_keys_and_unsafe_secret_ref() {
+    let mut project: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize baseline project");
+    project.bank.datasources.push(DataSourceSpec {
+        key: "ds-env-vault".to_string(),
+        name: "Env & Vault Ref".to_string(),
+        scope: EnvironmentScope::Local,
+        managed_by_server: false,
+        db_type: DataSourceType::Postgres,
+        host: "127.0.0.1".to_string(),
+        port: Some(5432),
+        database_name: "orders".to_string(),
+        username: "app".to_string(),
+        secret_ref: Some("env://SIMMOCK_PG_PASS".to_string()),
+        is_enabled: true,
+    });
+    project.bank.datasources.push(DataSourceSpec {
+        key: "ds-vault-ref".to_string(),
+        name: "Vault Ref".to_string(),
+        scope: EnvironmentScope::Server,
+        managed_by_server: false,
+        db_type: DataSourceType::Mysql,
+        host: "db.internal".to_string(),
+        port: Some(3306),
+        database_name: "orders".to_string(),
+        username: "app".to_string(),
+        secret_ref: Some("vault://secret/data/simmock/mysql".to_string()),
+        is_enabled: true,
+    });
+    validate_project_secrets(&project)
+        .expect("recognized schemes keychain://, server-preset://, env://, vault:// must pass");
+
+    let mut raw_value: serde_json::Value =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("parse baseline json");
+    validate_project_json_secrets(&raw_value).expect("baseline json has no forbidden ds fields");
+
+    raw_value["bank"]["datasources"][0]
+        .as_object_mut()
+        .expect("datasource object")
+        .insert(
+            "password".to_string(),
+            serde_json::Value::String("s3cr3t".to_string()),
+        );
+    let json_err = validate_project_json_secrets(&raw_value)
+        .expect_err("datasources[].password must be rejected");
+    assert_eq!(json_err.code, "protocol.secret_plaintext_forbidden");
+    assert!(json_err.en.contains("ds-orders-mysql"));
+    assert!(json_err.en.contains("password"));
+
+    let mut case_variant_json: serde_json::Value =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("parse baseline json");
+    case_variant_json["bank"]["datasources"][0]
+        .as_object_mut()
+        .expect("datasource object")
+        .insert(
+            "CONNECTION_STRING".to_string(),
+            serde_json::Value::String(String::new()),
+        );
+    let dsn_err = validate_project_json_secrets(&case_variant_json)
+        .expect_err("case-insensitive forbidden key must be rejected");
+    assert_eq!(dsn_err.code, "protocol.secret_plaintext_forbidden");
+
+    let bad_refs = [
+        "   ",
+        "mysql://root:s3cr3t@127.0.0.1:3306/orders",
+        "keychain://user:pass@simmock/ds",
+        "my-raw-pass",
+        "keychain://   ",
+    ];
+    for bad_ref in bad_refs {
+        let mut bad_project = project.clone();
+        bad_project.bank.datasources[0].secret_ref = Some(bad_ref.to_string());
+        let err = validate_project_secrets(&bad_project)
+            .expect_err(&format!("secret_ref `{bad_ref}` should be rejected"));
+        assert_eq!(
+            err.code, "protocol.secret_plaintext_forbidden",
+            "wrong error code for `{bad_ref}`"
+        );
+    }
+}
+
+#[test]
+fn nullable_option_fields_default_to_none_and_serialize_as_null() {
+    let omitted_fields_json = r#"{
+      "format": "simmock-project",
+      "exported_at": "2026-12-04T06:00:00Z",
+      "project": {
+        "code": "omitted-nulls",
+        "name": "Omitted Nullables",
+        "faker_locale": "zh_CN",
+        "default_port": 9001
+      },
+      "environments": [
+        {
+          "slug": "local-dev",
+          "name": "Local Dev",
+          "scope": "local",
+          "is_default": true,
+          "variables": [
+            {
+              "key": "API_SECRET",
+              "is_secret": true
+            }
+          ]
+        }
+      ],
+      "bank": {
+        "datasources": [
+          {
+            "key": "ds-sqlite",
+            "name": "Local SQLite",
+            "scope": "local",
+            "db_type": "sqlite",
+            "database_name": "./local.db"
+          }
+        ],
+        "variables": [
+          {
+            "key": "bank-secret",
+            "name": "token",
+            "scope": "global",
+            "is_secret": true
+          }
+        ],
+        "operations": []
+      }
+    }"#;
+
+    let project: SimMockProjectEnvelope =
+        serde_json::from_str(omitted_fields_json).expect("omitted nullable fields must deserialize");
+    assert_eq!(project.environments[0].variables[0].default_value, None);
+    assert_eq!(project.bank.datasources[0].port, None);
+    assert_eq!(project.bank.variables[0].api_key, None);
+    assert_eq!(project.bank.variables[0].value, None);
+    validate_project_secrets(&project).expect("secret-free project with None defaults must pass");
+
+    let serialized = serde_json::to_value(&project).expect("serialize project to JSON value");
+    let env_var = serialized["environments"][0]["variables"][0]
+        .as_object()
+        .expect("env var object");
+    assert_eq!(
+        env_var.get("default_value"),
+        Some(&serde_json::Value::Null)
+    );
+
+    let ds = serialized["bank"]["datasources"][0]
+        .as_object()
+        .expect("datasource object");
+    assert_eq!(ds.get("port"), Some(&serde_json::Value::Null));
+
+    let bank_var = serialized["bank"]["variables"][0]
+        .as_object()
+        .expect("bank var object");
+    assert_eq!(bank_var.get("api_key"), Some(&serde_json::Value::Null));
+    assert_eq!(bank_var.get("value"), Some(&serde_json::Value::Null));
+}
+
+#[test]
+fn roundtrip_load_report_with_populated_sla_and_timeseries() {
+    let populated_report_json = r#"{
+      "format": "simmock-load-report",
+      "report_id": "rep-20261204-populated",
+      "project_code": "checkout-core",
+      "plan_id": "plan-checkout-10k",
+      "scenario_id": "scn-checkout-e2e",
+      "source": "cli",
+      "started_at": "2026-12-04T04:00:00Z",
+      "ended_at": "2026-12-04T04:00:02Z",
+      "summary": {
+        "total_requests": 12000,
+        "success_requests": 11988,
+        "failed_requests": 12,
+        "avg_rps": 6000.0,
+        "peak_rps": 6400.0,
+        "latency_ms": {
+          "min": 0.5,
+          "avg": 12.4,
+          "p50": 10.0,
+          "p90": 28.0,
+          "p95": 44.5,
+          "p99": 98.2,
+          "p999": 180.0,
+          "max": 320.5
+        },
+        "error_breakdown": {
+          "timeout": 12
+        }
+      },
+      "sla_passed": true,
+      "sla_results": [
+        {
+          "metric": "p99_ms",
+          "operator": "lte",
+          "threshold": 150.0,
+          "actual": 98.2,
+          "passed": true
+        },
+        {
+          "metric": "error_rate",
+          "operator": "lt",
+          "threshold": 0.01,
+          "actual": 0.001,
+          "passed": true
+        }
+      ],
+      "timeseries_1s": [
+        {
+          "second": 1,
+          "rps": 5600.0,
+          "active_vus": 250,
+          "errors": 4,
+          "p99_ms": 84.1
+        },
+        {
+          "second": 2,
+          "rps": 6400.0,
+          "active_vus": 300,
+          "errors": 8,
+          "p99_ms": 98.2
+        }
+      ],
+      "hdr_histogram_b64": "<DeflateCompressedHdrHistogram>"
+    }"#;
+
+    let report: LoadReportEnvelope =
+        serde_json::from_str(populated_report_json).expect("deserialize populated load report");
+    validate_load_report(&report).expect("valid load report format");
+    assert_eq!(report.sla_results.len(), 2);
+    assert_eq!(report.timeseries_1s.len(), 2);
+    assert_eq!(report.sla_results[0].metric, "p99_ms");
+    assert_eq!(report.timeseries_1s[1].active_vus, 300);
+
+    let reserialized = serde_json::to_string(&report).expect("serialize populated load report");
+    let roundtripped: LoadReportEnvelope =
+        serde_json::from_str(&reserialized).expect("re-deserialize populated load report");
+    assert_eq!(report, roundtripped);
+
+    let expected_value: serde_json::Value =
+        serde_json::from_str(populated_report_json).expect("parse original populated report");
+    let actual_value: serde_json::Value =
+        serde_json::to_value(&report).expect("convert populated report to json value");
+    assert_eq!(actual_value, expected_value);
 }

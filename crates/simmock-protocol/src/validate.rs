@@ -1,16 +1,95 @@
 //! Contract and secret-hygiene validators for SimMock envelopes.
 
+use serde_json::Value;
 use simmock_template::BilingualError;
 
 use crate::model::{
     LoadReportEnvelope, SimMockProjectEnvelope, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
 };
 
+const ALLOWED_SECRET_REF_SCHEMES: [&str; 4] = [
+    "keychain://",
+    "server-preset://",
+    "env://",
+    "vault://",
+];
+
+const FORBIDDEN_DATASOURCE_SECRET_KEYS: [&str; 8] = [
+    "password",
+    "passwd",
+    "plaintext_password",
+    "password_plain",
+    "secret",
+    "connection_string",
+    "dsn",
+    "token",
+];
+
+fn has_inline_uri_credentials(raw_ref: &str) -> bool {
+    let Some((_, after_scheme)) = raw_ref.split_once("://") else {
+        return false;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((userinfo, _host)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    userinfo.contains(':')
+}
+
+/// Inspects raw project JSON before typed deserialization so unauthorized plaintext
+/// credential keys on `bank.datasources[]` cannot be silently ignored by Serde.
+pub fn validate_project_json_secrets(raw: &Value) -> Result<(), BilingualError> {
+    let Some(datasources) = raw
+        .get("bank")
+        .and_then(|bank| bank.get("datasources"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+
+    for (idx, item) in datasources.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let ds_name = obj
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                obj.get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("datasources[{idx}]"));
+
+        for key in obj.keys() {
+            let normalized = key.to_ascii_lowercase();
+            if FORBIDDEN_DATASOURCE_SECRET_KEYS.contains(&normalized.as_str()) {
+                return Err(BilingualError::new(
+                    "protocol.secret_plaintext_forbidden",
+                    format!(
+                        "数据源 `{ds_name}` 包含未受保护的明文凭据字段 `{key}`，请改用 secret_ref 引用凭据"
+                    ),
+                    format!(
+                        "Datasource `{ds_name}` contains forbidden plaintext credential field `{key}`; use secret_ref instead"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Validates that a [`SimMockProjectEnvelope`] uses the canonical `"simmock-project"`
-/// format marker and contains zero plaintext secrets in environment or bank variables.
+/// format marker and contains zero plaintext secrets in environment variables,
+/// bank variables, or datasource `secret_ref` entries.
 ///
-/// Rejects any variable with `is_secret == true` and `default_value.is_some()` (including
-/// `Some("")`) with [`BilingualError`] code `"protocol.secret_plaintext_forbidden"`.
+/// Rejects any secret variable carrying `Some(...)` plaintext values and any datasource
+/// `secret_ref` that is blank, embeds inline `user:pass@` URI credentials, or lacks a
+/// recognized scheme (`keychain://`, `server-preset://`, `env://`, `vault://`) with
+/// [`BilingualError`] code `"protocol.secret_plaintext_forbidden"`.
 pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), BilingualError> {
     if project.format != PROJECT_FORMAT {
         return Err(BilingualError::new(
@@ -57,6 +136,53 @@ pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), 
                     var.key
                 ),
             ));
+        }
+    }
+
+    for ds in &project.bank.datasources {
+        if let Some(raw_ref) = &ds.secret_ref {
+            if raw_ref.trim().is_empty() {
+                return Err(BilingualError::new(
+                    "protocol.secret_plaintext_forbidden",
+                    format!("数据源 `{}` 的 secret_ref 不能为空白字符串", ds.key),
+                    format!(
+                        "Datasource `{}` secret_ref must not be empty or whitespace-only",
+                        ds.key
+                    ),
+                ));
+            }
+            if has_inline_uri_credentials(raw_ref) {
+                return Err(BilingualError::new(
+                    "protocol.secret_plaintext_forbidden",
+                    format!(
+                        "数据源 `{}` 的 secret_ref 禁止内联明文凭据 URI",
+                        ds.key
+                    ),
+                    format!(
+                        "Datasource `{}` secret_ref must not contain inline URI credentials (user:pass@)",
+                        ds.key
+                    ),
+                ));
+            }
+            let matched_scheme = ALLOWED_SECRET_REF_SCHEMES
+                .iter()
+                .find(|scheme| raw_ref.starts_with(**scheme));
+            match matched_scheme {
+                Some(scheme) if !raw_ref[scheme.len()..].trim().is_empty() => {}
+                _ => {
+                    return Err(BilingualError::new(
+                        "protocol.secret_plaintext_forbidden",
+                        format!(
+                            "数据源 `{}` 的 secret_ref 必须以受支持的密钥引用协议前缀开头（keychain://、server-preset://、env://、vault://），禁止直接填写明文",
+                            ds.key
+                        ),
+                        format!(
+                            "Datasource `{}` secret_ref must start with a recognized scheme (keychain://, server-preset://, env://, vault://); unreferenced plaintext values are forbidden",
+                            ds.key
+                        ),
+                    ));
+                }
+            }
         }
     }
 

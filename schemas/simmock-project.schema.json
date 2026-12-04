@@ -366,6 +366,7 @@
       "description": "Reusable variable stored in the project data bank.",
       "properties": {
         "api_key": {
+          "default": null,
           "description": "Optional API key binding when `scope == BankVariableScope::Api`.",
           "type": [
             "string",
@@ -399,6 +400,7 @@
           "type": "string"
         },
         "value": {
+          "default": null,
           "description": "Variable value; MUST be `None` (`null`) whenever `is_secret == true`.",
           "type": [
             "string",
@@ -471,6 +473,7 @@
           "type": "string"
         },
         "port": {
+          "default": null,
           "description": "TCP port, if applicable.",
           "format": "uint16",
           "minimum": 0.0,
@@ -603,6 +606,7 @@
       "description": "Environment variable slot in an [`EnvironmentSpec`].",
       "properties": {
         "default_value": {
+          "default": null,
           "description": "Plaintext default value; MUST be `None` (`null`) whenever `is_secret == true`.",
           "type": [
             "string",

@@ -119,6 +119,7 @@ pub struct EnvVariableSpec {
     /// Variable lookup key (for example `"BASE_URL"`).
     pub key: String,
     /// Plaintext default value; MUST be `None` (`null`) whenever `is_secret == true`.
+    #[serde(default)]
     pub default_value: Option<String>,
     /// Marks the variable as a credential stored only in OS keyring or Server vault.
     #[serde(default)]
@@ -421,6 +422,7 @@ pub struct DataSourceSpec {
     #[serde(default)]
     pub host: String,
     /// TCP port, if applicable.
+    #[serde(default)]
     pub port: Option<u16>,
     /// Target database name or Redis DB index.
     #[serde(default)]
@@ -458,8 +460,10 @@ pub struct BankVariableSpec {
     /// Variable visibility scope.
     pub scope: BankVariableScope,
     /// Optional API key binding when `scope == BankVariableScope::Api`.
+    #[serde(default)]
     pub api_key: Option<String>,
     /// Variable value; MUST be `None` (`null`) whenever `is_secret == true`.
+    #[serde(default)]
     pub value: Option<String>,
     /// Marks this bank variable as a secret.
     #[serde(default)]

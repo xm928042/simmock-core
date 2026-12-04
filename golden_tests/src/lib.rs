@@ -68,17 +68,10 @@ pub fn load_fixture_array(filename: &str) -> (String, Vec<Value>) {
     (raw, array)
 }
 
-/// Asserts that a raw fixture file contains zero version suffix markers (`v1`/`v2`/`v3`/`schema_version`).
+/// Asserts that a raw fixture file contains zero version suffix markers (`v1`/`v2`/`v3`/`schema_version`/`schema_v`).
 pub fn assert_no_version_markers(filename: &str, raw: &str) {
-    assert!(
-        !raw.contains("schema_version"),
-        "Forbidden `schema_version` marker found in {filename}"
-    );
-    for forbidden in ["v1", "v2", "v3"] {
-        assert!(
-            !raw.contains(forbidden),
-            "Forbidden version suffix `{forbidden}` found in {filename}"
-        );
+    if let Some(forbidden) = simmock_protocol::codegen::contains_forbidden_version_token(raw) {
+        panic!("Forbidden version marker `{forbidden}` found in {filename}");
     }
 }
 

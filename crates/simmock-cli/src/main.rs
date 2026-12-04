@@ -6,7 +6,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use simmock_protocol::{
-    project_canonical_sha256, validate_project_secrets, SimMockProjectEnvelope,
+    project_canonical_sha256, validate_project_json_secrets, validate_project_secrets,
+    SimMockProjectEnvelope,
 };
 use simmock_template::BilingualError;
 
@@ -242,7 +243,20 @@ fn execute_validate(args: &ValidateArgs) -> Result<String, BilingualError> {
         )
     })?;
 
-    let envelope: SimMockProjectEnvelope = serde_json::from_str(&raw).map_err(|err| {
+    let raw_value: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        BilingualError::new(
+            "cli.invalid_json",
+            format!("项目契约 JSON 解析失败 `{}`: {err}", target.display()),
+            format!(
+                "Failed to parse project contract JSON `{}`: {err}",
+                target.display()
+            ),
+        )
+    })?;
+
+    validate_project_json_secrets(&raw_value)?;
+
+    let envelope: SimMockProjectEnvelope = serde_json::from_value(raw_value).map_err(|err| {
         BilingualError::new(
             "cli.invalid_json",
             format!("项目契约 JSON 解析失败 `{}`: {err}", target.display()),
