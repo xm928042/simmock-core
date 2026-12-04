@@ -11,10 +11,12 @@ use simmock_faker::{
     find_method_doc, FakerArg, FakerEngine, FakerError, FakerValue, EMBEDDED_LOCALES,
 };
 
+use crate::budget::RenderBudget;
 use crate::error::{
     decode_sentinel_from_str, encode_jinja_error, extract_bilingual_error, BilingualError,
     BILINGUAL_ERR_PREFIX,
 };
+use crate::functions::{register_builtin_functions, TemplateRuntimeState};
 
 const FORBIDDEN_CONTAINER_METHODS: &[&str] = &[
     "pop",
@@ -908,6 +910,7 @@ fn register_faker_globals(env: &mut Environment<'static>, faker: Arc<Mutex<Faker
 pub struct SandboxEvaluator {
     env: Environment<'static>,
     faker: Arc<Mutex<FakerEngine>>,
+    runtime_state: Arc<Mutex<TemplateRuntimeState>>,
 }
 
 impl Default for SandboxEvaluator {
@@ -926,30 +929,72 @@ impl SandboxEvaluator {
     /// Creates a [`SandboxEvaluator`] backed by an existing shared [`FakerEngine`].
     #[must_use]
     pub fn with_faker(faker: Arc<Mutex<FakerEngine>>) -> Self {
-        let env = Self::build_base_env(Arc::clone(&faker));
-        Self { env, faker }
+        Self::with_faker_and_state(faker, Arc::new(Mutex::new(TemplateRuntimeState::default())))
+    }
+
+    /// Creates a [`SandboxEvaluator`] backed by shared [`FakerEngine`] and [`TemplateRuntimeState`].
+    #[must_use]
+    pub fn with_faker_and_state(
+        faker: Arc<Mutex<FakerEngine>>,
+        runtime_state: Arc<Mutex<TemplateRuntimeState>>,
+    ) -> Self {
+        let env = Self::build_base_env_with_state(Arc::clone(&faker), Arc::clone(&runtime_state));
+        Self {
+            env,
+            faker,
+            runtime_state,
+        }
     }
 
     /// Creates a [`SandboxEvaluator`] with an optional locale and deterministic RNG seed.
     #[must_use]
     pub fn with_locale_and_seed(locale: Option<&str>, seed: Option<u64>) -> Self {
-        let engine = match seed {
-            Some(s) => FakerEngine::with_seed(locale, s),
-            None => FakerEngine::new(locale),
+        Self::with_locale_seed_and_budget(locale, seed, RenderBudget::default())
+    }
+
+    /// Creates a [`SandboxEvaluator`] with an optional locale, deterministic RNG seed, and [`RenderBudget`].
+    #[must_use]
+    pub fn with_locale_seed_and_budget(
+        locale: Option<&str>,
+        seed: Option<u64>,
+        budget: RenderBudget,
+    ) -> Self {
+        let (engine, state) = match seed {
+            Some(s) => (
+                FakerEngine::with_seed(locale, s),
+                TemplateRuntimeState::with_seed(s, budget),
+            ),
+            None => (FakerEngine::new(locale), TemplateRuntimeState::new(budget)),
         };
-        Self::with_faker(Arc::new(Mutex::new(engine)))
+        Self::with_faker_and_state(Arc::new(Mutex::new(engine)), Arc::new(Mutex::new(state)))
     }
 
     /// Creates a [`SandboxEvaluator`] from a preconfigured [`minijinja::Environment`] and [`FakerEngine`].
     #[must_use]
     pub fn from_env(env: Environment<'static>, faker: Arc<Mutex<FakerEngine>>) -> Self {
-        Self { env, faker }
+        Self {
+            env,
+            faker,
+            runtime_state: Arc::new(Mutex::new(TemplateRuntimeState::default())),
+        }
     }
 
     /// Builds a base sandboxed [`minijinja::Environment`] with `UndefinedBehavior::Strict`,
-    /// safe built-in filters, and all `faker*` globals.
+    /// safe built-in filters, all `faker*` globals, and all non-HTTP built-in functions.
     #[must_use]
     pub fn build_base_env(faker: Arc<Mutex<FakerEngine>>) -> Environment<'static> {
+        Self::build_base_env_with_state(
+            faker,
+            Arc::new(Mutex::new(TemplateRuntimeState::default())),
+        )
+    }
+
+    /// Builds a base sandboxed [`minijinja::Environment`] wired to a shared [`TemplateRuntimeState`].
+    #[must_use]
+    pub fn build_base_env_with_state(
+        faker: Arc<Mutex<FakerEngine>>,
+        runtime_state: Arc<Mutex<TemplateRuntimeState>>,
+    ) -> Environment<'static> {
         let mut env = Environment::empty();
         env.set_undefined_behavior(UndefinedBehavior::Strict);
         env.set_unknown_method_callback(|_state, value, method, args| {
@@ -1009,7 +1054,14 @@ impl SandboxEvaluator {
         register_safe_filters(&mut env);
         register_safe_tests(&mut env);
         register_faker_globals(&mut env, faker);
+        register_builtin_functions(&mut env, runtime_state);
         env
+    }
+
+    /// Returns the shared [`TemplateRuntimeState`] handle.
+    #[must_use]
+    pub fn runtime_state(&self) -> &Arc<Mutex<TemplateRuntimeState>> {
+        &self.runtime_state
     }
 
     /// Returns an immutable reference to the underlying [`minijinja::Environment`].

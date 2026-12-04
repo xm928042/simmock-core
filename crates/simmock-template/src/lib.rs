@@ -3,6 +3,7 @@
 pub mod budget;
 pub mod catalog;
 pub mod error;
+pub mod functions;
 pub mod outbound;
 pub mod sandbox;
 
@@ -14,6 +15,7 @@ pub use catalog::{builtin_function_catalog, find_builtin_function_doc, BuiltinFu
 pub use error::{
     encode_jinja_error, extract_bilingual_error, BilingualError, BILINGUAL_ERR_PREFIX,
 };
+pub use functions::{register_builtin_functions, SnowflakeGenerator, TemplateRuntimeState};
 pub use outbound::{OutboundBlockedError, OutboundCaller, OutboundContext, OutboundPolicy};
 pub use sandbox::{
     jinja_to_json, json_to_jinja, DeferredFakerErrorObject, FakerCallFactory, FakerObject,
