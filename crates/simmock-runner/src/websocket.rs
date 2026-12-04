@@ -194,16 +194,23 @@ impl WsClient {
     ) -> Result<WsSessionResult, BilingualError> {
         let start_instant = Instant::now();
         let (ws_url, policy_url) = parse_ws_and_policy_url(&req.url)?;
+        let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_WS_TIMEOUT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
         let ctx = OutboundContext {
             caller: Some(self.caller),
             local_mock_port: self.local_mock_port,
             hop_count: 0,
         };
-        self.policy
-            .check_url(&policy_url, &ctx)
-            .await
-            .map_err(|blocked| blocked.error)?;
+        match tokio::time::timeout_at(deadline, self.policy.check_url(&policy_url, &ctx)).await {
+            Ok(res) => res.map_err(|blocked| blocked.error)?,
+            Err(_) => {
+                return Err(error::timeout(
+                    format!("WebSocket 出站策略校验在 {timeout_ms} ms 后超时"),
+                    format!("WebSocket outbound policy check timed out after {timeout_ms} ms"),
+                ));
+            }
+        }
 
         let ws_req = build_ws_upgrade_request(ws_url.as_str(), &req.headers, &req.subprotocols)?;
         let outbound_messages = req
@@ -211,9 +218,6 @@ impl WsClient {
             .iter()
             .map(encode_outbound_message)
             .collect::<Result<Vec<_>, _>>()?;
-
-        let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_WS_TIMEOUT_MS);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
         let (mut ws_stream, response) = match tokio::time::timeout_at(
             deadline,
@@ -946,5 +950,36 @@ mod tests {
         let cfg2 = default_ws_rustls_client_config();
         assert!(Arc::ptr_eq(&cfg1, &cfg2));
         assert_eq!(cfg1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    struct SlowOutboundPolicy(Duration);
+
+    #[async_trait::async_trait]
+    impl OutboundPolicy for SlowOutboundPolicy {
+        async fn check_url(
+            &self,
+            _url: &Url,
+            _ctx: &OutboundContext,
+        ) -> Result<(), simmock_template::OutboundBlockedError> {
+            tokio::time::sleep(self.0).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_outbound_policy_check_respects_ws_timeout() {
+        let client = WsClient::new(
+            Arc::new(SlowOutboundPolicy(Duration::from_millis(500))),
+            OutboundCaller::RunnerStep,
+        );
+        let mut req = WsClientRequest::new("ws://127.0.0.1:9/slow-policy");
+        req.timeout_ms = Some(50);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), client.execute(req))
+            .await
+            .expect("ws policy timeout must complete promptly")
+            .expect_err("slow policy check must return runner.timeout");
+        assert_eq!(err.code, "runner.timeout");
+        assert_bilingual_error_clean(&err);
     }
 }

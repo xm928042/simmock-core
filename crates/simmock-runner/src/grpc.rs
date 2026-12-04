@@ -586,38 +586,40 @@ impl GrpcClient {
 
         let rpc_path = format!("/{service}/{method_name}");
         target_url.set_path(&rpc_path);
+        target_url.set_query(None);
+        target_url.set_fragment(None);
 
+        let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_GRPC_TIMEOUT_MS);
         let ctx = OutboundContext {
             caller: Some(self.caller),
             local_mock_port: self.local_mock_port,
             hop_count: 0,
         };
-        self.policy
-            .check_url(&target_url, &ctx)
-            .await
-            .map_err(|blocked| blocked.error)?;
-
-        let method_desc = registry.resolve_method(service, Some(method_name))?;
-        let input_desc = method_desc.input();
-        let output_desc = method_desc.output();
-
-        let encoded_body = encode_request_frames(
-            registry,
-            &input_desc,
-            req.call_type,
-            &req.request_messages,
-        )?;
-        let hyper_req = build_grpc_http2_request(&target_url, &req.metadata, encoded_body)?;
-
-        let host_str = target_url.host_str().ok_or_else(|| {
-            error::invalid_url("目标 URL 缺少主机名", "target URL is missing a host")
-        })?;
-        let port = target_url.port_or_known_default().ok_or_else(|| {
-            error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
-        })?;
-
-        let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_GRPC_TIMEOUT_MS);
         let fut = async {
+            self.policy
+                .check_url(&target_url, &ctx)
+                .await
+                .map_err(|blocked| blocked.error)?;
+
+            let method_desc = registry.resolve_method(service, Some(method_name))?;
+            let input_desc = method_desc.input();
+            let output_desc = method_desc.output();
+
+            let encoded_body = encode_request_frames(
+                registry,
+                &input_desc,
+                req.call_type,
+                &req.request_messages,
+            )?;
+            let hyper_req = build_grpc_http2_request(&target_url, &req.metadata, encoded_body)?;
+
+            let host_str = target_url.host_str().ok_or_else(|| {
+                error::invalid_url("目标 URL 缺少主机名", "target URL is missing a host")
+            })?;
+            let port = target_url.port_or_known_default().ok_or_else(|| {
+                error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
+            })?;
+
             let addrs = resolve_socket_addrs(&target_url, host_str, port).await?;
             let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
                 error::connect_failed(
@@ -652,11 +654,21 @@ impl GrpcClient {
                 collect_grpc_body_and_trailers(response.into_body(), DEFAULT_MAX_RESPONSE_BYTES)
                     .await?;
 
-            let raw_frames = decode_grpc_frames(&body_bytes)?;
-            let mut response_messages = Vec::with_capacity(raw_frames.len());
-            for frame in raw_frames {
-                response_messages.push(registry.decode_protobuf_to_json(&output_desc, &frame)?);
-            }
+            let is_grpc_content_type = response_headers
+                .get("content-type")
+                .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/grpc"));
+            let non_grpc_http_error = http_status != 200 && !is_grpc_content_type;
+
+            let response_messages = if non_grpc_http_error {
+                Vec::new()
+            } else {
+                let raw_frames = decode_grpc_frames(&body_bytes)?;
+                let mut msgs = Vec::with_capacity(raw_frames.len());
+                for frame in raw_frames {
+                    msgs.push(registry.decode_protobuf_to_json(&output_desc, &frame)?);
+                }
+                msgs
+            };
 
             let raw_grpc_status = response_trailers
                 .get("grpc-status")
@@ -671,10 +683,24 @@ impl GrpcClient {
                 None => default_grpc_status_from_http(http_status),
             };
 
-            let grpc_message = response_trailers
+            const NON_GRPC_BODY_PREVIEW_MAX_CHARS: usize = 512;
+            let mut grpc_message = response_trailers
                 .get("grpc-message")
                 .or_else(|| response_headers.get("grpc-message"))
                 .map(|raw| percent_decode_str(raw).decode_utf8_lossy().into_owned());
+            if grpc_message.is_none() && non_grpc_http_error && !body_bytes.is_empty() {
+                let bounded =
+                    &body_bytes[..body_bytes.len().min(NON_GRPC_BODY_PREVIEW_MAX_CHARS * 4)];
+                let text = String::from_utf8_lossy(bounded);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let preview: String = trimmed
+                        .chars()
+                        .take(NON_GRPC_BODY_PREVIEW_MAX_CHARS)
+                        .collect();
+                    grpc_message = Some(preview);
+                }
+            }
 
             Ok(GrpcClientResponse {
                 http_status,
@@ -1582,5 +1608,115 @@ service Greeter {
             .await
             .expect_err("stalled gRPC server must time out");
         assert_eq!(timed_out.code, "runner.timeout");
+    }
+
+    struct SlowOutboundPolicy(Duration);
+
+    #[async_trait::async_trait]
+    impl OutboundPolicy for SlowOutboundPolicy {
+        async fn check_url(
+            &self,
+            _url: &Url,
+            _ctx: &OutboundContext,
+        ) -> Result<(), simmock_template::OutboundBlockedError> {
+            tokio::time::sleep(self.0).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_outbound_policy_check_respects_grpc_timeout() {
+        let registry =
+            DynamicProtoRegistry::from_proto_sources(&["greeter.proto"], &sample_proto_sources())
+                .expect("compile proto");
+        let client = GrpcClient::new(
+            Arc::new(SlowOutboundPolicy(Duration::from_millis(500))),
+            OutboundCaller::RunnerStep,
+        );
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.invoke(
+                &registry,
+                GrpcClientRequest {
+                    endpoint: "http://127.0.0.1:9".to_owned(),
+                    service: "demo.Greeter".to_owned(),
+                    method_name: "SayHello".to_owned(),
+                    call_type: GrpcCallType::Unary,
+                    request_messages: vec![json!({"name": "slow-policy"})],
+                    timeout_ms: Some(50),
+                    ..GrpcClientRequest::default()
+                },
+            ),
+        )
+        .await
+        .expect("grpc policy timeout must complete promptly")
+        .expect_err("slow outbound policy check must return runner.timeout");
+        assert_eq!(err.code, "runner.timeout");
+        assert!(err.en.is_ascii());
+        assert!(!err.zh.is_ascii());
+    }
+
+    #[tokio::test]
+    async fn non_200_non_grpc_http_response_maps_grpc_status_and_body_preview() {
+        let registry =
+            DynamicProtoRegistry::from_proto_sources(&["greeter.proto"], &sample_proto_sources())
+                .expect("compile proto");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await {
+                let io = TokioIo::new(socket);
+                let service = service_fn(|req: http::Request<hyper::body::Incoming>| async move {
+                    assert_eq!(req.uri().path(), "/demo.Greeter/SayHello");
+                    assert!(req.uri().query().is_none());
+                    let _ = req.into_body().collect().await;
+                    let mut resp = http::Response::new(Full::new(Bytes::from_static(
+                        b"<html>Bad Gateway</html>",
+                    )));
+                    *resp.status_mut() = StatusCode::BAD_GATEWAY;
+                    resp.headers_mut().insert(
+                        http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    );
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, service)
+                    .await;
+            }
+        });
+
+        let client = GrpcClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let resp = client
+            .invoke(
+                &registry,
+                GrpcClientRequest {
+                    endpoint: format!("http://{addr}/ignored?foo=bar#frag"),
+                    service: "demo.Greeter".to_owned(),
+                    method_name: "SayHello".to_owned(),
+                    call_type: GrpcCallType::Unary,
+                    request_messages: vec![json!({"name": "proxy-502"})],
+                    timeout_ms: Some(2_000),
+                    ..GrpcClientRequest::default()
+                },
+            )
+            .await
+            .expect("non-200 non-gRPC HTTP proxy response should map cleanly");
+
+        assert_eq!(resp.http_status, 502);
+        assert_eq!(resp.grpc_status, 14);
+        assert_eq!(resp.grpc_status_name, "UNAVAILABLE");
+        assert!(resp.response_messages.is_empty());
+        assert_eq!(
+            resp.grpc_message.as_deref(),
+            Some("<html>Bad Gateway</html>")
+        );
     }
 }

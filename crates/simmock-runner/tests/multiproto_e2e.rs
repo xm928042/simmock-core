@@ -503,7 +503,7 @@ async fn single_port_five_protocols_bidirectional_e2e_and_telemetry() {
         ],
         interval_push: Some(WsIntervalPushSpec {
             enabled: true,
-            interval_ms: 60,
+            interval_ms: 150,
             payload: "tick:${vars.GREETING}".to_owned(),
         }),
     });
@@ -800,6 +800,7 @@ async fn single_port_five_protocols_bidirectional_e2e_and_telemetry() {
         body: None,
         timeout_ms: Some(5_000),
         max_events: Some(10),
+        ..SseClientRequest::default()
     };
     let sse_client_bg = sse_client.clone();
     let sse_task = tokio::spawn(async move {
@@ -856,6 +857,7 @@ async fn single_port_five_protocols_bidirectional_e2e_and_telemetry() {
                 body: Some(br#"{"prompt":"summarize-orders","model":"sim-fast"}"#.to_vec()),
                 timeout_ms: Some(5_000),
                 max_events: Some(10),
+                ..SseClientRequest::default()
             },
             Some(sse_post_tx),
         )

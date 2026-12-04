@@ -17,6 +17,7 @@ pub use graphql::{
 pub use grpc::{
     decode_grpc_frames, encode_grpc_frame, grpc_status_code, grpc_status_name,
     DynamicProtoRegistry, GrpcClient, GrpcClientRequest, GrpcClientResponse,
+    DEFAULT_GRPC_TIMEOUT_MS,
 };
 pub use http_client::{
     default_rustls_client_config, HttpTimingBreakdown, RunnerHttpClient, RunnerHttpRequest,

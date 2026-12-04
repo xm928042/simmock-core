@@ -12,7 +12,7 @@ use simmock_template::{BilingualError, OutboundCaller, OutboundPolicy};
 use tokio::sync::mpsc;
 
 use crate::error;
-use crate::http_client::{RunnerHttpClient, RunnerHttpRequest};
+use crate::http_client::{RunnerHttpClient, RunnerHttpRequest, DEFAULT_MAX_RESPONSE_BYTES};
 
 /// Default SSE connection and stream timeout in milliseconds.
 pub const DEFAULT_SSE_TIMEOUT_MS: u64 = 30_000;
@@ -41,6 +41,9 @@ pub struct SseClientRequest {
     pub timeout_ms: Option<u64>,
     /// Optional maximum number of events to collect (default `1000`).
     pub max_events: Option<usize>,
+    /// Optional maximum total response bytes read across the stream (default `DEFAULT_MAX_RESPONSE_BYTES`).
+    #[serde(default)]
+    pub max_response_bytes: Option<usize>,
 }
 
 impl Default for SseClientRequest {
@@ -52,6 +55,7 @@ impl Default for SseClientRequest {
             body: None,
             timeout_ms: None,
             max_events: None,
+            max_response_bytes: None,
         }
     }
 }
@@ -321,6 +325,9 @@ impl SseClient {
         };
         let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_SSE_TIMEOUT_MS);
         let max_events = req.max_events.unwrap_or(DEFAULT_SSE_MAX_EVENTS);
+        let max_response_bytes = req
+            .max_response_bytes
+            .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
 
         let mut http_req = RunnerHttpRequest::new(method, req.url);
         http_req.headers = req.headers;
@@ -371,18 +378,19 @@ impl SseClient {
         let mut incoming = opened.body;
         let mut parser = SseEventParser::new();
         let mut events = Vec::new();
+        let mut total_bytes: usize = 0;
         let mut timed_out = false;
         let mut truncated_by_max_events = false;
 
         if max_events == 0 {
             truncated_by_max_events = true;
         } else {
-            loop {
+            'stream: loop {
                 let next_frame = match tokio::time::timeout_at(deadline, incoming.frame()).await {
                     Ok(frame_opt) => frame_opt,
                     Err(_) => {
                         timed_out = true;
-                        break;
+                        break 'stream;
                     }
                 };
 
@@ -397,7 +405,16 @@ impl SseClient {
                             )
                         })?;
                         match frame.data_ref() {
-                            Some(chunk) => parser.feed(chunk),
+                            Some(chunk) => {
+                                total_bytes = total_bytes.saturating_add(chunk.len());
+                                if total_bytes > max_response_bytes {
+                                    return Err(error::body_too_large(
+                                        max_response_bytes,
+                                        total_bytes,
+                                    ));
+                                }
+                                parser.feed(chunk)
+                            }
                             None => continue,
                         }
                     }
@@ -406,16 +423,22 @@ impl SseClient {
                 for ev in batch {
                     events.push(ev.clone());
                     if let Some(tx) = &on_event {
-                        let _ = tx.send(ev).await;
+                        if tokio::time::timeout_at(deadline, tx.send(ev))
+                            .await
+                            .is_err()
+                        {
+                            timed_out = true;
+                            break 'stream;
+                        }
                     }
                     if events.len() >= max_events {
                         truncated_by_max_events = true;
-                        break;
+                        break 'stream;
                     }
                 }
 
-                if truncated_by_max_events || is_eof {
-                    break;
+                if is_eof {
+                    break 'stream;
                 }
             }
         }
@@ -763,5 +786,81 @@ mod tests {
                 retry_ms: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn slow_event_channel_consumer_respects_stream_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream\r\n",
+                    "Connection: close\r\n\r\n",
+                    "data: first\n\n",
+                    "data: second\n\n",
+                    "data: third\n\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+
+        let client = SseClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        // Bounded channel capacity 1 whose receiver is NOT drained while execute_streaming runs.
+        let (tx, _rx) = mpsc::channel::<SseReceivedEvent>(1);
+        let mut req = SseClientRequest::new(format!("http://{addr}/events"));
+        req.timeout_ms = Some(80);
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.execute_streaming(req, Some(tx)),
+        )
+        .await
+        .expect("execute_streaming must not hang on full channel")
+        .expect("timeout while sending event returns timed_out result");
+        assert!(res.timed_out);
+    }
+
+    #[tokio::test]
+    async fn stream_exceeding_max_response_bytes_returns_body_too_large() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let mut payload = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ".to_vec();
+                payload.extend(std::iter::repeat_n(b'x', 128));
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = SseClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let mut req = SseClientRequest::new(format!("http://{addr}/events"));
+        req.max_response_bytes = Some(32);
+
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("oversized SSE stream must fail with body_too_large");
+        assert_eq!(err.code, "runner.body_too_large");
+        assert!(err.en.is_ascii());
+        assert!(!err.zh.is_ascii());
     }
 }

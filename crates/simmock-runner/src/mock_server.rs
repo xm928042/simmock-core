@@ -316,15 +316,48 @@ impl CompiledProjectSnapshot {
                     .get(&entry.asset_key)
                     .or_else(|| inline_assets.get(&entry.relative_path))
                 {
-                    if let Ok(text) = std::str::from_utf8(bytes) {
-                        proto_sources.insert(entry.relative_path.clone(), text.to_owned());
-                    }
+                    let text = std::str::from_utf8(bytes).map_err(|e| {
+                        error::proto_compile_failed(
+                            format!(
+                                "内联 Proto 资源 `{}` 不是有效 UTF-8: {e}",
+                                entry.relative_path
+                            ),
+                            format!(
+                                "inline proto asset `{}` is not valid UTF-8: {e}",
+                                sanitize_ascii(&entry.relative_path)
+                            ),
+                        )
+                    })?;
+                    proto_sources.insert(entry.relative_path.clone(), text.to_owned());
                 } else if let Some(root) = asset_root {
-                    if let Ok(bytes) = resolve_asset_file_bytes_sync(root, &entry.relative_path) {
-                        if let Ok(text) = std::str::from_utf8(&bytes) {
-                            proto_sources.insert(entry.relative_path.clone(), text.to_owned());
-                        }
-                    }
+                    let bytes = resolve_asset_file_bytes_sync(root, &entry.relative_path).map_err(
+                        |(_status, err)| {
+                            error::proto_compile_failed(
+                                format!(
+                                    "无法加载清单中的 Proto 资源 `{}`: {}",
+                                    entry.relative_path, err.zh
+                                ),
+                                format!(
+                                    "failed to load manifest proto asset `{}`: {}",
+                                    sanitize_ascii(&entry.relative_path),
+                                    sanitize_ascii(&err.en)
+                                ),
+                            )
+                        },
+                    )?;
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        error::proto_compile_failed(
+                            format!(
+                                "Proto 资源文件 `{}` 不是有效 UTF-8: {e}",
+                                entry.relative_path
+                            ),
+                            format!(
+                                "proto asset file `{}` is not valid UTF-8: {e}",
+                                sanitize_ascii(&entry.relative_path)
+                            ),
+                        )
+                    })?;
+                    proto_sources.insert(entry.relative_path.clone(), text.to_owned());
                 }
             }
         }
@@ -374,11 +407,40 @@ struct MockServerState {
     snapshot: RwLock<Arc<CompiledProjectSnapshot>>,
     outbound_policy: Arc<dyn OutboundPolicy>,
     asset_root: Option<PathBuf>,
-    inline_assets: BTreeMap<String, Vec<u8>>,
+    inline_assets: Arc<BTreeMap<String, Vec<u8>>>,
     traffic_tx: Option<mpsc::Sender<MockTrafficEvent>>,
     active_env_slug: Option<String>,
     recorded_stubs: Mutex<Vec<RecordedStubEntry>>,
     shutdown_rx: watch::Receiver<bool>,
+}
+
+async fn compile_snapshot_blocking(
+    project: SimMockProjectEnvelope,
+    proto_sources: BTreeMap<String, String>,
+    asset_root: Option<PathBuf>,
+    inline_assets: Arc<BTreeMap<String, Vec<u8>>>,
+    active_env_slug: Option<String>,
+) -> Result<CompiledProjectSnapshot, BilingualError> {
+    tokio::task::spawn_blocking(move || {
+        CompiledProjectSnapshot::compile(
+            project,
+            proto_sources,
+            asset_root.as_deref(),
+            &inline_assets,
+            active_env_slug.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| {
+        let detail = e.to_string();
+        error::proto_compile_failed(
+            format!("项目快照编译任务异常终止: {detail}"),
+            format!(
+                "project snapshot compile task failed: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?
 }
 
 /// Live handle to a running single-port multi-protocol dynamic mock server.
@@ -405,13 +467,15 @@ impl MockServerHandle {
     ///
     /// Returns [`BilingualError`] if `.proto` compilation or TCP socket binding fails.
     pub async fn start(config: MockServerConfig) -> Result<Self, BilingualError> {
-        let initial_snapshot = CompiledProjectSnapshot::compile(
+        let inline_assets = Arc::new(config.inline_assets);
+        let initial_snapshot = compile_snapshot_blocking(
             config.project,
             config.proto_sources,
-            config.asset_root.as_deref(),
-            &config.inline_assets,
-            config.active_env_slug.as_deref(),
-        )?;
+            config.asset_root.clone(),
+            Arc::clone(&inline_assets),
+            config.active_env_slug.clone(),
+        )
+        .await?;
 
         let listener = TcpListener::bind(config.bind_addr).await.map_err(|e| {
             let detail = e.to_string();
@@ -443,7 +507,7 @@ impl MockServerHandle {
             snapshot: RwLock::new(Arc::new(initial_snapshot)),
             outbound_policy: config.outbound_policy,
             asset_root: config.asset_root,
-            inline_assets: config.inline_assets,
+            inline_assets,
             traffic_tx: config.traffic_tx,
             active_env_slug: config.active_env_slug,
             recorded_stubs: Mutex::new(Vec::new()),
@@ -540,15 +604,17 @@ impl MockServerHandle {
         project: SimMockProjectEnvelope,
         proto_sources: BTreeMap<String, String>,
     ) -> Result<(), BilingualError> {
-        // Compile completely before acquiring the write lock so in-flight requests are never
-        // blocked during compilation and compilation failures leave the active snapshot intact.
-        let compiled = CompiledProjectSnapshot::compile(
+        // Compile completely on a blocking thread before acquiring the write lock so in-flight
+        // requests are never blocked during compilation and compilation failures leave the active
+        // snapshot intact.
+        let compiled = compile_snapshot_blocking(
             project,
             proto_sources,
-            self.state.asset_root.as_deref(),
-            &self.state.inline_assets,
-            self.state.active_env_slug.as_deref(),
-        )?;
+            self.state.asset_root.clone(),
+            Arc::clone(&self.state.inline_assets),
+            self.state.active_env_slug.clone(),
+        )
+        .await?;
 
         let mut guard = self.state.snapshot.write().await;
         *guard = Arc::new(compiled);
@@ -1792,6 +1858,11 @@ async fn handle_sse_request(
         match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
             Ok(b) => b,
             Err(err) => {
+                let status_code = if err.code == "runner.body_too_large" {
+                    413
+                } else {
+                    400
+                };
                 let resp_body = bilingual_error_json(&err);
                 let resp_headers = json_content_type_headers();
                 emit_traffic(
@@ -1802,7 +1873,7 @@ async fn handle_sse_request(
                         protocol: ProtocolKind::Sse,
                         method,
                         path: raw_path,
-                        status_code: 413,
+                        status_code,
                         latency_ms: elapsed_ms(start_instant),
                         match_source: MockMatchSource::Miss,
                         matched_api_key: Some(route_match.display_api_key),
@@ -1814,7 +1885,7 @@ async fn handle_sse_request(
                         timestamp_utc: Utc::now().to_rfc3339(),
                     },
                 );
-                return build_full_response(413, &resp_headers, Bytes::from(resp_body));
+                return build_full_response(status_code, &resp_headers, Bytes::from(resp_body));
             }
         };
 
@@ -2068,6 +2139,11 @@ async fn handle_graphql_request(
     let body_bytes = match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
         Ok(b) => b,
         Err(err) => {
+            let status_code = if err.code == "runner.body_too_large" {
+                413
+            } else {
+                400
+            };
             let resp_body = bilingual_error_json(&err);
             let resp_headers = json_content_type_headers();
             emit_traffic(
@@ -2078,7 +2154,7 @@ async fn handle_graphql_request(
                     protocol: ProtocolKind::Graphql,
                     method,
                     path: raw_path,
-                    status_code: 413,
+                    status_code,
                     latency_ms: elapsed_ms(start_instant),
                     match_source: MockMatchSource::Miss,
                     matched_api_key: Some(route_match.display_api_key),
@@ -2090,7 +2166,7 @@ async fn handle_graphql_request(
                     timestamp_utc: Utc::now().to_rfc3339(),
                 },
             );
-            return build_full_response(413, &resp_headers, Bytes::from(resp_body));
+            return build_full_response(status_code, &resp_headers, Bytes::from(resp_body));
         }
     };
 
@@ -2464,6 +2540,11 @@ async fn handle_http_request(
     let body_bytes = match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
         Ok(b) => b,
         Err(err) => {
+            let status_code = if err.code == "runner.body_too_large" {
+                413
+            } else {
+                400
+            };
             let resp_body = bilingual_error_json(&err);
             let resp_headers = json_content_type_headers();
             emit_traffic(
@@ -2474,7 +2555,7 @@ async fn handle_http_request(
                     protocol: ProtocolKind::Http,
                     method,
                     path: raw_path,
-                    status_code: 413,
+                    status_code,
                     latency_ms: elapsed_ms(start_instant),
                     match_source: MockMatchSource::Miss,
                     matched_api_key: None,
@@ -2486,7 +2567,7 @@ async fn handle_http_request(
                     timestamp_utc: Utc::now().to_rfc3339(),
                 },
             );
-            return build_full_response(413, &resp_headers, Bytes::from(resp_body));
+            return build_full_response(status_code, &resp_headers, Bytes::from(resp_body));
         }
     };
 
@@ -2562,7 +2643,9 @@ async fn handle_http_request(
                                 format!("attachment; filename=\"{file_name}\""),
                             );
                         }
-                        let preview = String::from_utf8_lossy(&asset.bytes).into_owned();
+                        let preview_bytes =
+                            &asset.bytes[..asset.bytes.len().min(TRAFFIC_PREVIEW_MAX_CHARS * 4)];
+                        let preview = String::from_utf8_lossy(preview_bytes).into_owned();
                         emit_traffic(
                             &state,
                             MockTrafficEvent {
@@ -3169,17 +3252,63 @@ fn resolve_asset_file_bytes_sync(root: &Path, rel: &str) -> Result<Vec<u8>, (u16
         ));
     }
 
-    std::fs::read(&canonical_target).map_err(|e| {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(&canonical_target).map_err(|e| {
         let detail = e.to_string();
         (
             500,
             BilingualError::new(
                 "mock.asset_read_failed",
-                format!("读取静态资源失败: {detail}"),
-                format!("Failed to read static asset: {}", sanitize_ascii(&detail)),
+                format!("打开静态资源失败: {detail}"),
+                format!("Failed to open static asset: {}", sanitize_ascii(&detail)),
             ),
         )
-    })
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        let detail = e.to_string();
+        (
+            500,
+            BilingualError::new(
+                "mock.asset_read_failed",
+                format!("读取静态资源元数据失败: {detail}"),
+                format!(
+                    "Failed to read static asset metadata: {}",
+                    sanitize_ascii(&detail)
+                ),
+            ),
+        )
+    })?;
+    let file_len = meta.len();
+    if file_len > DEFAULT_MAX_RESPONSE_BYTES as u64 {
+        let observed = usize::try_from(file_len).unwrap_or(usize::MAX);
+        return Err((
+            413,
+            error::body_too_large(DEFAULT_MAX_RESPONSE_BYTES, observed),
+        ));
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+    file.take((DEFAULT_MAX_RESPONSE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            let detail = e.to_string();
+            (
+                500,
+                BilingualError::new(
+                    "mock.asset_read_failed",
+                    format!("读取静态资源失败: {detail}"),
+                    format!("Failed to read static asset: {}", sanitize_ascii(&detail)),
+                ),
+            )
+        })?;
+    if bytes.len() > DEFAULT_MAX_RESPONSE_BYTES {
+        return Err((
+            413,
+            error::body_too_large(DEFAULT_MAX_RESPONSE_BYTES, bytes.len()),
+        ));
+    }
+    Ok(bytes)
 }
 
 async fn read_guarded_asset_file(root: &Path, rel: &str) -> Result<Vec<u8>, (u16, BilingualError)> {
@@ -3402,12 +3531,19 @@ fn select_stub_example<'a>(api: &'a ApiSpec, match_req: &MatchRequest) -> Option
     if api.examples.is_empty() {
         return None;
     }
+    let candidate_keys: Vec<String> = api
+        .examples
+        .iter()
+        .enumerate()
+        .map(|(idx, ex)| format!("{}\0{idx:08}", ex.name))
+        .collect();
     let candidates: Vec<StubCandidate> = api
         .examples
         .iter()
-        .map(|ex| {
+        .zip(candidate_keys.iter())
+        .map(|(ex, key)| {
             StubCandidate::from_maps(
-                &ex.name,
+                key,
                 ex.match_mode,
                 ex.is_default,
                 ex.sort_order,
@@ -3419,8 +3555,10 @@ fn select_stub_example<'a>(api: &'a ApiSpec, match_req: &MatchRequest) -> Option
         })
         .collect();
     let res = match_stub(&candidates, match_req);
-    let winning_name = res.stub_name?;
-    api.examples.iter().find(|ex| ex.name == winning_name)
+    let winning_key = res.stub_name?;
+    let (_, idx_str) = winning_key.rsplit_once('\0')?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    api.examples.get(idx)
 }
 
 fn compute_delay_ms(stub: &ExampleStub) -> u64 {
@@ -5372,6 +5510,211 @@ service Greeter {
             .await
             .expect("GraphQL MatchMode::Any via $.query");
         assert_eq!(any_doc_res.data, Some(json!({"stub": "any-doc"})));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn static_asset_exceeding_max_response_bytes_returns_413() {
+        let unique = format!(
+            "simmock-large-asset-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let temp_base = std::env::temp_dir().join(unique);
+        let asset_root = temp_base.join("assets");
+        std::fs::create_dir_all(&asset_root).expect("create asset dir");
+
+        let large_path = asset_root.join("huge.bin");
+        let file = std::fs::File::create(&large_path).expect("create huge file");
+        file.set_len((DEFAULT_MAX_RESPONSE_BYTES as u64) + 1)
+            .expect("set sparse file length");
+        drop(file);
+
+        let mut large_stub = base_stub("huge-asset", 200, "huge.bin");
+        large_stub.asset_delivery = "file".to_owned();
+        let project = base_project(vec![base_api(
+            ProtocolKind::Http,
+            "GET",
+            "/assets/huge",
+            vec![large_stub],
+        )]);
+
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let handle = MockServerHandle::start(
+            MockServerConfig::new(project, policy.clone()).with_asset_root(&asset_root),
+        )
+        .await
+        .expect("start mock server");
+
+        let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+            .with_local_mock_port(handle.port());
+        let resp = client
+            .execute(RunnerHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{}/assets/huge", handle.port()),
+            ))
+            .await
+            .expect("oversized asset returns 413 response");
+        assert_eq!(resp.status, 413);
+        let body: Value = serde_json::from_slice(&resp.body).expect("valid error JSON");
+        assert_eq!(body["error"]["code"], "runner.body_too_large");
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[tokio::test]
+    async fn manifest_proto_asset_errors_propagate_on_start_and_reload() {
+        let unique = format!(
+            "simmock-proto-err-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let temp_base = std::env::temp_dir().join(unique);
+        let asset_root = temp_base.join("assets");
+        std::fs::create_dir_all(&asset_root).expect("create asset dir");
+
+        let policy = Arc::new(DesktopLocalPolicy::new());
+
+        // 1. Missing manifest proto file on start -> runner.proto_compile_failed.
+        let mut missing_project = base_project(vec![]);
+        missing_project.assets_manifest = vec![AssetManifestEntry {
+            asset_key: "missing-proto".to_owned(),
+            kind: AssetKind::Proto,
+            relative_path: "protos/missing.proto".to_owned(),
+            sha256: String::new(),
+            size_bytes: 0,
+            mime_type: "text/plain".to_owned(),
+        }];
+        let err = MockServerHandle::start(
+            MockServerConfig::new(missing_project.clone(), policy.clone())
+                .with_asset_root(&asset_root),
+        )
+        .await
+        .expect_err("missing manifest proto must fail start");
+        assert_eq!(err.code, "runner.proto_compile_failed");
+        assert!(err.en.is_ascii());
+        assert!(!err.zh.is_ascii());
+
+        // 2. Path traversal in manifest proto on start -> runner.proto_compile_failed.
+        let mut traversal_project = base_project(vec![]);
+        traversal_project.assets_manifest = vec![AssetManifestEntry {
+            asset_key: "escape-proto".to_owned(),
+            kind: AssetKind::Proto,
+            relative_path: "../escape.proto".to_owned(),
+            sha256: String::new(),
+            size_bytes: 0,
+            mime_type: "text/plain".to_owned(),
+        }];
+        let trav_err = MockServerHandle::start(
+            MockServerConfig::new(traversal_project, policy.clone()).with_asset_root(&asset_root),
+        )
+        .await
+        .expect_err("path traversal manifest proto must fail start");
+        assert_eq!(trav_err.code, "runner.proto_compile_failed");
+        assert!(trav_err.en.is_ascii());
+        assert!(!trav_err.zh.is_ascii());
+
+        // 3. Reloading with a missing manifest proto fails cleanly without disrupting the live server.
+        let ok_stub = base_stub("ok", 200, r#"{"alive":true}"#);
+        let ok_project = base_project(vec![base_api(
+            ProtocolKind::Http,
+            "GET",
+            "/health",
+            vec![ok_stub],
+        )]);
+        let handle = MockServerHandle::start(
+            MockServerConfig::new(ok_project, policy.clone()).with_asset_root(&asset_root),
+        )
+        .await
+        .expect("start healthy server");
+
+        let reload_err = handle
+            .reload_project(missing_project, BTreeMap::new())
+            .await
+            .expect_err("missing manifest proto must fail reload_project");
+        assert_eq!(reload_err.code, "runner.proto_compile_failed");
+        assert!(reload_err.en.is_ascii());
+        assert!(!reload_err.zh.is_ascii());
+
+        let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+            .with_local_mock_port(handle.port());
+        let health = client
+            .execute(RunnerHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{}/health", handle.port()),
+            ))
+            .await
+            .expect("live server stays healthy after failed reload");
+        assert_eq!(health.status, 200);
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[tokio::test]
+    async fn duplicate_name_example_stubs_select_exact_matching_stub() {
+        let mut first_stub = base_stub("200 OK", 200, r#"{"tier":"basic"}"#);
+        first_stub.is_default = false;
+        first_stub
+            .match_headers
+            .insert("x-tier".to_owned(), json!("basic"));
+
+        let mut second_stub = base_stub("200 OK", 200, r#"{"tier":"pro"}"#);
+        second_stub.is_default = false;
+        second_stub
+            .match_headers
+            .insert("x-tier".to_owned(), json!("pro"));
+
+        let api = base_api(
+            ProtocolKind::Http,
+            "GET",
+            "/tiers",
+            vec![first_stub, second_stub],
+        );
+
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let handle = MockServerHandle::start(MockServerConfig::new(
+            base_project(vec![api]),
+            policy.clone(),
+        ))
+        .await
+        .expect("start server");
+
+        let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+            .with_local_mock_port(handle.port());
+
+        let mut pro_req = RunnerHttpRequest::new(
+            "GET",
+            format!("http://127.0.0.1:{}/tiers", handle.port()),
+        );
+        pro_req
+            .headers
+            .insert("x-tier".to_owned(), "pro".to_owned());
+        let pro_resp = client.execute(pro_req).await.expect("pro tier request");
+        assert_eq!(pro_resp.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pro_resp.body).expect("json"),
+            json!({"tier": "pro"})
+        );
+
+        let mut basic_req = RunnerHttpRequest::new(
+            "GET",
+            format!("http://127.0.0.1:{}/tiers", handle.port()),
+        );
+        basic_req
+            .headers
+            .insert("x-tier".to_owned(), "basic".to_owned());
+        let basic_resp = client
+            .execute(basic_req)
+            .await
+            .expect("basic tier request");
+        assert_eq!(basic_resp.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&basic_resp.body).expect("json"),
+            json!({"tier": "basic"})
+        );
 
         handle.shutdown().await;
     }
