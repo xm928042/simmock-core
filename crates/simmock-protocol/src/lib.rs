@@ -3,6 +3,7 @@
 pub mod canonical;
 pub mod codegen;
 pub mod exchange;
+pub mod importers;
 pub mod model;
 pub mod sync;
 pub mod validate;
@@ -13,6 +14,9 @@ pub use exchange::{
     compute_stats, current_rfc3339, export_native_json, import_native_json,
     is_secret_variable_name, sanitize_slug, unsupported_jmx_error, ImportDiagnostic, ImportFormat,
     ImportOptions, ImportReport, ImportStats, ImportWarningSeverity, SkippedScriptReport,
+};
+pub use importers::{
+    export_postman_collection, import_postman_collection, import_postman_environment,
 };
 pub use sync::{
     api_canonical_sha256, bank_canonical_sha256, classify_three_way, compute_project_sync_plan,
