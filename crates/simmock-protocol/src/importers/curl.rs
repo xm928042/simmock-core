@@ -368,10 +368,19 @@ pub fn export_api_to_curl(api: &ApiSpec, base_url: &str) -> String {
         }
     }
 
+    let method_token = if method
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        method.clone()
+    } else {
+        shell_single_quote(&method)
+    };
+
     let mut parts = vec![
         "curl".to_string(),
         "-X".to_string(),
-        method.clone(),
+        method_token,
         shell_single_quote(&full_url),
     ];
 
@@ -839,7 +848,11 @@ fn split_long_equals_flag(token: &str) -> Option<(&str, &str)> {
 }
 
 fn split_attached_short_value_flag(token: &str) -> Option<(&str, &str)> {
-    if !token.starts_with('-') || token.starts_with("--") || token.len() <= 2 {
+    if !token.starts_with('-')
+        || token.starts_with("--")
+        || token.len() <= 2
+        || !token.is_char_boundary(2)
+    {
         return None;
     }
     let prefix = &token[..2];
@@ -1476,5 +1489,43 @@ mod tests {
             reparsed.body_text.as_deref(),
             Some(r#"{"title":"Alice's Book"}"#)
         );
+    }
+
+    #[test]
+    fn guards_non_ascii_short_flags_and_quotes_unusual_export_methods() {
+        let cjk_flag = parse_curl("curl -中 https://example.com/ping")
+            .expect("malformed CJK short flag must not panic");
+        assert_eq!(cjk_flag.method, "GET");
+        assert_eq!(cjk_flag.path, "/ping");
+
+        let latin_flag = parse_curl("curl -é https://example.com/ping")
+            .expect("malformed accented short flag must not panic");
+        assert_eq!(latin_flag.method, "GET");
+        assert_eq!(latin_flag.path, "/ping");
+
+        let mut weird_api = ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "POST; $(whoami) 'test'".to_string(),
+            path: "/ping".to_string(),
+            match_type: MatchType::Exact,
+            priority: 10,
+            name: "Weird Method".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: Vec::new(),
+        };
+        let exported = export_api_to_curl(&weird_api, "https://api.example.com");
+        assert!(exported.contains("-X 'POST; $(WHOAMI) '\\''TEST'\\'''"));
+        let reparsed = parse_curl(&exported).expect("quoted unusual method should roundtrip");
+        assert_eq!(reparsed.method, "POST; $(WHOAMI) 'TEST'");
+
+        weird_api.method = "   ".to_string();
+        let fallback_exported = export_api_to_curl(&weird_api, "https://api.example.com");
+        assert!(fallback_exported.starts_with("curl -X GET "));
     }
 }
