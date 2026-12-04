@@ -1,8 +1,15 @@
 //! Multi-protocol execution engine, scenario runner, and load-test core for SimMock.
 
+pub mod error;
+pub mod http_client;
 pub mod secrets;
 pub mod worker;
 
+pub use http_client::{
+    default_rustls_client_config, HttpTimingBreakdown, RunnerHttpClient, RunnerHttpRequest,
+    RunnerHttpResponse, RunnerHttpTransport, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS,
+    DEFAULT_MAX_RESPONSE_BYTES,
+};
 pub use secrets::SecretProvider;
 pub use worker::{FinalWorkerReport, LoadWorker, MetricsTick, ScenarioPhase, WorkSlice};
 
