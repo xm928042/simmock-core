@@ -30,7 +30,8 @@ pub const DEFAULT_WS_TIMEOUT_MS: u64 = 30_000;
 /// Binary frame convention:
 /// - Outbound `"binary"` frames decode `"base64:<encoded>"` payloads as base64; all other
 ///   payloads are transmitted as raw UTF-8 bytes.
-/// - Inbound binary frames decode as UTF-8 when valid, or `"base64:<encoded>"` otherwise.
+/// - Inbound binary frames decode as UTF-8 when valid and not starting with `"base64:"`,
+///   or `"base64:<encoded>"` otherwise (eliminating prefix ambiguity on roundtrip).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct WsClientRequest {
@@ -292,6 +293,7 @@ impl WsClient {
                         break;
                     }
                     Some(Ok(Message::Close(_))) => {
+                        let _ = tokio::time::timeout_at(deadline, ws_stream.flush()).await;
                         closed_cleanly = true;
                         break;
                     }
@@ -515,11 +517,11 @@ fn decode_inbound_message(msg: Message) -> Option<WsFrameMessage> {
             payload: text.to_string(),
         }),
         Message::Binary(bytes) => {
-            let payload = match String::from_utf8(bytes.to_vec()) {
-                Ok(s) => s,
-                Err(e) => format!(
+            let payload = match std::str::from_utf8(&bytes) {
+                Ok(s) if !s.starts_with("base64:") => s.to_owned(),
+                _ => format!(
                     "base64:{}",
-                    base64::engine::general_purpose::STANDARD.encode(e.as_bytes())
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
                 ),
             };
             Some(WsFrameMessage {
@@ -919,5 +921,30 @@ mod tests {
             }]
         );
         server_task.await.expect("server finishes");
+    }
+
+    #[test]
+    fn binary_frames_starting_with_base64_prefix_roundtrip_without_ambiguity() {
+        for raw in [b"base64:literal".as_slice(), b"base64:SGVsbG8=".as_slice()] {
+            let decoded = decode_inbound_message(Message::Binary(raw.to_vec().into()))
+                .expect("binary frame decodes");
+            assert_eq!(decoded.frame_type, "binary");
+            assert!(
+                decoded.payload.starts_with("base64:") && decoded.payload != String::from_utf8_lossy(raw),
+                "literal base64:-prefixed binary bytes must be base64-wrapped, got `{}`",
+                decoded.payload
+            );
+
+            let reencoded = encode_outbound_message(&decoded).expect("roundtrip re-encode");
+            assert_eq!(reencoded, Message::Binary(raw.to_vec().into()));
+        }
+    }
+
+    #[test]
+    fn default_ws_rustls_client_config_is_cached_with_http1_alpn() {
+        let cfg1 = default_ws_rustls_client_config();
+        let cfg2 = default_ws_rustls_client_config();
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
+        assert_eq!(cfg1.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 }
