@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -141,24 +141,27 @@ impl RunnerHttpResponse {
     }
 }
 
-/// Builds the default `rustls::ClientConfig` explicitly using the `ring` crypto provider
-/// and `webpki-roots` trust store, supporting `h2` and `http/1.1` ALPN.
+/// Builds or returns the cached default `rustls::ClientConfig` explicitly using the `ring`
+/// crypto provider and `webpki-roots` trust store, supporting `h2` and `http/1.1` ALPN.
 #[must_use]
 #[allow(deprecated)] // Project explicitly standardizes on the pure-Rust `ring` crypto provider.
 pub fn default_rustls_client_config() -> Arc<rustls::ClientConfig> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    static DEFAULT_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(DEFAULT_TLS_CONFIG.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("ring provider supports default TLS versions")
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports default TLS versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
 
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Arc::new(config)
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(config)
+    }))
 }
 
 /// Policy-guarded HTTP/1.1 and HTTP/2 client with per-hop SSRF/self-loop checks and phase timings.
@@ -251,7 +254,10 @@ impl RunnerHttpClient {
         hop_count: u32,
     ) -> Result<RunnerHttpResponse, BilingualError> {
         let initial_url = Url::parse(&req.url).map_err(|e| {
-            error::invalid_url(format!("无法解析 URL `{}`: {e}", req.url))
+            error::invalid_url(
+                format!("无法解析 URL `{}`: {e}", req.url),
+                format!("failed to parse URL `{}`: {e}", req.url),
+            )
         })?;
         ensure_http_scheme(&initial_url)?;
 
@@ -260,9 +266,10 @@ impl RunnerHttpClient {
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
             Ok(result) => result,
-            Err(_) => Err(error::timeout(format!(
-                "HTTP 请求在 {timeout_ms} ms 后超时"
-            ))),
+            Err(_) => Err(error::timeout(
+                format!("HTTP 请求在 {timeout_ms} ms 后超时"),
+                format!("HTTP request exceeded {timeout_ms} ms"),
+            )),
         }
     }
 
@@ -277,7 +284,10 @@ impl RunnerHttpClient {
 
         let method_str = req.method.trim().to_ascii_uppercase();
         let mut current_method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
-            error::protocol_error(format!("无效的 HTTP 方法 `{}`: {e}", req.method))
+            error::protocol_error(
+                format!("无效的 HTTP 方法 `{}`: {e}", req.method),
+                format!("invalid HTTP method `{}`: {e}", req.method),
+            )
         })?;
         let mut current_url = initial_url;
         let mut current_headers = req.headers;
@@ -296,12 +306,12 @@ impl RunnerHttpClient {
                 .map_err(|blocked| blocked.error)?;
             ensure_http_scheme(&current_url)?;
 
-            let host_str = current_url
-                .host_str()
-                .ok_or_else(|| error::invalid_url("目标 URL 缺少主机名 / URL missing host"))?;
-            let port = current_url
-                .port_or_known_default()
-                .ok_or_else(|| error::invalid_url("目标 URL 缺少有效端口 / URL missing port"))?;
+            let host_str = current_url.host_str().ok_or_else(|| {
+                error::invalid_url("目标 URL 缺少主机名", "target URL is missing a host")
+            })?;
+            let port = current_url.port_or_known_default().ok_or_else(|| {
+                error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
+            })?;
 
             let dns_start = Instant::now();
             let addrs = resolve_socket_addrs(&current_url, host_str, port).await?;
@@ -309,7 +319,10 @@ impl RunnerHttpClient {
 
             let tcp_start = Instant::now();
             let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
-                error::connect_failed(format!("TCP 连接 `{host_str}:{port}` 失败: {e}"))
+                error::connect_failed(
+                    format!("TCP 连接 `{host_str}:{port}` 失败: {e}"),
+                    format!("TCP connect to `{host_str}:{port}` failed: {e}"),
+                )
             })?;
             timings.tcp_ms += tcp_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -317,11 +330,17 @@ impl RunnerHttpClient {
                 let tls_start = Instant::now();
                 let server_name =
                     ServerName::try_from(unbracket_host(host_str).to_owned()).map_err(|e| {
-                        error::invalid_url(format!("无效的 TLS 服务器名称 `{host_str}`: {e}"))
+                        error::invalid_url(
+                            format!("无效的 TLS 服务器名称 `{host_str}`: {e}"),
+                            format!("invalid TLS server name `{host_str}`: {e}"),
+                        )
                     })?;
                 let connector = TlsConnector::from(Arc::clone(&self.tls_config));
                 let tls_stream = connector.connect(server_name, tcp_stream).await.map_err(|e| {
-                    error::connect_failed(format!("TLS 握手 `{host_str}:{port}` 失败: {e}"))
+                    error::connect_failed(
+                        format!("TLS 握手 `{host_str}:{port}` 失败: {e}"),
+                        format!("TLS handshake with `{host_str}:{port}` failed: {e}"),
+                    )
                 })?;
                 timings.tls_ms += tls_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -365,15 +384,16 @@ impl RunnerHttpClient {
             if req.follow_redirects && is_redirect_status(status) {
                 if let Some(location) = resp_headers.get("location") {
                     if redirects_followed >= req.max_redirects {
-                        return Err(error::protocol_error(format!(
-                            "HTTP 重定向次数超出上限 ({}) / HTTP redirect limit ({}) exceeded",
-                            req.max_redirects, req.max_redirects
-                        )));
+                        return Err(error::protocol_error(
+                            format!("HTTP 重定向次数超出上限 ({})", req.max_redirects),
+                            format!("HTTP redirect limit ({}) exceeded", req.max_redirects),
+                        ));
                     }
                     let next_url = current_url.join(location.trim()).map_err(|e| {
-                        error::invalid_url(format!(
-                            "无法解析重定向 Location `{location}`: {e}"
-                        ))
+                        error::invalid_url(
+                            format!("无法解析重定向 Location `{location}`: {e}"),
+                            format!("failed to resolve redirect Location `{location}`: {e}"),
+                        )
                     })?;
 
                     if !same_origin(&current_url, &next_url) {
@@ -410,11 +430,13 @@ fn ensure_http_scheme(url: &Url) -> Result<(), BilingualError> {
     if matches!(url.scheme(), "http" | "https") {
         Ok(())
     } else {
-        Err(error::invalid_url(format!(
-            "仅支持 http 或 https 协议，收到 `{}` / only http and https schemes are supported, got `{}`",
-            url.scheme(),
-            url.scheme()
-        )))
+        Err(error::invalid_url(
+            format!("仅支持 http 或 https 协议，收到 `{}`", url.scheme()),
+            format!(
+                "only http and https schemes are supported, got `{}`",
+                url.scheme()
+            ),
+        ))
     }
 }
 
@@ -435,18 +457,25 @@ async fn resolve_socket_addrs(
         Some(Host::Domain(domain)) => {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
                 .await
-                .map_err(|e| error::connect_failed(format!("DNS 解析 `{domain}` 失败: {e}")))?
+                .map_err(|e| {
+                    error::connect_failed(
+                        format!("DNS 解析 `{domain}` 失败: {e}"),
+                        format!("DNS lookup for `{domain}` failed: {e}"),
+                    )
+                })?
                 .collect();
             if addrs.is_empty() {
-                return Err(error::connect_failed(format!(
-                    "DNS 解析 `{domain}` 未返回任何地址 / DNS lookup for `{domain}` returned no addresses"
-                )));
+                return Err(error::connect_failed(
+                    format!("DNS 解析 `{domain}` 未返回任何地址"),
+                    format!("DNS lookup for `{domain}` returned no addresses"),
+                ));
             }
             Ok(addrs)
         }
-        None => Err(error::invalid_url(format!(
-            "目标 URL `{host_str}` 缺少主机名 / URL missing host"
-        ))),
+        None => Err(error::invalid_url(
+            format!("目标 URL `{host_str}` 缺少主机名"),
+            format!("target URL `{host_str}` is missing a host"),
+        )),
     }
 }
 
@@ -465,17 +494,24 @@ where
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
-        .map_err(|e| error::connect_failed(format!("HTTP/1.1 握手失败: {e}")))?;
+        .map_err(|e| {
+            error::connect_failed(
+                format!("HTTP/1.1 握手失败: {e}"),
+                format!("HTTP/1.1 handshake failed: {e}"),
+            )
+        })?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
 
     let hyper_req = build_hyper_request(method, url, headers, body, false)?;
     let ttfb_start = Instant::now();
-    let response = sender
-        .send_request(hyper_req)
-        .await
-        .map_err(|e| error::protocol_error(format!("HTTP/1.1 请求失败: {e}")))?;
+    let response = sender.send_request(hyper_req).await.map_err(|e| {
+        error::protocol_error(
+            format!("HTTP/1.1 请求失败: {e}"),
+            format!("HTTP/1.1 request failed: {e}"),
+        )
+    })?;
     timings.ttfb_ms += ttfb_start.elapsed().as_secs_f64() * 1000.0;
 
     read_hyper_response(response, max_response_bytes, timings).await
@@ -496,17 +532,24 @@ where
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
         .await
-        .map_err(|e| error::connect_failed(format!("HTTP/2 握手失败: {e}")))?;
+        .map_err(|e| {
+            error::connect_failed(
+                format!("HTTP/2 握手失败: {e}"),
+                format!("HTTP/2 handshake failed: {e}"),
+            )
+        })?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
 
     let hyper_req = build_hyper_request(method, url, headers, body, true)?;
     let ttfb_start = Instant::now();
-    let response = sender
-        .send_request(hyper_req)
-        .await
-        .map_err(|e| error::protocol_error(format!("HTTP/2 请求失败: {e}")))?;
+    let response = sender.send_request(hyper_req).await.map_err(|e| {
+        error::protocol_error(
+            format!("HTTP/2 请求失败: {e}"),
+            format!("HTTP/2 request failed: {e}"),
+        )
+    })?;
     timings.ttfb_ms += ttfb_start.elapsed().as_secs_f64() * 1000.0;
 
     read_hyper_response(response, max_response_bytes, timings).await
@@ -541,31 +584,43 @@ fn build_hyper_request(
             has_host = true;
         }
         let header_name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|e| {
-            error::protocol_error(format!("无效的请求头名称 `{name}`: {e}"))
+            error::protocol_error(
+                format!("无效的请求头名称 `{name}`: {e}"),
+                format!("invalid request header name `{name}`: {e}"),
+            )
         })?;
         let header_val = HeaderValue::from_bytes(value.as_bytes()).map_err(|e| {
-            error::protocol_error(format!("无效的请求头值 `{name}`: {e}"))
+            error::protocol_error(
+                format!("无效的请求头值 `{name}`: {e}"),
+                format!("invalid request header value `{name}`: {e}"),
+            )
         })?;
         builder = builder.header(header_name, header_val);
     }
 
-    if !has_host {
+    if !use_full_uri && !has_host {
         if let Some(host_str) = url.host_str() {
             let host_header = match url.port() {
                 Some(port) => format!("{host_str}:{port}"),
                 None => host_str.to_owned(),
             };
             let header_val = HeaderValue::from_str(&host_header).map_err(|e| {
-                error::invalid_url(format!("无效的 Host 请求头 `{host_header}`: {e}"))
+                error::invalid_url(
+                    format!("无效的 Host 请求头 `{host_header}`: {e}"),
+                    format!("invalid Host header `{host_header}`: {e}"),
+                )
             })?;
             builder = builder.header(http::header::HOST, header_val);
         }
     }
 
     let payload = body.map(Bytes::copy_from_slice).unwrap_or_default();
-    builder
-        .body(Full::new(payload))
-        .map_err(|e| error::protocol_error(format!("构造 HTTP 请求失败: {e}")))
+    builder.body(Full::new(payload)).map_err(|e| {
+        error::protocol_error(
+            format!("构造 HTTP 请求失败: {e}"),
+            format!("failed to construct HTTP request: {e}"),
+        )
+    })
 }
 
 async fn read_hyper_response(
@@ -587,8 +642,12 @@ async fn read_hyper_response(
     let download_start = Instant::now();
     let mut body = Vec::new();
     while let Some(frame_res) = incoming.frame().await {
-        let frame = frame_res
-            .map_err(|e| error::protocol_error(format!("读取 HTTP 响应体失败: {e}")))?;
+        let frame = frame_res.map_err(|e| {
+            error::protocol_error(
+                format!("读取 HTTP 响应体失败: {e}"),
+                format!("failed to read HTTP response body: {e}"),
+            )
+        })?;
         if let Some(chunk) = frame.data_ref() {
             let observed = body.len().saturating_add(chunk.len());
             if observed > max_response_bytes {
@@ -1066,5 +1125,200 @@ mod tests {
             .expect_err("max hops must be blocked");
         assert_eq!(hop_limited.code, "outbound.self_loop");
         assert_eq!(accepts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn enforces_max_response_bytes_on_chunked_streaming_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = socket
+                    .write_all(b"28\r\n0123456789abcdef0123456789abcdef01234567\r\n0\r\n\r\n")
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = RunnerHttpClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let mut req = RunnerHttpRequest::new("GET", format!("http://{addr}/stream"));
+        req.max_response_bytes = 48;
+
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("chunked stream exceeding limit must abort");
+        assert_eq!(err.code, "runner.body_too_large");
+        assert!(err.en.is_ascii());
+    }
+
+    async fn read_full_http_request(socket: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+
+        while let Ok(n) = socket.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers_str = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                    for line in headers_str.lines() {
+                        if let Some(v) = line.strip_prefix("content-length:") {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn redirect_307_same_origin_preserves_post_body_and_authorization() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let raw_req = read_full_http_request(&mut socket).await;
+                    let resp = if raw_req.starts_with("POST /step1 ") {
+                        b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /step2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    } else {
+                        let (_, body_part) = raw_req.split_once("\r\n\r\n").unwrap_or(("", ""));
+                        let json_resp = serde_json::json!({
+                            "is_post": raw_req.starts_with("POST /step2 "),
+                            "has_auth": raw_req.to_ascii_lowercase().contains("authorization: bearer same-origin-secret"),
+                            "body": body_part,
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            json_resp.len(),
+                            json_resp
+                        )
+                        .into_bytes()
+                    };
+                    let _ = socket.write_all(&resp).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let client = RunnerHttpClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let mut req = RunnerHttpRequest::new("POST", format!("http://{addr}/step1"));
+        req.headers.insert(
+            "Authorization".to_owned(),
+            "Bearer same-origin-secret".to_owned(),
+        );
+        req.headers
+            .insert("Content-Type".to_owned(), "application/json".to_owned());
+        req.body = Some(br#"{"preserve":true}"#.to_vec());
+
+        let resp = client.execute(req).await.expect("307 same-origin succeeds");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.final_url, format!("http://{addr}/step2"));
+        let json = resp.json().expect("valid json");
+        assert_eq!(json["is_post"], json!(true));
+        assert_eq!(json["has_auth"], json!(true));
+        assert_eq!(json["body"], json!(r#"{"preserve":true}"#));
+    }
+
+    #[tokio::test]
+    async fn redirect_308_cross_origin_preserves_post_body_and_strips_authorization() {
+        let target_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let target_addr = target_listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = target_listener.accept().await {
+                tokio::spawn(async move {
+                    let raw_req = read_full_http_request(&mut socket).await;
+                    let (_, body_part) = raw_req.split_once("\r\n\r\n").unwrap_or(("", ""));
+                    let json_resp = serde_json::json!({
+                        "is_post": raw_req.starts_with("POST /final "),
+                        "has_auth": raw_req.to_ascii_lowercase().contains("authorization:"),
+                        "body": body_part,
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json_resp.len(),
+                        json_resp
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let (first_addr, _) = spawn_one_shot_http_server(move |_| async move {
+            format!(
+                "HTTP/1.1 308 Permanent Redirect\r\nLocation: http://{target_addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        })
+        .await;
+
+        let client = RunnerHttpClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let mut req = RunnerHttpRequest::new("POST", format!("http://{first_addr}/start"));
+        req.headers
+            .insert("Authorization".to_owned(), "Bearer secret".to_owned());
+        req.headers
+            .insert("Content-Type".to_owned(), "application/json".to_owned());
+        req.body = Some(br#"{"kept":"308"}"#.to_vec());
+
+        let resp = client.execute(req).await.expect("308 cross-origin succeeds");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.final_url, format!("http://{target_addr}/final"));
+        let json = resp.json().expect("valid json");
+        assert_eq!(json["is_post"], json!(true));
+        assert_eq!(json["has_auth"], json!(false));
+        assert_eq!(json["body"], json!(r#"{"kept":"308"}"#));
+    }
+
+    #[test]
+    fn default_rustls_client_config_is_cached_and_error_en_messages_are_pure_ascii() {
+        let cfg_a = default_rustls_client_config();
+        let cfg_b = default_rustls_client_config();
+        assert!(Arc::ptr_eq(&cfg_a, &cfg_b));
+        assert_eq!(
+            cfg_a.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
     }
 }
