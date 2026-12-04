@@ -7,6 +7,7 @@ use simmock_template::BilingualError;
 pub mod error;
 pub mod jsonpath;
 pub mod predicate;
+pub mod protocols;
 pub mod route;
 
 pub use error::{
@@ -17,6 +18,13 @@ pub use jsonpath::{eval_jsonpath, JsonPathResult};
 pub use predicate::{
     evaluate_operator, evaluate_rule, lookup_case_insensitive, match_stub, MatchRequest,
     PredicateRule, RuleEvalResult, StubCandidate, StubMatchResult,
+};
+pub use protocols::{
+    evaluate_ws_message, match_graphql, match_grpc, match_sse, match_ws_handshake,
+    GraphQlMatchResult, GraphQlRequest, GraphQlStubRule, GrpcMatchResult, GrpcRequest,
+    GrpcStubRule, SseEventRule, SseMatchResult, SseRequest, SseStubRule, WsFrameMessage,
+    WsHandshakeRequest, WsHandshakeResult, WsHandshakeRule, WsMessageResult, WsMessageRule,
+    WsRulesConfig,
 };
 pub use route::{match_route, CompiledRoutes, RouteCandidate, RouteMatchResult, RouteRequest};
 
