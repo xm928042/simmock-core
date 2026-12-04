@@ -30,11 +30,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use simmock_matcher::{
-    evaluate_ws_message, lookup_case_insensitive, match_graphql, match_grpc, match_sse,
-    match_stub, match_ws_handshake, CompiledRoutes, GraphQlRequest, GraphQlStubRule, GrpcRequest,
-    GrpcStubRule, MatchMode, MatchOperator, MatchRequest, PredicateRule, RouteCandidate,
-    RouteRequest, SseRequest, SseStubRule, StubCandidate, WsFrameMessage, WsHandshakeRequest,
-    WsHandshakeRule, WsMessageRule, WsRulesConfig,
+    evaluate_rule, evaluate_ws_message, lookup_case_insensitive, match_graphql, match_grpc,
+    match_sse, match_stub, match_ws_handshake, CompiledRoutes, GraphQlRequest, GraphQlStubRule,
+    GrpcRequest, GrpcStubRule, MatchMode, MatchOperator, MatchRequest, PredicateRule,
+    RouteCandidate, RouteRequest, SseRequest, SseStubRule, StubCandidate, WsFrameMessage,
+    WsHandshakeRequest, WsHandshakeRule, WsMessageRule, WsRulesConfig,
 };
 use simmock_protocol::{
     ApiSpec, AssetKind, AssetManifestEntry, BankVariableScope, ExampleStub, GrpcCallType,
@@ -637,6 +637,7 @@ async fn handle_request(
             return handle_sse_request(
                 state,
                 snapshot,
+                req,
                 method,
                 raw_path,
                 effective_path,
@@ -1164,58 +1165,63 @@ fn select_ws_stub<'a>(
             }
         }
 
-        let header_predicates = StubCandidate::from_maps(
-            &ex.name,
-            ex.match_mode,
-            ex.is_default,
-            ex.sort_order,
-            (!remaining_headers.is_empty()).then_some(&remaining_headers),
-            None,
-            None,
-            None,
-        )
-        .predicates;
-
-        let rule = WsHandshakeRule {
+        // Enforce mandatory WebSocket protocol constraints (Upgrade + Sec-WebSocket-Protocol).
+        let proto_rule = WsHandshakeRule {
             path: String::new(),
-            expected_subprotocol,
+            expected_subprotocol: expected_subprotocol.clone(),
             subprotocol_operator,
-            header_predicates,
+            header_predicates: Vec::new(),
         };
-
-        let hs = match_ws_handshake(ws_req, &rule);
+        let hs = match_ws_handshake(ws_req, &proto_rule);
         if !hs.matched {
             last_reject_status = Some(hs.status_code);
             continue;
         }
 
-        if !ex.match_query.is_empty() || !ex.match_path_params.is_empty() {
-            let extra_cand = StubCandidate::from_maps(
-                &ex.name,
-                ex.match_mode,
-                ex.is_default,
-                ex.sort_order,
-                None,
-                (!ex.match_query.is_empty()).then_some(&ex.match_query),
-                (!ex.match_path_params.is_empty()).then_some(&ex.match_path_params),
-                None,
+        let has_subproto_check = expected_subprotocol.is_some()
+            || matches!(
+                subprotocol_operator,
+                MatchOperator::Exists | MatchOperator::Absent
             );
-            let mreq = MatchRequest {
-                method: ws_req.method.clone(),
-                path: ws_req.path.clone(),
-                headers: ws_req.headers.clone(),
-                query: query.clone(),
-                path_params: path_params.clone(),
-                vars: vars.clone(),
-                ..MatchRequest::default()
-            };
-            if !match_stub(&[extra_cand], &mreq).matched {
-                last_reject_status = Some(400);
-                continue;
-            }
+
+        // Evaluate all non-protocol predicates jointly under `ex.match_mode` (All or Any).
+        let cand = StubCandidate::from_maps(
+            &ex.name,
+            ex.match_mode,
+            ex.is_default,
+            ex.sort_order,
+            (!remaining_headers.is_empty()).then_some(&remaining_headers),
+            (!ex.match_query.is_empty()).then_some(&ex.match_query),
+            (!ex.match_path_params.is_empty()).then_some(&ex.match_path_params),
+            None,
+        );
+        let has_predicates = !cand.predicates.is_empty();
+        let mreq = MatchRequest {
+            method: ws_req.method.clone(),
+            path: ws_req.path.clone(),
+            headers: ws_req.headers.clone(),
+            query: query.clone(),
+            path_params: path_params.clone(),
+            vars: vars.clone(),
+            ..MatchRequest::default()
+        };
+        let stub_res = match_stub(&[cand], &mreq);
+        if !stub_res.matched {
+            last_reject_status = Some(400);
+            continue;
         }
 
-        let score = if ex.is_default { 0 } else { hs.diagnostics.score };
+        let score = if ex.is_default {
+            0
+        } else if has_subproto_check {
+            if has_predicates {
+                stub_res.diagnostics.score.saturating_add(10)
+            } else {
+                1_010
+            }
+        } else {
+            stub_res.diagnostics.score
+        };
         hits.push((ex, score, hs.selected_subprotocol));
     }
 
@@ -1772,6 +1778,7 @@ fn build_grpc_http2_response(
 async fn handle_sse_request(
     state: Arc<MockServerState>,
     snapshot: Arc<CompiledProjectSnapshot>,
+    req: Request<Incoming>,
     method: String,
     raw_path: String,
     effective_path: String,
@@ -1781,6 +1788,39 @@ async fn handle_sse_request(
     start_instant: Instant,
     drain_tx: mpsc::Sender<()>,
 ) -> Response<BoxBody> {
+    let body_bytes =
+        match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
+            Ok(b) => b,
+            Err(err) => {
+                let resp_body = bilingual_error_json(&err);
+                let resp_headers = json_content_type_headers();
+                emit_traffic(
+                    &state,
+                    MockTrafficEvent {
+                        id: next_event_id(),
+                        port: state.port,
+                        protocol: ProtocolKind::Sse,
+                        method,
+                        path: raw_path,
+                        status_code: 413,
+                        latency_ms: elapsed_ms(start_instant),
+                        match_source: MockMatchSource::Miss,
+                        matched_api_key: Some(route_match.display_api_key),
+                        matched_example_name: None,
+                        request_headers: headers,
+                        response_headers: resp_headers.clone(),
+                        request_preview: String::new(),
+                        response_preview: truncate_preview(&resp_body),
+                        timestamp_utc: Utc::now().to_rfc3339(),
+                    },
+                );
+                return build_full_response(413, &resp_headers, Bytes::from(resp_body));
+            }
+        };
+
+    let request_preview = String::from_utf8_lossy(&body_bytes).into_owned();
+    let body_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+
     let api = &snapshot.project.apis[route_match.api_index];
     let sse_req = SseRequest {
         method: method.clone(),
@@ -1789,36 +1829,35 @@ async fn handle_sse_request(
         query: query.clone(),
     };
 
+    // Validate SSE Accept semantics once via `match_sse`; all stub predicates (headers, query,
+    // path_params, body, and MatchMode::All/Any + fallback) are evaluated by `select_stub_example`.
+    let accept_ok = match_sse(
+        &sse_req,
+        &SseStubRule {
+            path: String::new(),
+            method: None,
+            header_predicates: Vec::new(),
+            ..SseStubRule::default()
+        },
+    )
+    .matched;
+
     let stub_match_req = MatchRequest {
         method: method.clone(),
         path: effective_path.clone(),
         headers: headers.clone(),
         query: query.clone(),
         path_params: route_match.path_params.clone(),
+        body: body_json.clone(),
         vars: snapshot.active_env_vars.clone(),
         ..MatchRequest::default()
     };
 
-    let selected = select_stub_example(api, &stub_match_req).filter(|stub| {
-        let header_predicates = StubCandidate::from_maps(
-            &stub.name,
-            stub.match_mode,
-            stub.is_default,
-            stub.sort_order,
-            (!stub.match_headers.is_empty()).then_some(&stub.match_headers),
-            None,
-            None,
-            None,
-        )
-        .predicates;
-        let sse_rule = SseStubRule {
-            path: String::new(),
-            method: None,
-            header_predicates,
-            ..SseStubRule::default()
-        };
-        match_sse(&sse_req, &sse_rule).matched
-    });
+    let selected = if accept_ok {
+        select_stub_example(api, &stub_match_req)
+    } else {
+        None
+    };
 
     let Some(stub) = selected else {
         let resp_body = bilingual_error_json(&BilingualError::new(
@@ -1842,7 +1881,7 @@ async fn handle_sse_request(
                 matched_example_name: None,
                 request_headers: headers,
                 response_headers: resp_headers.clone(),
-                request_preview: String::new(),
+                request_preview: truncate_preview(&request_preview),
                 response_preview: truncate_preview(&resp_body),
                 timestamp_utc: Utc::now().to_rfc3339(),
             },
@@ -1883,7 +1922,7 @@ async fn handle_sse_request(
         &query,
         &route_match.path_params,
         &headers,
-        None,
+        body_json,
         &snapshot.active_env_vars,
     );
     let faker_locale = non_empty_owned(&snapshot.project.project.faker_locale);
@@ -1896,12 +1935,16 @@ async fn handle_sse_request(
     tokio::spawn(async move {
         let _sse_guard = drain_tx;
         for ev in events {
+            if *shutdown_rx.borrow() || tx.is_closed() {
+                break;
+            }
             if ev.delay_ms > 0
-                && !sleep_or_shutdown(Duration::from_millis(ev.delay_ms), &mut shutdown_rx).await
+                && !sleep_or_sse_cancel(Duration::from_millis(ev.delay_ms), &mut shutdown_rx, &tx)
+                    .await
             {
                 break;
             }
-            if *shutdown_rx.borrow() {
+            if *shutdown_rx.borrow() || tx.is_closed() {
                 break;
             }
             let rendered_data = render_text_async(
@@ -1914,7 +1957,22 @@ async fn handle_sse_request(
             .await
             .unwrap_or_else(|_| ev.data.clone());
             let wire = format_sse_wire_frame(&ev.event, ev.id.as_deref(), &rendered_data);
-            if tx.send(Ok(Frame::data(Bytes::from(wire)))).await.is_err() {
+            let mut sent = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = tx.send(Ok(Frame::data(Bytes::from(wire.clone())))) => {
+                        sent = res.is_ok();
+                        break;
+                    }
+                }
+            }
+            if !sent {
                 break;
             }
         }
@@ -1935,7 +1993,7 @@ async fn handle_sse_request(
             matched_example_name: Some(stub.name.clone()),
             request_headers: headers,
             response_headers: resp_headers.clone(),
-            request_preview: String::new(),
+            request_preview: truncate_preview(&request_preview),
             response_preview: format!("sse_stream({event_count} events)"),
             timestamp_utc: Utc::now().to_rfc3339(),
         },
@@ -1943,6 +2001,30 @@ async fn handle_sse_request(
 
     let body = BodyExt::boxed(StreamBody::new(ReceiverStream(rx)));
     build_streaming_response(status_code, &resp_headers, body)
+}
+
+async fn sleep_or_sse_cancel<T>(
+    duration: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    tx: &mpsc::Sender<T>,
+) -> bool {
+    if *shutdown_rx.borrow() || tx.is_closed() {
+        return false;
+    }
+    let sleep = tokio::time::sleep(duration);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            () = tx.closed() => return false,
+            () = &mut sleep => return true,
+        }
+    }
 }
 
 fn format_sse_wire_frame(event: &str, id: Option<&str>, data: &str) -> String {
@@ -2189,6 +2271,38 @@ fn select_graphql_stub<'a>(
         return None;
     }
 
+    let effective_variables = gql_req
+        .variables
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            gql_req
+                .body
+                .as_ref()
+                .and_then(|b| b.get("variables"))
+                .filter(|v| !v.is_null())
+        })
+        .cloned();
+
+    let vars_match_req = MatchRequest {
+        method: gql_req.method.clone(),
+        path: gql_req.path.clone(),
+        headers: gql_req.headers.clone(),
+        body: effective_variables,
+        vars: vars.clone(),
+        ..MatchRequest::default()
+    };
+    let full_body_match_req = MatchRequest {
+        method: gql_req.method.clone(),
+        path: gql_req.path.clone(),
+        headers: gql_req.headers.clone(),
+        query: query.clone(),
+        path_params: path_params.clone(),
+        body: gql_req.body.clone(),
+        vars: vars.clone(),
+        ..MatchRequest::default()
+    };
+
     let mut hits: Vec<(&ExampleStub, u32, Option<String>)> = Vec::new();
     for ex in &api.examples {
         let mut operation_name = None;
@@ -2222,7 +2336,25 @@ fn select_graphql_stub<'a>(
             }
         }
 
-        let header_predicates = StubCandidate::from_maps(
+        let has_op_check = operation_name.is_some()
+            || matches!(
+                operation_operator,
+                MatchOperator::Exists | MatchOperator::Absent
+            );
+
+        // Evaluate operationName (and extract parsed operationName) via `match_graphql`.
+        let op_rule = GraphQlStubRule {
+            path: String::new(),
+            method: None,
+            operation_name,
+            operation_operator,
+            variable_predicates: Vec::new(),
+            header_predicates: Vec::new(),
+            match_mode: MatchMode::All,
+        };
+        let op_res = match_graphql(gql_req, &op_rule);
+
+        let header_and_var_predicates = StubCandidate::from_maps(
             &ex.name,
             ex.match_mode,
             ex.is_default,
@@ -2230,72 +2362,75 @@ fn select_graphql_stub<'a>(
             (!ex.match_headers.is_empty()).then_some(&ex.match_headers),
             None,
             None,
-            None,
+            (!var_map.is_empty()).then_some(&var_map),
         )
         .predicates;
 
-        let variable_predicates = StubCandidate::from_maps(
+        let extra_predicates = StubCandidate::from_maps(
             &ex.name,
             ex.match_mode,
             ex.is_default,
             ex.sort_order,
             None,
-            None,
-            None,
-            (!var_map.is_empty()).then_some(&var_map),
+            (!ex.match_query.is_empty()).then_some(&ex.match_query),
+            (!ex.match_path_params.is_empty()).then_some(&ex.match_path_params),
+            (!body_extra_map.is_empty()).then_some(&body_extra_map),
         )
         .predicates;
 
-        let gql_rule = GraphQlStubRule {
-            path: String::new(),
-            method: None,
-            operation_name,
-            operation_operator,
-            variable_predicates,
-            header_predicates,
-            match_mode: ex.match_mode,
-        };
+        let mut total_predicates = 0usize;
+        let mut passed_predicates = 0usize;
 
-        let gql_res = match_graphql(gql_req, &gql_rule);
-        if !gql_res.matched {
-            continue;
+        if has_op_check {
+            total_predicates += 1;
+            if op_res.matched {
+                passed_predicates += 1;
+            }
         }
 
-        if !ex.match_query.is_empty()
-            || !ex.match_path_params.is_empty()
-            || !body_extra_map.is_empty()
-        {
-            let extra_cand = StubCandidate::from_maps(
-                &ex.name,
-                ex.match_mode,
-                ex.is_default,
-                ex.sort_order,
-                None,
-                (!ex.match_query.is_empty()).then_some(&ex.match_query),
-                (!ex.match_path_params.is_empty()).then_some(&ex.match_path_params),
-                (!body_extra_map.is_empty()).then_some(&body_extra_map),
-            );
-            let mreq = MatchRequest {
-                method: gql_req.method.clone(),
-                path: gql_req.path.clone(),
-                headers: gql_req.headers.clone(),
-                query: query.clone(),
-                path_params: path_params.clone(),
-                body: gql_req.body.clone(),
-                vars: vars.clone(),
-                ..MatchRequest::default()
-            };
-            if !match_stub(&[extra_cand], &mreq).matched {
-                continue;
+        for rule in &header_and_var_predicates {
+            total_predicates += 1;
+            if evaluate_rule(&vars_match_req, rule).matched {
+                passed_predicates += 1;
             }
+        }
+
+        for rule in &extra_predicates {
+            total_predicates += 1;
+            if evaluate_rule(&full_body_match_req, rule).matched {
+                passed_predicates += 1;
+            }
+        }
+
+        let matched = if total_predicates == 0 {
+            true
+        } else {
+            match ex.match_mode {
+                MatchMode::All => passed_predicates == total_predicates,
+                MatchMode::Any => passed_predicates >= 1,
+            }
+        };
+        if !matched {
+            continue;
         }
 
         let score = if ex.is_default {
             0
+        } else if total_predicates == 0 {
+            1
         } else {
-            gql_res.diagnostics.score
+            match ex.match_mode {
+                MatchMode::All => 1_000_u32.saturating_add(
+                    u32::try_from(total_predicates)
+                        .unwrap_or(u32::MAX / 10)
+                        .saturating_mul(10),
+                ),
+                MatchMode::Any => u32::try_from(passed_predicates)
+                    .unwrap_or(u32::MAX / 5)
+                    .saturating_mul(5),
+            }
         };
-        hits.push((ex, score, gql_res.operation_name));
+        hits.push((ex, score, op_res.operation_name));
     }
 
     hits.sort_by(|(a, a_score, _), (b, b_score, _)| {
@@ -2664,9 +2799,10 @@ async fn handle_upstream_proxy(
         }
     };
 
-    let current_hop = lookup_case_insensitive(&headers, "x-simmock-hop")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let current_hop = match lookup_case_insensitive(&headers, "x-simmock-hop") {
+        None => 0,
+        Some(raw) => raw.trim().parse::<u32>().unwrap_or(u32::MAX),
+    };
     let next_hop = current_hop.saturating_add(1);
 
     let mut proxy_headers = BTreeMap::new();
@@ -4862,6 +4998,380 @@ service Greeter {
                 .and_then(|v| v.to_str().ok()),
             Some("13")
         );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sse_post_body_matching_template_preview_and_match_mode_any_fallback() {
+        let mut pro_stub = base_stub("pro-stream", 200, "");
+        pro_stub.is_default = false;
+        pro_stub.match_mode = MatchMode::Any;
+        pro_stub
+            .match_headers
+            .insert("x-tier".to_owned(), json!("pro"));
+        pro_stub
+            .match_query
+            .insert("mode".to_owned(), json!("fast"));
+        pro_stub
+            .match_body
+            .insert("$.model".to_owned(), json!("gpt-pro"));
+        pro_stub.sse_events = Some(vec![SseEventSpec {
+            event: "delta".to_owned(),
+            id: Some("1".to_owned()),
+            delay_ms: 0,
+            data: r#"{"stub":"pro","prompt":"${request.body.prompt}"}"#.to_owned(),
+        }]);
+
+        let mut default_stub = base_stub("fallback-stream", 200, "");
+        default_stub.is_default = true;
+        default_stub.sse_events = Some(vec![SseEventSpec {
+            event: "delta".to_owned(),
+            id: Some("1".to_owned()),
+            delay_ms: 0,
+            data: r#"{"stub":"fallback","prompt":"${req.body.prompt}"}"#.to_owned(),
+        }]);
+
+        let sse_api = base_api(
+            ProtocolKind::Sse,
+            "POST",
+            "/chat/completions",
+            vec![pro_stub, default_stub],
+        );
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let handle = MockServerHandle::start(
+            MockServerConfig::new(base_project(vec![sse_api]), policy.clone())
+                .with_traffic_tx(tx),
+        )
+        .await
+        .expect("start sse server");
+        let port = handle.port();
+
+        let sse_client =
+            SseClient::new(policy, OutboundCaller::RunnerStep).with_local_mock_port(port);
+
+        // 1. Matches via POST JSON body under MatchMode::Any (header & query absent).
+        let mut req_body = SseClientRequest::new(format!("http://127.0.0.1:{port}/chat/completions"));
+        req_body.method = "POST".to_owned();
+        req_body
+            .headers
+            .insert("content-type".to_owned(), "application/json".to_owned());
+        req_body.body = Some(br#"{"model":"gpt-pro","prompt":"hello-body"}"#.to_vec());
+        let res_body = sse_client.execute(req_body).await.expect("POST SSE via body");
+        assert_eq!(res_body.status, 200);
+        assert_eq!(res_body.events.len(), 1);
+        assert!(res_body.events[0].data.contains(r#""stub":"pro""#));
+        assert!(res_body.events[0].data.contains("hello-body"));
+
+        let evt = rx.recv().await.expect("sse traffic event");
+        assert_eq!(evt.protocol, ProtocolKind::Sse);
+        assert_eq!(evt.matched_example_name.as_deref(), Some("pro-stream"));
+        assert!(
+            evt.request_preview.contains("gpt-pro"),
+            "SSE traffic event must capture request body preview, got `{}`",
+            evt.request_preview
+        );
+
+        // 2. Matches via query under MatchMode::Any even though match_headers does not match.
+        let mut req_query =
+            SseClientRequest::new(format!("http://127.0.0.1:{port}/chat/completions?mode=fast"));
+        req_query.method = "POST".to_owned();
+        req_query.body = Some(br#"{"model":"other","prompt":"via-query"}"#.to_vec());
+        let res_query = sse_client
+            .execute(req_query)
+            .await
+            .expect("POST SSE via query under MatchMode::Any");
+        assert_eq!(res_query.status, 200);
+        assert!(res_query.events[0].data.contains(r#""stub":"pro""#));
+        assert!(res_query.events[0].data.contains("via-query"));
+
+        // 3. Neither header/query/body matches pro_stub -> falls back to default_stub.
+        let mut req_fb = SseClientRequest::new(format!("http://127.0.0.1:{port}/chat/completions"));
+        req_fb.method = "POST".to_owned();
+        req_fb.body = Some(br#"{"model":"other","prompt":"fallback-msg"}"#.to_vec());
+        let res_fb = sse_client
+            .execute(req_fb)
+            .await
+            .expect("POST SSE falls back to default stub");
+        assert_eq!(res_fb.status, 200);
+        assert!(res_fb.events[0].data.contains(r#""stub":"fallback""#));
+        assert!(res_fb.events[0].data.contains("fallback-msg"));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sse_client_early_disconnect_cancels_long_delay_immediately() {
+        // Direct unit verification: dropping the channel receiver wakes `sleep_or_sse_cancel`
+        // immediately without signaling `shutdown_rx`.
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (tx, rx) = mpsc::channel::<()>(1);
+        let cancel_start = Instant::now();
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(rx);
+        });
+        let completed =
+            sleep_or_sse_cancel(Duration::from_secs(10), &mut shutdown_rx, &tx).await;
+        dropper.await.expect("dropper finished");
+        assert!(!completed, "dropping receiver must cancel SSE sleep");
+        assert!(
+            cancel_start.elapsed() < Duration::from_millis(500),
+            "SSE sleep must wake immediately on client disconnect, took {:?}",
+            cancel_start.elapsed()
+        );
+
+        // End-to-end verification: client disconnects after event 1 while event 2 sleeps 10s.
+        let mut sse_stub = base_stub("long-tail", 200, "");
+        sse_stub.sse_events = Some(vec![
+            SseEventSpec {
+                event: "first".to_owned(),
+                id: Some("1".to_owned()),
+                delay_ms: 0,
+                data: r#"{"n":1}"#.to_owned(),
+            },
+            SseEventSpec {
+                event: "second".to_owned(),
+                id: Some("2".to_owned()),
+                delay_ms: 10_000,
+                data: r#"{"n":2}"#.to_owned(),
+            },
+        ]);
+        let sse_api = base_api(ProtocolKind::Sse, "GET", "/streams/long", vec![sse_stub]);
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let handle = MockServerHandle::start(MockServerConfig::new(
+            base_project(vec![sse_api]),
+            policy.clone(),
+        ))
+        .await
+        .expect("start server");
+        let port = handle.port();
+
+        let sse_client =
+            SseClient::new(policy, OutboundCaller::RunnerStep).with_local_mock_port(port);
+        let mut req = SseClientRequest::new(format!("http://127.0.0.1:{port}/streams/long"));
+        req.max_events = Some(1);
+        req.timeout_ms = Some(2_000);
+        let t0 = Instant::now();
+        let res = sse_client.execute(req).await.expect("SSE truncated at 1 event");
+        assert_eq!(res.events.len(), 1);
+        assert!(res.truncated_by_max_events);
+
+        handle.shutdown().await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "early SSE disconnect + shutdown must not wait for 10s delay"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_proxy_malformed_and_overflowing_simmock_hop_fail_closed() {
+        let upstream = MockServerHandle::start(MockServerConfig::new(
+            base_project(vec![base_api(
+                ProtocolKind::Http,
+                "GET",
+                "/items",
+                vec![base_stub("ok", 200, r#"{"ok":true}"#)],
+            )]),
+            Arc::new(DesktopLocalPolicy::new()),
+        ))
+        .await
+        .expect("start upstream");
+
+        let mut front_project = base_project(Vec::new());
+        front_project.environments = vec![EnvironmentSpec {
+            slug: "up".to_owned(),
+            name: "Up".to_owned(),
+            scope: EnvironmentScope::Local,
+            is_default: true,
+            variables: vec![EnvVariableSpec {
+                key: "BASE_URL".to_owned(),
+                default_value: Some(format!("http://127.0.0.1:{}", upstream.port())),
+                is_secret: false,
+                description: String::new(),
+            }],
+        }];
+        front_project.project.upstream_proxy = Some(UpstreamProxySpec {
+            enabled: true,
+            target_env_slug: "up".to_owned(),
+            record_on_miss: false,
+        });
+
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let front = MockServerHandle::start(MockServerConfig::new(front_project, policy.clone()))
+            .await
+            .expect("start front");
+        let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+            .with_local_mock_port(front.port());
+
+        for bad_hop in ["abc", "99999999999999999999", "-1", ""] {
+            let mut req = RunnerHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{}/items", front.port()),
+            );
+            req.headers
+                .insert("X-SimMock-Hop".to_owned(), bad_hop.to_owned());
+            let resp = client
+                .execute(req)
+                .await
+                .expect("malformed hop must return 502");
+            assert_eq!(resp.status, 502, "bad X-SimMock-Hop `{bad_hop}` must fail closed");
+            assert_eq!(
+                resp.json().expect("json")["error"]["code"],
+                json!("outbound.self_loop"),
+                "bad X-SimMock-Hop `{bad_hop}` must trigger outbound.self_loop"
+            );
+        }
+
+        front.shutdown().await;
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_and_graphql_match_mode_any_and_graphql_operation_name_scoring() {
+        // 1. WebSocket with MatchMode::Any across header + query while preserving mandatory subprotocol.
+        let mut ws_any = base_stub("ws-any", 101, "");
+        ws_any.is_default = false;
+        ws_any.match_mode = MatchMode::Any;
+        ws_any
+            .match_headers
+            .insert("sec-websocket-protocol".to_owned(), json!("simmock.chat"));
+        ws_any
+            .match_headers
+            .insert("x-role".to_owned(), json!("admin"));
+        ws_any
+            .match_query
+            .insert("ticket".to_owned(), json!("vip"));
+        ws_any.ws_rules = Some(WsRulesSpec {
+            on_connect: vec![WsFrameSpec {
+                frame_type: WsFrameType::Text,
+                payload: r#"{"matched":"ws-any"}"#.to_owned(),
+            }],
+            on_message: Vec::new(),
+            interval_push: None,
+        });
+        let ws_api = base_api(ProtocolKind::Websocket, "GET", "/ws/any", vec![ws_any]);
+
+        // 2. GraphQL: unconditional non-default stub vs operationName stub vs MatchMode::Any stubs.
+        let mut gql_unconditional = base_stub("a-unconditional", 200, r#"{"data":{"stub":"unconditional"}}"#);
+        gql_unconditional.is_default = false;
+        gql_unconditional.sort_order = 0;
+
+        let mut gql_op_only = base_stub("z-op-only", 200, r#"{"data":{"stub":"op-only"}}"#);
+        gql_op_only.is_default = false;
+        gql_op_only.sort_order = 99;
+        gql_op_only
+            .match_body
+            .insert("operationName".to_owned(), json!("GetOrder"));
+
+        let mut gql_any_query = base_stub("m-any-query", 200, r#"{"data":{"stub":"any-query"}}"#);
+        gql_any_query.is_default = false;
+        gql_any_query.match_mode = MatchMode::Any;
+        gql_any_query
+            .match_body
+            .insert("operationName".to_owned(), json!("NeverMatches"));
+        gql_any_query
+            .match_body
+            .insert("$.variables.id".to_owned(), json!("nope"));
+        gql_any_query
+            .match_query
+            .insert("debug".to_owned(), json!("1"));
+
+        let mut gql_any_doc = base_stub("n-any-doc", 200, r#"{"data":{"stub":"any-doc"}}"#);
+        gql_any_doc.is_default = false;
+        gql_any_doc.match_mode = MatchMode::Any;
+        gql_any_doc
+            .match_body
+            .insert("operationName".to_owned(), json!("NeverMatchesEither"));
+        gql_any_doc
+            .match_body
+            .insert("$.query".to_owned(), json!({"contains": "specialField"}));
+
+        let gql_api = base_api(
+            ProtocolKind::Graphql,
+            "POST",
+            "/graphql",
+            vec![gql_unconditional, gql_op_only, gql_any_query, gql_any_doc],
+        );
+
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let handle = MockServerHandle::start(MockServerConfig::new(
+            base_project(vec![ws_api, gql_api]),
+            policy.clone(),
+        ))
+        .await
+        .expect("start server");
+        let port = handle.port();
+
+        // WS MatchMode::Any: subprotocol matches + query matches (x-role header absent) => 101.
+        let ws_client =
+            WsClient::new(policy.clone(), OutboundCaller::RunnerStep).with_local_mock_port(port);
+        let mut ws_ok = WsClientRequest::new(format!("ws://127.0.0.1:{port}/ws/any?ticket=vip"));
+        ws_ok.subprotocols = vec!["simmock.chat".to_owned()];
+        ws_ok.expected_receive_count = Some(1);
+        ws_ok.timeout_ms = Some(2_000);
+        let ws_res = ws_client
+            .execute(ws_ok)
+            .await
+            .expect("WS MatchMode::Any should match via query");
+        assert_eq!(ws_res.status_code, 101);
+        assert_eq!(
+            ws_res.negotiated_subprotocol.as_deref(),
+            Some("simmock.chat")
+        );
+        assert!(ws_res.received_frames[0].payload.contains("ws-any"));
+
+        // WS mandatory subprotocol still enforced even when query matches.
+        let mut ws_bad_sub =
+            WsClientRequest::new(format!("ws://127.0.0.1:{port}/ws/any?ticket=vip"));
+        ws_bad_sub.subprotocols = vec!["wrong.proto".to_owned()];
+        assert!(ws_client.execute(ws_bad_sub).await.is_err());
+
+        // GraphQL: operationName-only stub must beat unconditional non-default stub despite higher sort_order/name.
+        let gql_client =
+            GraphQlClient::new(policy, OutboundCaller::RunnerStep).with_local_mock_port(port);
+        let op_res = gql_client
+            .execute(GraphQlClientRequest {
+                url: format!("http://127.0.0.1:{port}/graphql"),
+                query: "query GetOrder { order { id } }".to_owned(),
+                operation_name: Some("GetOrder".to_owned()),
+                variables: None,
+                headers: BTreeMap::new(),
+                timeout_ms: Some(2_000),
+            })
+            .await
+            .expect("GraphQL operationName stub wins");
+        assert_eq!(op_res.data, Some(json!({"stub": "op-only"})));
+
+        // GraphQL MatchMode::Any via match_query even when operationName & variables do not match.
+        let any_query_res = gql_client
+            .execute(GraphQlClientRequest {
+                url: format!("http://127.0.0.1:{port}/graphql?debug=1"),
+                query: "query OtherOp { ping }".to_owned(),
+                operation_name: Some("OtherOp".to_owned()),
+                variables: Some(json!({"id": "different"})),
+                headers: BTreeMap::new(),
+                timeout_ms: Some(2_000),
+            })
+            .await
+            .expect("GraphQL MatchMode::Any via match_query");
+        assert_eq!(any_query_res.data, Some(json!({"stub": "any-query"})));
+
+        // GraphQL MatchMode::Any via $.query predicate even when operationName does not match.
+        let any_doc_res = gql_client
+            .execute(GraphQlClientRequest {
+                url: format!("http://127.0.0.1:{port}/graphql"),
+                query: "query AnotherOp { specialField }".to_owned(),
+                operation_name: Some("AnotherOp".to_owned()),
+                variables: None,
+                headers: BTreeMap::new(),
+                timeout_ms: Some(2_000),
+            })
+            .await
+            .expect("GraphQL MatchMode::Any via $.query");
+        assert_eq!(any_doc_res.data, Some(json!({"stub": "any-doc"})));
 
         handle.shutdown().await;
     }
