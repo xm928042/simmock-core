@@ -41,61 +41,34 @@ pub struct SqlAnalysis {
 
 /// Analyzes a single SQL statement conservatively across all supported SQL dialects.
 ///
-/// Uses fail-closed cross-dialect aggregation over PostgreSQL, MySQL (both backslash-enabled
-/// and `NO_BACKSLASH_ESCAPES` modes), and SQLite:
-/// - If any dialect detects multi-statement SQL -> returns `runner.sql_multi_statement_forbidden`.
-/// - If any dialect classifies the statement as `Write` -> returns `Ok(SqlStatementKind::Write)`.
-/// - If any dialect fails lexical parsing (empty, unclosed literal/comment, or executable
-///   conditional comment `/*!` / `/*M!`) -> returns `runner.sql_compile_failed`.
-/// - Only returns `Ok(SqlStatementKind::ReadOnly)` when every dialect parses it as read-only.
+/// Uses fail-closed cross-dialect aggregation over PostgreSQL, MySQL (default backslash,
+/// `NO_BACKSLASH_ESCAPES`, and `ANSI_QUOTES` modes), and SQLite:
+/// - If any profile detects multi-statement SQL -> returns `runner.sql_multi_statement_forbidden`.
+/// - If any profile hits a hard lexical error (`/*!` / `/*M!` executable conditional comments or
+///   unclosed block comment) -> returns `runner.sql_compile_failed` even if another dialect saw `Write`.
+/// - If any profile classifies the statement as `Write` -> returns `Ok(SqlStatementKind::Write)`.
+/// - If any profile hits an unclosed literal or empty statement -> returns `runner.sql_compile_failed`.
+/// - Only returns `Ok(SqlStatementKind::ReadOnly)` when every profile parses it as read-only.
 pub fn analyze_sql_statement(sql: &str) -> Result<SqlAnalysis, BilingualError> {
-    let dialects = [SqlDialect::Postgres, SqlDialect::Mysql, SqlDialect::Sqlite];
-    let mut first_write: Option<SqlAnalysis> = None;
-    let mut first_compile_err: Option<BilingualError> = None;
-    let mut first_read_only: Option<SqlAnalysis> = None;
-
-    for dialect in dialects {
-        match analyze_sql_statement_for_dialect(sql, dialect) {
-            Ok(analysis) if analysis.kind == SqlStatementKind::Write => {
-                if first_write.is_none() {
-                    first_write = Some(analysis);
-                }
-            }
-            Ok(analysis) => {
-                if first_read_only.is_none() {
-                    first_read_only = Some(analysis);
-                }
-            }
-            Err(err) if err.code == "runner.sql_multi_statement_forbidden" => {
-                return Err(err);
-            }
-            Err(err) => {
-                if first_compile_err.is_none() {
-                    first_compile_err = Some(err);
-                }
-            }
-        }
-    }
-
-    if let Some(write) = first_write {
-        return Ok(write);
-    }
-    if let Some(err) = first_compile_err {
-        return Err(err);
-    }
-    first_read_only.ok_or_else(|| {
-        error::sql_compile_failed(
-            "SQL 语句为空或仅包含注释",
-            "SQL statement is empty or contains only comments",
-        )
-    })
+    let profiles = [
+        POSTGRES_PROFILE,
+        MYSQL_BACKSLASH_PROFILE,
+        MYSQL_NO_BACKSLASH_PROFILE,
+        MYSQL_ANSI_QUOTES_PROFILE,
+        SQLITE_PROFILE,
+    ];
+    let outcomes: Vec<ProfileOutcome> = profiles
+        .into_iter()
+        .map(|profile| analyze_with_profile(sql, profile))
+        .collect();
+    combine_profile_outcomes(&outcomes, false)
 }
 
 /// Analyzes a single SQL statement using dialect-accurate lexical rules.
 ///
-/// For `SqlDialect::Mysql`, validates under both backslash-enabled and `NO_BACKSLASH_ESCAPES`
-/// server modes and takes the fail-closed outcome so mode differentials cannot smuggle writes
-/// or stacked statements.
+/// For `SqlDialect::Mysql`, validates under all three server `sql_mode` quoting combinations
+/// (default backslash, `NO_BACKSLASH_ESCAPES`, and `ANSI_QUOTES`) and takes the fail-closed
+/// outcome so mode differentials cannot smuggle writes or stacked statements.
 pub fn analyze_sql_statement_for_dialect(
     sql: &str,
     dialect: SqlDialect,
@@ -103,10 +76,14 @@ pub fn analyze_sql_statement_for_dialect(
     match dialect {
         SqlDialect::Postgres => analyze_with_profile(sql, POSTGRES_PROFILE).into_result(),
         SqlDialect::Sqlite => analyze_with_profile(sql, SQLITE_PROFILE).into_result(),
-        SqlDialect::Mysql => combine_mysql_outcomes(
-            analyze_with_profile(sql, MYSQL_BACKSLASH_PROFILE),
-            analyze_with_profile(sql, MYSQL_NO_BACKSLASH_PROFILE),
-        ),
+        SqlDialect::Mysql => {
+            let outcomes = [
+                analyze_with_profile(sql, MYSQL_BACKSLASH_PROFILE),
+                analyze_with_profile(sql, MYSQL_NO_BACKSLASH_PROFILE),
+                analyze_with_profile(sql, MYSQL_ANSI_QUOTES_PROFILE),
+            ];
+            combine_profile_outcomes(&outcomes, true)
+        }
     }
 }
 
@@ -250,6 +227,18 @@ const MYSQL_NO_BACKSLASH_PROFILE: LexerProfile = LexerProfile {
     bracket_quotes: false,
 };
 
+const MYSQL_ANSI_QUOTES_PROFILE: LexerProfile = LexerProfile {
+    dash_comment_requires_space: true,
+    hash_comment: true,
+    nested_block_comments: false,
+    single_quote_backslash_escape: true,
+    double_quote_backslash_escape: false,
+    pg_escape_string: false,
+    pg_dollar_quotes: false,
+    backtick_quotes: true,
+    bracket_quotes: false,
+};
+
 const SQLITE_PROFILE: LexerProfile = LexerProfile {
     dash_comment_requires_space: false,
     hash_comment: false,
@@ -285,6 +274,7 @@ enum ProfileOutcome {
     Analyzed(SqlAnalysis),
     MultiStatement(BilingualError),
     HardCompileError(BilingualError),
+    Empty(BilingualError),
     UnclosedLiteral {
         err: BilingualError,
         partial_write: Option<SqlAnalysis>,
@@ -295,34 +285,33 @@ impl ProfileOutcome {
     fn into_result(self) -> Result<SqlAnalysis, BilingualError> {
         match self {
             Self::Analyzed(analysis) => Ok(analysis),
-            Self::MultiStatement(err) | Self::HardCompileError(err) => Err(err),
+            Self::MultiStatement(err) | Self::HardCompileError(err) | Self::Empty(err) => Err(err),
             Self::UnclosedLiteral { err, .. } => Err(err),
         }
     }
 }
 
-fn combine_mysql_outcomes(
-    backslash: ProfileOutcome,
-    no_backslash: ProfileOutcome,
+fn combine_profile_outcomes(
+    outcomes: &[ProfileOutcome],
+    allow_partial_unclosed_fallback: bool,
 ) -> Result<SqlAnalysis, BilingualError> {
-    let outcomes = [backslash, no_backslash];
-
-    // Priority 1: Multi-statement smuggling under either mode always fails closed.
-    for outcome in &outcomes {
+    // Priority 1: Multi-statement smuggling under any profile always fails closed.
+    for outcome in outcomes {
         if let ProfileOutcome::MultiStatement(err) = outcome {
             return Err(err.clone());
         }
     }
 
-    // Priority 2: Hard compile errors (e.g. executable conditional comments `/*!` / `/*M!`, empty SQL).
-    for outcome in &outcomes {
+    // Priority 2: Hard compile errors (`/*!` / `/*M!` executable conditional comments,
+    // unclosed block comments) always fail closed — even when another dialect saw `Write`.
+    for outcome in outcomes {
         if let ProfileOutcome::HardCompileError(err) = outcome {
             return Err(err.clone());
         }
     }
 
-    // Priority 3: Any confirmed or partial-token Write under either mode classifies as Write.
-    for outcome in &outcomes {
+    // Priority 3: Any confirmed or partial-token Write under any profile classifies as Write.
+    for outcome in outcomes {
         match outcome {
             ProfileOutcome::Analyzed(analysis) if analysis.kind == SqlStatementKind::Write => {
                 return Ok(analysis.clone());
@@ -337,18 +326,34 @@ fn combine_mysql_outcomes(
         }
     }
 
-    // Priority 4: If one mode parsed cleanly as ReadOnly while the other only hit a harmless
-    // unclosed quote (e.g. valid MySQL `'escaped \' quote'` under NO_BACKSLASH_ESCAPES), allow it.
-    for outcome in &outcomes {
+    // Priority 4 (strict cross-dialect mode): Any unclosed literal or empty statement fails closed
+    // so dialect-specific unterminated constructs (`$$...`, `` `... ``, `[...`) cannot slip past.
+    if !allow_partial_unclosed_fallback {
+        for outcome in outcomes {
+            match outcome {
+                ProfileOutcome::UnclosedLiteral { err, .. } | ProfileOutcome::Empty(err) => {
+                    return Err(err.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Priority 5: ReadOnly analysis (in MySQL multi-mode, a clean ReadOnly under one mode
+    // tolerates a harmless unclosed quote under another escape mode, e.g. `'escaped \' quote'`).
+    for outcome in outcomes {
         if let ProfileOutcome::Analyzed(analysis) = outcome {
             return Ok(analysis.clone());
         }
     }
 
-    // Priority 5: Both modes failed with unclosed literals/comments.
+    // Priority 6: All remaining profiles failed with unclosed literal or empty SQL.
     for outcome in outcomes {
-        if let ProfileOutcome::UnclosedLiteral { err, .. } = outcome {
-            return Err(err);
+        match outcome {
+            ProfileOutcome::UnclosedLiteral { err, .. } | ProfileOutcome::Empty(err) => {
+                return Err(err.clone());
+            }
+            _ => {}
         }
     }
 
@@ -494,7 +499,10 @@ fn is_read_only_redis_command(normalized_cmd: &str, args: &[String]) -> bool {
 }
 
 enum LexError {
-    Hard(BilingualError),
+    Hard {
+        err: BilingualError,
+        partial_tokens: Vec<SpannedToken>,
+    },
     Unclosed {
         err: BilingualError,
         partial_tokens: Vec<SpannedToken>,
@@ -508,9 +516,19 @@ fn analyze_with_profile(sql: &str, profile: LexerProfile) -> ProfileOutcome {
             Err(err) if err.code == "runner.sql_multi_statement_forbidden" => {
                 ProfileOutcome::MultiStatement(err)
             }
-            Err(err) => ProfileOutcome::HardCompileError(err),
+            Err(err) => ProfileOutcome::Empty(err),
         },
-        Err(LexError::Hard(err)) => ProfileOutcome::HardCompileError(err),
+        Err(LexError::Hard {
+            err,
+            partial_tokens,
+        }) => {
+            if let Err(multi_err) = extract_single_statement(&partial_tokens) {
+                if multi_err.code == "runner.sql_multi_statement_forbidden" {
+                    return ProfileOutcome::MultiStatement(multi_err);
+                }
+            }
+            ProfileOutcome::HardCompileError(err)
+        }
         Err(LexError::Unclosed {
             err,
             partial_tokens,
@@ -562,7 +580,7 @@ fn tokenize_sql(sql: &str, profile: LexerProfile) -> Result<Vec<SpannedToken>, L
             };
             if starts_comment {
                 idx += 2;
-                while idx < len && bytes[idx] != b'\n' {
+                while idx < len && !matches!(bytes[idx], b'\n' | b'\r') {
                     idx += 1;
                 }
                 continue;
@@ -572,7 +590,7 @@ fn tokenize_sql(sql: &str, profile: LexerProfile) -> Result<Vec<SpannedToken>, L
         // MySQL single-line `#` comment.
         if profile.hash_comment && byte == b'#' {
             idx += 1;
-            while idx < len && bytes[idx] != b'\n' {
+            while idx < len && !matches!(bytes[idx], b'\n' | b'\r') {
                 idx += 1;
             }
             continue;
@@ -585,10 +603,13 @@ fn tokenize_sql(sql: &str, profile: LexerProfile) -> Result<Vec<SpannedToken>, L
                 && matches!(bytes[idx + 2], b'M' | b'm')
                 && bytes[idx + 3] == b'!';
             if is_mysql_exec || is_mariadb_exec {
-                return Err(LexError::Hard(error::sql_compile_failed(
-                    "出于安全限制，不支持 MySQL/MariaDB 可执行条件注释 `/*! ... */` 或 `/*M! ... */`",
-                    "MySQL/MariaDB executable conditional comments `/*! ... */` or `/*M! ... */` are forbidden for safety",
-                )));
+                return Err(LexError::Hard {
+                    err: error::sql_compile_failed(
+                        "出于安全限制，不支持 MySQL/MariaDB 可执行条件注释 `/*! ... */` 或 `/*M! ... */`",
+                        "MySQL/MariaDB executable conditional comments `/*! ... */` or `/*M! ... */` are forbidden for safety",
+                    ),
+                    partial_tokens: tokens,
+                });
             }
             idx += 2;
             let mut depth = 1usize;
@@ -608,7 +629,7 @@ fn tokenize_sql(sql: &str, profile: LexerProfile) -> Result<Vec<SpannedToken>, L
                 }
             }
             if depth > 0 {
-                return Err(LexError::Unclosed {
+                return Err(LexError::Hard {
                     err: error::sql_compile_failed(
                         "存在未闭合的 SQL 块注释 `/* ... */`",
                         "unclosed SQL block comment `/* ... */`",
@@ -1298,6 +1319,13 @@ mod tests {
             ),
             // 6. MySQL `--` without trailing whitespace is not a comment
             ("SELECT 1--1 INTO OUTFILE '/tmp/pwn'", SqlDialect::Mysql),
+            // 7. MySQL ANSI_QUOTES (`single=true, double=false`) `\"` closes `"..."`
+            (
+                "SELECT 'a\\'x' AS \"\\\" INTO OUTFILE '/tmp/pwn' -- ' \"",
+                SqlDialect::Mysql,
+            ),
+            // 8. Bare CR `\r` terminates `--` line comment in PostgreSQL
+            ("SELECT 1 -- c\rINTO backup FROM users", SqlDialect::Postgres),
         ];
 
         for (sql, target_dialect) in write_bypasses {
@@ -1381,6 +1409,30 @@ mod tests {
             analyze_sql_statement_for_dialect("SELECT [unclosed", SqlDialect::Sqlite)
                 .expect_err("sqlite unclosed bracket must fail");
         assert_bilingual_code(&sqlite_bracket, "runner.sql_compile_failed");
+    }
+
+    #[test]
+    fn sql_blocks_conditional_comment_smuggling_even_when_write_enabled() {
+        let smuggling_payloads = [
+            "UPDATE users SET a = 1--1 /*!50000 ; DROP TABLE users */",
+            "UPDATE users SET a = 1--1 /*M!50000 ; DROP TABLE users */",
+            "UPDATE users SET a = 1 /* /* */ /*!50000 ; DROP TABLE users */ -- */",
+            "UPDATE users SET x = $a$ /*!50000 ; DROP TABLE users */ $a$",
+        ];
+
+        for sql in smuggling_payloads {
+            for is_write in [false, true] {
+                let err = validate_sql_access(sql, is_write).expect_err(&format!(
+                    "cross-dialect must reject conditional comment smuggling `{sql}` (is_write={is_write})"
+                ));
+                assert_bilingual_code(&err, "runner.sql_compile_failed");
+            }
+        }
+
+        // Valid CRLF line comment still parses cleanly as ReadOnly.
+        let crlf_ok = validate_sql_access("SELECT 1 -- comment\r\nFROM users", false)
+            .expect("CRLF line comment should be valid read-only SQL");
+        assert_eq!(crlf_ok.kind, SqlStatementKind::ReadOnly);
     }
 
     #[test]
