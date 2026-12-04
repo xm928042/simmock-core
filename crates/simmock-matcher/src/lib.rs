@@ -5,11 +5,18 @@ use serde::{Deserialize, Serialize};
 use simmock_template::BilingualError;
 
 pub mod error;
+pub mod jsonpath;
+pub mod predicate;
 pub mod route;
 
 pub use error::{
     compile_linear_regex, invalid_jsonpath, invalid_regex, invalid_route, template_eval_failed,
     REGEX_SIZE_LIMIT,
+};
+pub use jsonpath::{eval_jsonpath, JsonPathResult};
+pub use predicate::{
+    evaluate_operator, evaluate_rule, lookup_case_insensitive, match_stub, MatchRequest,
+    PredicateRule, RuleEvalResult, StubCandidate, StubMatchResult,
 };
 pub use route::{match_route, CompiledRoutes, RouteCandidate, RouteMatchResult, RouteRequest};
 
