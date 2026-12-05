@@ -1,6 +1,7 @@
 //! High-QPS load-testing engine, keep-alive HTTP/1.1 VU pool, HDR histogram aggregation,
 //! SLA evaluation, [`LocalLoadWorker`], and [`LoadController`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Cursor;
@@ -17,7 +18,7 @@ use hdrhistogram::serialization::{
 };
 use hdrhistogram::Histogram;
 use http::header::{HeaderName, HeaderValue};
-use http::{Method, Request};
+use http::{HeaderMap, Method, Request, Version};
 use http_body::Body as HttpBody;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1::SendRequest;
@@ -42,7 +43,7 @@ use crate::assertion::{evaluate_assertions, evaluate_extract_rules, StepResponse
 use crate::dataset::{CsvDataset, DatasetPartition};
 use crate::error;
 use crate::http_client::{
-    collect_headers, default_rustls_client_config, DEFAULT_HTTP_TIMEOUT_MS,
+    collect_headers, default_rustls_client_config, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS,
     DEFAULT_MAX_RESPONSE_BYTES,
 };
 use crate::scenario::{
@@ -65,6 +66,8 @@ const VU_FLUSH_BATCH_REQUESTS: u64 = 256;
 const VU_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_STORED_SLICE_ERRORS: usize = 32;
 const SLA_EQ_EPSILON: f64 = 1e-9;
+const MAX_KEEP_ALIVE_POOL_ENTRIES: usize = 64;
+const MAX_PENDING_STOPS: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // 1. HDR Histogram Helpers
@@ -469,26 +472,9 @@ impl KeepAliveHttpClient {
                 ),
             )
         })?;
-        let scheme = parsed_url.scheme();
-        if !matches!(scheme, "http" | "https") {
-            return Err(error::invalid_url(
-                format!("Keep-Alive 压测仅支持 http/https，收到 `{scheme}`"),
-                format!(
-                    "keep-alive client only supports http/https schemes, got `{}`",
-                    error::sanitize_ascii(scheme)
-                ),
-            ));
-        }
-
-        let host_str = parsed_url.host_str().ok_or_else(|| {
-            error::invalid_url("目标 URL 缺少主机名", "target URL is missing a host")
-        })?;
-        let port = parsed_url.port_or_known_default().ok_or_else(|| {
-            error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
-        })?;
 
         let method_upper = method.trim().to_ascii_uppercase();
-        let parsed_method = Method::from_bytes(method_upper.as_bytes()).map_err(|err| {
+        let mut current_method = Method::from_bytes(method_upper.as_bytes()).map_err(|err| {
             let detail = err.to_string();
             error::protocol_error(
                 format!("无效的 HTTP 方法 `{method}`：{detail}"),
@@ -499,94 +485,219 @@ impl KeepAliveHttpClient {
                 ),
             )
         })?;
+        let mut current_url = parsed_url;
+        let mut current_headers: Cow<'_, BTreeMap<String, String>> = Cow::Borrowed(headers);
+        let mut current_body: Option<Cow<'_, [u8]>> = body.map(Cow::Borrowed);
+        let mut redirects_followed: usize = 0;
+        let mut total_bytes_sent: u64 = 0;
+        let mut total_bytes_received: u64 = 0;
 
-        let conn_key = (scheme.to_owned(), host_str.to_ascii_lowercase(), port);
+        loop {
+            let cur_scheme = current_url.scheme();
+            if !matches!(cur_scheme, "http" | "https") {
+                return Err(error::invalid_url(
+                    format!("Keep-Alive 压测仅支持 http/https，收到 `{cur_scheme}`"),
+                    format!(
+                        "keep-alive client only supports http/https schemes, got `{}`",
+                        error::sanitize_ascii(cur_scheme)
+                    ),
+                ));
+            }
+            let cur_host = current_url.host_str().ok_or_else(|| {
+                error::invalid_url("目标 URL 缺少主机名", "target URL is missing a host")
+            })?;
+            let cur_port = current_url.port_or_known_default().ok_or_else(|| {
+                error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
+            })?;
 
-        // Try reusing an existing connection at most once; if it was reset/closed by peer, reconnect cleanly.
-        let mut attempt = 0u8;
-        let (sender, response, bytes_sent) = loop {
-            let (mut sender, reused) = match self.connections.remove(&conn_key) {
-                Some(mut existing) if !existing.is_closed() => {
-                    if existing.ready().await.is_ok() {
-                        (existing, true)
-                    } else {
-                        let fresh = self.dial_http1(&parsed_url, host_str, port).await?;
+            // Re-check OutboundPolicy on every redirect hop BEFORE reusing or dialing a socket.
+            if redirects_followed > 0 {
+                let hop_ctx = OutboundContext {
+                    caller: Some(self.caller),
+                    local_mock_port: self.local_mock_port,
+                    hop_count: redirects_followed as u32,
+                };
+                self.outbound_policy
+                    .check_url(&current_url, &hop_ctx)
+                    .await
+                    .map_err(|blocked| blocked.error)?;
+            }
+
+            let conn_key = (
+                cur_scheme.to_owned(),
+                cur_host.to_ascii_lowercase(),
+                cur_port,
+            );
+            let req_requests_close = request_headers_request_close(current_headers.as_ref());
+
+            // Try reusing an existing connection at most once; if it was reset/closed by peer, reconnect cleanly.
+            let mut attempt = 0u8;
+            let (sender, response, hop_bytes_sent) = loop {
+                let (mut sender, reused) = match self.connections.remove(&conn_key) {
+                    Some(mut existing) if !existing.is_closed() => {
+                        if existing.ready().await.is_ok() {
+                            (existing, true)
+                        } else {
+                            let fresh = self
+                                .dial_http1(&current_url, cur_host, cur_port, redirects_followed as u32)
+                                .await?;
+                            (fresh, false)
+                        }
+                    }
+                    _ => {
+                        let fresh = self
+                            .dial_http1(&current_url, cur_host, cur_port, redirects_followed as u32)
+                            .await?;
                         (fresh, false)
                     }
-                }
-                _ => {
-                    let fresh = self.dial_http1(&parsed_url, host_str, port).await?;
-                    (fresh, false)
+                };
+
+                let (hyper_req, approx_sent) = build_keep_alive_request(
+                    &current_method,
+                    &current_url,
+                    current_headers.as_ref(),
+                    current_body.as_deref(),
+                )?;
+
+                match sender.send_request(hyper_req).await {
+                    Ok(resp) => break (sender, resp, approx_sent),
+                    Err(_err) if reused && attempt == 0 => {
+                        attempt = 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        let detail = err.to_string();
+                        return Err(error::protocol_error(
+                            format!("HTTP/1.1 Keep-Alive 请求发送失败：{detail}"),
+                            format!(
+                                "HTTP/1.1 keep-alive request failed: {}",
+                                error::sanitize_ascii(&detail)
+                            ),
+                        ));
+                    }
                 }
             };
+            total_bytes_sent = total_bytes_sent.saturating_add(hop_bytes_sent);
 
-            let (hyper_req, approx_sent) =
-                build_keep_alive_request(&parsed_method, &parsed_url, headers, body)?;
+            let status = response.status().as_u16();
+            let resp_version = response.version();
+            let resp_requests_close =
+                header_map_has_connection_token(response.headers(), "close");
+            let resp_requests_keep_alive =
+                header_map_has_connection_token(response.headers(), "keep-alive");
+            let version_allows_reuse =
+                resp_version != Version::HTTP_10 || resp_requests_keep_alive;
 
-            match sender.send_request(hyper_req).await {
-                Ok(resp) => break (sender, resp, approx_sent),
-                Err(_err) if reused && attempt == 0 => {
-                    attempt = 1;
-                    continue;
-                }
-                Err(err) => {
-                    let detail = err.to_string();
+            let redirect_location = if is_redirect_status(status) {
+                response
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+
+            let retain_body = redirect_location.is_none() && collect_view_payload;
+            let resp_headers = if redirect_location.is_none() && collect_view_payload {
+                collect_headers(response.headers())
+            } else {
+                BTreeMap::new()
+            };
+
+            let (body_bytes, hop_bytes_received) =
+                read_bounded_body(response.into_body(), self.max_response_bytes, retain_body)
+                    .await?;
+            total_bytes_received = total_bytes_received.saturating_add(hop_bytes_received);
+
+            let can_reuse =
+                !req_requests_close && !resp_requests_close && version_allows_reuse && !sender.is_closed();
+            if can_reuse {
+                self.insert_pooled_connection(conn_key, sender);
+            }
+
+            if let Some(location) = redirect_location {
+                if redirects_followed >= DEFAULT_MAX_REDIRECTS {
                     return Err(error::protocol_error(
-                        format!("HTTP/1.1 Keep-Alive 请求发送失败：{detail}"),
-                        format!(
-                            "HTTP/1.1 keep-alive request failed: {}",
-                            error::sanitize_ascii(&detail)
-                        ),
+                        format!("HTTP 重定向次数超出上限 ({DEFAULT_MAX_REDIRECTS})"),
+                        format!("HTTP redirect limit ({DEFAULT_MAX_REDIRECTS}) exceeded"),
                     ));
                 }
+                let next_url = current_url.join(location.trim()).map_err(|err| {
+                    let detail = err.to_string();
+                    error::invalid_url(
+                        format!("无法解析重定向 Location `{location}`：{detail}"),
+                        format!(
+                            "failed to resolve redirect Location `{}`: {}",
+                            error::sanitize_ascii(&location),
+                            error::sanitize_ascii(&detail)
+                        ),
+                    )
+                })?;
+
+                if !same_origin(&current_url, &next_url) {
+                    strip_sensitive_headers_on_origin_change(current_headers.to_mut());
+                }
+                if matches!(status, 301..=303)
+                    && current_method != Method::GET
+                    && current_method != Method::HEAD
+                {
+                    current_method = Method::GET;
+                    current_body = None;
+                    strip_body_headers(current_headers.to_mut());
+                }
+
+                current_url = next_url;
+                redirects_followed += 1;
+                continue;
             }
-        };
 
-        let status = response.status().as_u16();
-        let server_requests_close = response
-            .headers()
-            .get(http::header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+            let latency_us = started
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
 
-        let resp_headers = if collect_view_payload {
-            collect_headers(response.headers())
-        } else {
-            BTreeMap::new()
-        };
+            let body_text = if collect_view_payload {
+                String::from_utf8_lossy(&body_bytes).into_owned()
+            } else {
+                String::new()
+            };
 
-        let (body_bytes, bytes_received) =
-            read_bounded_body(response.into_body(), self.max_response_bytes, collect_view_payload)
-                .await?;
-
-        if !server_requests_close && !sender.is_closed() {
-            self.connections.insert(conn_key, sender);
+            return Ok(KeepAliveHttpResponse {
+                view: StepResponseView {
+                    status_code: Some(status),
+                    grpc_status: None,
+                    latency_ms: latency_us as f64 / 1000.0,
+                    headers: resp_headers,
+                    body_text,
+                    body_json: None,
+                },
+                bytes_sent: total_bytes_sent,
+                bytes_received: total_bytes_received,
+                latency_us,
+            });
         }
+    }
 
-        let latency_us = started
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u64::MAX)) as u64;
-
-        let body_text = if collect_view_payload {
-            String::from_utf8_lossy(&body_bytes).into_owned()
-        } else {
-            String::new()
-        };
-
-        Ok(KeepAliveHttpResponse {
-            view: StepResponseView {
-                status_code: Some(status),
-                grpc_status: None,
-                latency_ms: latency_us as f64 / 1000.0,
-                headers: resp_headers,
-                body_text,
-                body_json: None,
-            },
-            bytes_sent,
-            bytes_received,
-            latency_us,
-        })
+    fn insert_pooled_connection(
+        &mut self,
+        conn_key: (String, String, u16),
+        sender: SendRequest<Full<Bytes>>,
+    ) {
+        if !self.connections.contains_key(&conn_key)
+            && self.connections.len() >= MAX_KEEP_ALIVE_POOL_ENTRIES
+        {
+            let evict_key = self
+                .connections
+                .iter()
+                .find(|(_, s)| s.is_closed())
+                .map(|(k, _)| k.clone())
+                .or_else(|| self.connections.keys().next().cloned());
+            if let Some(key) = evict_key {
+                self.connections.remove(&key);
+            }
+        }
+        self.connections.insert(conn_key, sender);
     }
 
     async fn dial_http1(
@@ -594,11 +705,12 @@ impl KeepAliveHttpClient {
         url: &Url,
         host_str: &str,
         port: u16,
+        hop_count: u32,
     ) -> Result<SendRequest<Full<Bytes>>, BilingualError> {
         let ctx = OutboundContext {
             caller: Some(self.caller),
             local_mock_port: self.local_mock_port,
-            hop_count: 0,
+            hop_count,
         };
         self.outbound_policy
             .check_url(url, &ctx)
@@ -706,6 +818,50 @@ impl KeepAliveHttpClient {
             Ok(sender)
         }
     }
+}
+
+fn header_map_has_connection_token(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+fn request_headers_request_close(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case("close"))
+}
+
+const fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn strip_sensitive_headers_on_origin_change(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|k, _| {
+        !k.eq_ignore_ascii_case("authorization")
+            && !k.eq_ignore_ascii_case("cookie")
+            && !k.eq_ignore_ascii_case("proxy-authorization")
+            && !k.eq_ignore_ascii_case("host")
+    });
+}
+
+fn strip_body_headers(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|k, _| {
+        !k.eq_ignore_ascii_case("content-length")
+            && !k.eq_ignore_ascii_case("content-type")
+            && !k.eq_ignore_ascii_case("transfer-encoding")
+    });
 }
 
 fn unbracket_host(host: &str) -> &str {
@@ -1028,10 +1184,16 @@ impl LocalLoadWorkerConfig {
     }
 }
 
+#[derive(Default)]
+struct SliceRegistry {
+    active: HashMap<String, watch::Sender<bool>>,
+    pending_stops: HashSet<String>,
+}
+
 /// In-process [`LoadWorker`] executing [`WorkSlice`] assignments with Keep-Alive VUs and HDR metrics.
 pub struct LocalLoadWorker {
     config: LocalLoadWorkerConfig,
-    active_slices: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    slice_registry: Arc<Mutex<SliceRegistry>>,
     slice_error_breakdowns: Arc<Mutex<HashMap<String, BTreeMap<String, u64>>>>,
 }
 
@@ -1049,7 +1211,7 @@ impl LocalLoadWorker {
     pub fn new(config: LocalLoadWorkerConfig) -> Self {
         Self {
             config,
-            active_slices: Arc::new(Mutex::new(HashMap::new())),
+            slice_registry: Arc::new(Mutex::new(SliceRegistry::default())),
             slice_error_breakdowns: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1234,14 +1396,14 @@ enum CompiledMainStep {
 }
 
 struct ActiveSliceGuard {
-    active_slices: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    slice_registry: Arc<Mutex<SliceRegistry>>,
     slice_id: String,
 }
 
 impl Drop for ActiveSliceGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.active_slices.lock() {
-            map.remove(&self.slice_id);
+        if let Ok(mut reg) = self.slice_registry.lock() {
+            reg.active.remove(&self.slice_id);
         }
     }
 }
@@ -1330,10 +1492,11 @@ impl LoadWorker for LocalLoadWorker {
             ));
         }
 
+        let worker_divisor = f64::from(slice.total_workers.max(1));
         let constant_rps = if plan.profile.mode == LoadProfileMode::ConstantRps {
             let rps = slice
                 .target_rps
-                .or_else(|| plan.profile.target_rps.map(|v| v as f64))
+                .or_else(|| plan.profile.target_rps.map(|v| (v as f64) / worker_divisor))
                 .unwrap_or(0.0);
             if !rps.is_finite() || rps <= 0.0 {
                 return Err(error::load_config_invalid(
@@ -1356,18 +1519,58 @@ impl LoadWorker for LocalLoadWorker {
             partition,
         )?);
 
-        // 3. Register cancellation channel for stop_slice / SLA abort / deadline.
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        {
-            let mut active = self.active_slices.lock().map_err(|_| {
+        // 3. Register cancellation channel (reject duplicate active slice, honor pre-registered stop_slice).
+        let (cancel_tx, cancel_rx, pre_stopped) = {
+            let mut reg = self.slice_registry.lock().map_err(|_| {
                 error::load_aborted("内部切片注册锁异常", "internal slice registry lock poisoned")
             })?;
-            active.insert(slice.slice_id.clone(), cancel_tx.clone());
-        }
+            if reg.active.contains_key(&slice.slice_id) {
+                return Err(error::load_config_invalid(
+                    format!("压测分片 `{}` 已在运行中，禁止重复启动", slice.slice_id),
+                    format!(
+                        "load slice `{}` is already active",
+                        error::sanitize_ascii(&slice.slice_id)
+                    ),
+                ));
+            }
+            let pre_stopped = reg.pending_stops.remove(&slice.slice_id);
+            let (tx, rx) = watch::channel(pre_stopped);
+            reg.active.insert(slice.slice_id.clone(), tx.clone());
+            (tx, rx, pre_stopped)
+        };
         let _active_guard = ActiveSliceGuard {
-            active_slices: Arc::clone(&self.active_slices),
+            slice_registry: Arc::clone(&self.slice_registry),
             slice_id: slice.slice_id.clone(),
         };
+
+        if pre_stopped {
+            let empty_hist = new_latency_histogram();
+            let hist_b64 = encode_hdr_histogram_b64(&empty_hist)?;
+            if let Ok(mut map) = self.slice_error_breakdowns.lock() {
+                if map.len() >= 64 {
+                    map.clear();
+                }
+                map.insert(slice.slice_id.clone(), BTreeMap::new());
+            }
+            return Ok(FinalWorkerReport {
+                slice_id: slice.slice_id,
+                worker_index: slice.worker_index,
+                duration_ms: 0,
+                requests_total: 0,
+                requests_failed: 0,
+                error_rate: 0.0,
+                p50_ms: 0.0,
+                p90_ms: 0.0,
+                p95_ms: 0.0,
+                p99_ms: 0.0,
+                p99_9_ms: 0.0,
+                histogram_snapshot_b64: hist_b64,
+                errors: vec![error::load_aborted(
+                    "压测分片在启动前已被取消",
+                    "load slice stopped before execution started",
+                )],
+            });
+        }
 
         // 4. Build shared ScenarioExecutor (enforcing max_bank_connections <= 32) and initialize vars.
         let clamped_conns = clamp_pool_max_connections(self.config.max_bank_connections);
@@ -1454,6 +1657,17 @@ impl LoadWorker for LocalLoadWorker {
 
         let active_vu_limit = Arc::new(AtomicU32::new(initial_vu_limit));
         let (vu_limit_tx, vu_limit_rx) = watch::channel(initial_vu_limit);
+        let initial_rate_limited = matches!(plan.profile.mode, LoadProfileMode::ConstantRps)
+            || (matches!(
+                plan.profile.mode,
+                LoadProfileMode::Ramping | LoadProfileMode::Spike
+            ) && plan
+                .profile
+                .stages
+                .first()
+                .is_some_and(|s| s.target_rps.is_some()));
+        let rate_limited = Arc::new(AtomicBool::new(initial_rate_limited));
+        let (rate_limited_tx, rate_limited_rx) = watch::channel(initial_rate_limited);
         let arrival_sem = if uses_rate_pacer {
             Some(Arc::new(Semaphore::new(0)))
         } else {
@@ -1468,6 +1682,7 @@ impl LoadWorker for LocalLoadWorker {
             plan.profile.mode,
             plan.profile.stages.clone(),
             constant_rps,
+            worker_divisor,
             max_vus,
             duration_sec,
             slice_started,
@@ -1476,6 +1691,8 @@ impl LoadWorker for LocalLoadWorker {
             done_rx.clone(),
             Arc::clone(&active_vu_limit),
             vu_limit_tx,
+            Arc::clone(&rate_limited),
+            rate_limited_tx,
             arrival_sem.clone(),
         );
 
@@ -1511,6 +1728,8 @@ impl LoadWorker for LocalLoadWorker {
                 deadline,
                 cancel_rx: cancel_rx.clone(),
                 vu_limit_rx: vu_limit_rx.clone(),
+                rate_limited: Arc::clone(&rate_limited),
+                rate_limited_rx: rate_limited_rx.clone(),
                 arrival_sem: arrival_sem.clone(),
             };
             vu_handles.push(tokio::spawn(run_vu_loop(vu_ctx)));
@@ -1619,9 +1838,14 @@ impl LoadWorker for LocalLoadWorker {
     }
 
     async fn stop_slice(&self, slice_id: &str) -> Result<(), BilingualError> {
-        if let Ok(map) = self.active_slices.lock() {
-            if let Some(cancel_tx) = map.get(slice_id) {
+        if let Ok(mut reg) = self.slice_registry.lock() {
+            if let Some(cancel_tx) = reg.active.get(slice_id) {
                 let _ = cancel_tx.send(true);
+            } else {
+                if reg.pending_stops.len() >= MAX_PENDING_STOPS {
+                    reg.pending_stops.clear();
+                }
+                reg.pending_stops.insert(slice_id.to_owned());
             }
         }
         Ok(())
@@ -1643,6 +1867,8 @@ struct VuTaskContext {
     deadline: Instant,
     cancel_rx: watch::Receiver<bool>,
     vu_limit_rx: watch::Receiver<u32>,
+    rate_limited: Arc<AtomicBool>,
+    rate_limited_rx: watch::Receiver<bool>,
     arrival_sem: Option<Arc<Semaphore>>,
 }
 
@@ -1684,8 +1910,17 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
         }
 
         // Open-loop arrival pacing (ConstantRps / rate-driven Ramping & Spike).
+        // Bypass semaphore cleanly when current stage has `target_rps: None` (unthrottled VU stage).
         if let Some(sem) = &ctx.arrival_sem {
-            if !acquire_arrival_permit(sem, &mut ctx.cancel_rx, ctx.deadline).await {
+            if ctx.rate_limited.load(Ordering::Acquire)
+                && !acquire_arrival_permit(
+                    sem,
+                    &mut ctx.cancel_rx,
+                    &mut ctx.rate_limited_rx,
+                    ctx.deadline,
+                )
+                .await
+            {
                 break;
             }
         }
@@ -1743,6 +1978,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                     has_status_assertion,
                 } => {
                     let needs_payload = !extract.is_empty() || !assertions.is_empty();
+                    let req_started = Instant::now();
                     let req_fut = http_client.execute_fast_telemetry(
                         method,
                         url,
@@ -1755,8 +1991,13 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                     let Some(http_res) = res else {
                         break;
                     };
-                    handle_fast_http_result(
+                    let elapsed_us = req_started
+                        .elapsed()
+                        .as_micros()
+                        .min(u128::from(u64::MAX)) as u64;
+                    if !handle_fast_http_result(
                         http_res,
+                        elapsed_us,
                         extract,
                         assertions,
                         *has_status_assertion,
@@ -1765,7 +2006,9 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                         &mut template_engine,
                         &ctx.secret_values,
                         &mut local_metrics,
-                    );
+                    ) {
+                        break;
+                    }
                 }
                 CompiledMainStep::FastHttpTemplated {
                     method,
@@ -1777,6 +2020,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                     assertions,
                     has_status_assertion,
                 } => {
+                    let step_started = Instant::now();
                     let tmpl_ctx = build_template_context(&vu_vars, &extra_namespaces);
                     let rendered_url_and_payload = render_fast_http_request(
                         raw_path,
@@ -1791,6 +2035,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                     match rendered_url_and_payload {
                         Ok(rendered) => {
                             let needs_payload = !extract.is_empty() || !assertions.is_empty();
+                            let req_started = Instant::now();
                             let req_fut = http_client.execute_fast_telemetry(
                                 method,
                                 &rendered.url,
@@ -1805,8 +2050,13 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                             let Some(http_res) = res else {
                                 break;
                             };
-                            handle_fast_http_result(
+                            let elapsed_us = req_started
+                                .elapsed()
+                                .as_micros()
+                                .min(u128::from(u64::MAX)) as u64;
+                            if !handle_fast_http_result(
                                 http_res,
+                                elapsed_us,
                                 extract,
                                 assertions,
                                 *has_status_assertion,
@@ -1815,13 +2065,19 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                                 &mut template_engine,
                                 &ctx.secret_values,
                                 &mut local_metrics,
-                            );
+                            ) {
+                                break;
+                            }
                         }
                         Err(err) => {
+                            let elapsed_us = step_started
+                                .elapsed()
+                                .as_micros()
+                                .min(u128::from(u64::MAX)) as u64;
                             let scrubbed = scrub_error_with_secrets(err, &ctx.secret_values);
                             let cat = classify_error_code(&scrubbed.code);
                             local_metrics.record_request(
-                                HISTOGRAM_MIN_US,
+                                elapsed_us,
                                 0,
                                 0,
                                 Some(&cat),
@@ -1836,18 +2092,27 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                     records_request,
                     has_status_assertion,
                 } => {
-                    let outcomes = ctx
-                        .executor
-                        .run_phase(
-                            ScenarioPhase::Main,
-                            std::slice::from_ref(spec),
-                            &mut vu_vars,
-                            &extra_namespaces,
-                            true,
-                        )
-                        .await;
+                    let phase_fut = ctx.executor.run_phase(
+                        ScenarioPhase::Main,
+                        std::slice::from_ref(spec),
+                        &mut vu_vars,
+                        &extra_namespaces,
+                        true,
+                    );
+                    let Some(outcomes) =
+                        race_cancel_or_deadline(phase_fut, &mut ctx.cancel_rx, ctx.deadline).await
+                    else {
+                        break;
+                    };
                     if let Some(outcome) = outcomes.into_iter().next() {
                         if *records_request {
+                            if outcome
+                                .error
+                                .as_ref()
+                                .is_some_and(|e| e.code == "runner.load_aborted")
+                            {
+                                break;
+                            }
                             let latency_us = (outcome.duration_ms.max(0.0) * 1000.0) as u64;
                             let failure_cat = classify_step_outcome_failure(
                                 &outcome,
@@ -1868,9 +2133,10 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                                 if err.code == "runner.load_aborted" {
                                     break;
                                 }
+                                let latency_us = (outcome.duration_ms.max(0.0) * 1000.0) as u64;
                                 let cat = classify_error_code(&err.code);
                                 local_metrics.record_request(
-                                    HISTOGRAM_MIN_US,
+                                    latency_us,
                                     0,
                                     0,
                                     Some(&cat),
@@ -1893,6 +2159,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
 #[allow(clippy::too_many_arguments)]
 fn handle_fast_http_result(
     http_res: Result<KeepAliveHttpResponse, BilingualError>,
+    elapsed_us: u64,
     extract: &[simmock_protocol::ExtractRuleSpec],
     assertions: &[simmock_protocol::AssertionSpec],
     has_status_assertion: bool,
@@ -1901,7 +2168,7 @@ fn handle_fast_http_result(
     template_engine: &mut TemplateEngine,
     secret_values: &[String],
     local_metrics: &mut VuLocalMetrics,
-) {
+) -> bool {
     match http_res {
         Ok(resp) => {
             if !extract.is_empty() {
@@ -1921,7 +2188,7 @@ fn handle_fast_http_result(
                             Some(&cat),
                             Some(scrubbed),
                         );
-                        return;
+                        return false;
                     }
                 }
             }
@@ -1943,7 +2210,7 @@ fn handle_fast_http_result(
                                 Some(cat),
                                 None,
                             );
-                            return;
+                            return false;
                         }
                     }
                     Err(err) => {
@@ -1956,7 +2223,7 @@ fn handle_fast_http_result(
                             Some(&cat),
                             Some(scrubbed),
                         );
-                        return;
+                        return false;
                     }
                 }
             }
@@ -1974,11 +2241,13 @@ fn handle_fast_http_result(
                 status_failure,
                 None,
             );
+            status_failure.is_none()
         }
         Err(err) => {
             let scrubbed = scrub_error_with_secrets(err, secret_values);
             let cat = classify_error_code(&scrubbed.code);
-            local_metrics.record_request(HISTOGRAM_MIN_US, 0, 0, Some(&cat), Some(scrubbed));
+            local_metrics.record_request(elapsed_us, 0, 0, Some(&cat), Some(scrubbed));
+            false
         }
     }
 }
@@ -2020,21 +2289,21 @@ async fn wait_until_vu_active(
 async fn acquire_arrival_permit(
     sem: &Semaphore,
     cancel_rx: &mut watch::Receiver<bool>,
+    rate_limited_rx: &mut watch::Receiver<bool>,
     deadline: Instant,
 ) -> bool {
     let sleep_dur = deadline.saturating_duration_since(Instant::now());
     if sleep_dur.is_zero() || *cancel_rx.borrow() {
         return false;
     }
+    if !*rate_limited_rx.borrow() {
+        return true;
+    }
     tokio::select! {
         biased;
-        res = cancel_rx.changed() => {
-            if res.is_err() || *cancel_rx.borrow() {
-                return false;
-            }
-            false
-        }
+        () = wait_flag_true(cancel_rx) => false,
         () = tokio::time::sleep(sleep_dur) => false,
+        () = wait_flag_false(rate_limited_rx) => true,
         permit = sem.acquire() => {
             match permit {
                 Ok(p) => {
@@ -2043,6 +2312,17 @@ async fn acquire_arrival_permit(
                 }
                 Err(_) => false,
             }
+        }
+    }
+}
+
+async fn wait_flag_false(rx: &mut watch::Receiver<bool>) {
+    if !*rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if !*rx.borrow() {
+            return;
         }
     }
 }
@@ -2083,6 +2363,7 @@ fn spawn_profile_scheduler(
     mode: LoadProfileMode,
     stages: Vec<LoadStageSpec>,
     constant_rps: Option<f64>,
+    worker_divisor: f64,
     max_vus: u32,
     duration_sec: u64,
     started: Instant,
@@ -2091,6 +2372,8 @@ fn spawn_profile_scheduler(
     mut done_rx: watch::Receiver<bool>,
     active_vu_limit: Arc<AtomicU32>,
     vu_limit_tx: watch::Sender<u32>,
+    rate_limited: Arc<AtomicBool>,
+    rate_limited_tx: watch::Sender<bool>,
     arrival_sem: Option<Arc<Semaphore>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -2164,7 +2447,8 @@ fn spawn_profile_scheduler(
                 let mut last_tick = started;
                 let mut last_rps = 0.0_f64;
                 let mut arrival_acc = 0.0_f64;
-                let mut seeded_initial = false;
+                let mut prev_stage_rate_limited = rate_limited.load(Ordering::Acquire);
+                let mut seeded_stage = false;
 
                 loop {
                     tokio::select! {
@@ -2180,8 +2464,13 @@ fn spawn_profile_scheduler(
                             let dt = now.duration_since(last_tick).as_secs_f64().max(0.0);
                             last_tick = now;
 
-                            let (stage_vus, stage_rps) =
-                                evaluate_stage_targets(&stages, elapsed, max_vus, is_ramping);
+                            let (stage_vus, stage_rps) = evaluate_stage_targets(
+                                &stages,
+                                elapsed,
+                                max_vus,
+                                worker_divisor,
+                                is_ramping,
+                            );
 
                             if active_vu_limit.load(Ordering::Relaxed) != stage_vus {
                                 active_vu_limit.store(stage_vus, Ordering::Relaxed);
@@ -2191,9 +2480,25 @@ fn spawn_profile_scheduler(
                             if let Some(sem) = &arrival_sem {
                                 match stage_rps {
                                     Some(current_rps) => {
-                                        if !seeded_initial && current_rps > 0.0 {
+                                        if !prev_stage_rate_limited {
+                                            // Drain any stale permits left over before enabling rate limiting.
+                                            let stale = sem.available_permits();
+                                            if stale > 0 {
+                                                let drain = u32::try_from(stale).unwrap_or(u32::MAX);
+                                                if let Ok(p) = sem.try_acquire_many(drain) {
+                                                    p.forget();
+                                                }
+                                            }
+                                            arrival_acc = 0.0;
+                                            last_rps = current_rps;
+                                            seeded_stage = false;
+                                            prev_stage_rate_limited = true;
+                                            rate_limited.store(true, Ordering::Release);
+                                            let _ = rate_limited_tx.send(true);
+                                        }
+                                        if !seeded_stage && current_rps > 0.0 {
                                             sem.add_permits(1);
-                                            seeded_initial = true;
+                                            seeded_stage = true;
                                         }
                                         let avg_rps = if is_ramping {
                                             0.5 * (last_rps + current_rps)
@@ -2213,13 +2518,15 @@ fn spawn_profile_scheduler(
                                         last_rps = current_rps;
                                     }
                                     None => {
-                                        // Stage without target_rps runs at full VU capacity.
-                                        let available = sem.available_permits();
-                                        let target_buf = (stage_vus as usize).max(1);
-                                        if available < target_buf {
-                                            sem.add_permits(target_buf - available);
+                                        // Stage without target_rps runs unthrottled by bypassing the semaphore.
+                                        if prev_stage_rate_limited {
+                                            prev_stage_rate_limited = false;
+                                            rate_limited.store(false, Ordering::Release);
+                                            let _ = rate_limited_tx.send(false);
                                         }
+                                        arrival_acc = 0.0;
                                         last_rps = 0.0;
+                                        seeded_stage = false;
                                     }
                                 }
                             }
@@ -2235,11 +2542,18 @@ fn evaluate_stage_targets(
     stages: &[LoadStageSpec],
     elapsed_secs: f64,
     max_vus: u32,
+    worker_divisor: f64,
     linear_ramp: bool,
 ) -> (u32, Option<f64>) {
     if stages.is_empty() {
         return (max_vus, None);
     }
+
+    let divisor = if worker_divisor.is_finite() && worker_divisor >= 1.0 {
+        worker_divisor
+    } else {
+        1.0
+    };
 
     let mut stage_start = 0.0_f64;
     let mut prev_vus: f64 = stages
@@ -2266,7 +2580,7 @@ fn evaluate_stage_targets(
                 None => max_vus,
             };
             let cur_rps = stage.target_rps.map(|target| {
-                let target_f = target as f64;
+                let target_f = (target as f64) / divisor;
                 if linear_ramp {
                     (prev_rps + (target_f - prev_rps) * frac).max(0.0)
                 } else {
@@ -2276,19 +2590,19 @@ fn evaluate_stage_targets(
             return (cur_vus, cur_rps);
         }
 
-        if let Some(v) = stage.target_vus {
-            prev_vus = v.min(max_vus) as f64;
-        }
-        if let Some(r) = stage.target_rps {
-            prev_rps = r as f64;
-        }
+        prev_vus = stage
+            .target_vus
+            .map_or(max_vus as f64, |v| v.min(max_vus) as f64);
+        prev_rps = stage
+            .target_rps
+            .map_or(0.0, |r| (r as f64) / divisor);
         stage_start = stage_end;
     }
 
     let last = stages.last().expect("non-empty stages");
     (
         last.target_vus.unwrap_or(max_vus).min(max_vus),
-        last.target_rps.map(|r| r as f64),
+        last.target_rps.map(|r| (r as f64) / divisor),
     )
 }
 
@@ -2639,7 +2953,7 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
     }
 
     let executor = ScenarioExecutor::build(exec_cfg).await?;
-    let (mut vars, _secret_keys) = executor.init_variables(&scenario).await?;
+    let (mut vars, secret_keys) = executor.init_variables(&scenario).await?;
     let empty_extra = BTreeMap::new();
 
     let started_at = chrono::Utc::now().to_rfc3339();
@@ -2678,6 +2992,11 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
     }
 
     // 5. Execute WorkSlice via LocalLoadWorker.
+    // Strip secret_keys before copying initial_vars — LocalLoadWorker resolves secrets directly via secret_provider.
+    let mut worker_initial_vars = vars.clone();
+    for secret_key in &secret_keys {
+        worker_initial_vars.remove(secret_key);
+    }
     let worker_cfg = LocalLoadWorkerConfig::new(
         config.project.clone(),
         Arc::clone(&config.outbound_policy),
@@ -2688,13 +3007,17 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
     .with_inline_csvs(config.inline_csvs.clone())
     .with_asset_root(config.asset_root.clone())
     .with_sqlite_root(config.sqlite_root.clone())
-    .with_initial_vars(vars.clone())
+    .with_initial_vars(worker_initial_vars)
     .with_sla_rules(plan.sla_rules.clone())
     .with_request_timeout_ms(config.request_timeout_ms)
     .with_max_bank_connections(clamped_bank_conns);
 
     let worker = Arc::new(LocalLoadWorker::new(worker_cfg));
     let slice_id = format!("{}-slice-0", plan.id);
+    // Honor already-asserted cancellation synchronously before starting execute_slice (zero race).
+    if config.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        let _ = worker.stop_slice(&slice_id).await;
+    }
     let slice = WorkSlice {
         slice_id: slice_id.clone(),
         plan_id: plan.id.clone(),
@@ -3017,7 +3340,7 @@ fn compile_main_steps(
                             let body_has_template = step
                                 .override_body
                                 .as_deref()
-                                .is_some_and(|b| b.contains("${"));
+                                .is_some_and(body_needs_template_render);
 
                             if !mutates_base_url
                                 && !path_has_template
@@ -3134,8 +3457,8 @@ fn render_fast_http_request(
 
     let rendered_body = match override_body {
         Some(raw) => {
-            let rendered = if raw.contains("${") {
-                if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+            let rendered = if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                if json_needs_template_render(&parsed) {
                     let out = engine.render_json(&parsed, tmpl_ctx)?;
                     serde_json::to_string(&out).map_err(|err| {
                         let detail = err.to_string();
@@ -3148,8 +3471,10 @@ fn render_fast_http_request(
                         )
                     })?
                 } else {
-                    engine.render_text(raw, tmpl_ctx)?
+                    raw.to_owned()
                 }
+            } else if raw.contains("${") {
+                engine.render_text(raw, tmpl_ctx)?
             } else {
                 raw.to_owned()
             };
@@ -3345,16 +3670,60 @@ fn classify_step_outcome_failure(
     None
 }
 
+fn json_needs_template_render(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.contains("${"),
+        Value::Array(items) => {
+            let has_repeat_head = items
+                .first()
+                .and_then(Value::as_str)
+                .is_some_and(|head| {
+                    let trimmed = head.trim();
+                    trimmed.starts_with("repeat(") || trimmed.starts_with("${")
+                });
+            has_repeat_head || items.iter().any(json_needs_template_render)
+        }
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            k.starts_with('$') || k.contains("${") || json_needs_template_render(v)
+        }),
+        _ => false,
+    }
+}
+
+fn body_needs_template_render(raw: &str) -> bool {
+    if raw.contains("${") {
+        return true;
+    }
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .is_some_and(|parsed| json_needs_template_render(&parsed))
+}
+
 fn collect_secret_values(
     vars: &BTreeMap<String, Value>,
     secret_keys: &HashSet<String>,
 ) -> Vec<String> {
+    fn collect_strings_recursive(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::String(s) if !s.is_empty() => out.push(s.clone()),
+            Value::Array(items) => {
+                for item in items {
+                    collect_strings_recursive(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    collect_strings_recursive(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut vals = Vec::new();
     for key in secret_keys {
-        if let Some(Value::String(s)) = vars.get(key) {
-            if !s.is_empty() {
-                vals.push(s.clone());
-            }
+        if let Some(val) = vars.get(key) {
+            collect_strings_recursive(val, &mut vals);
         }
     }
     vals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -4345,5 +4714,692 @@ mod tests {
         .await
         .expect_err("ramping without stages must fail");
         assert_eq!(empty_stages.code, "runner.load_config_invalid");
+    }
+
+    #[tokio::test]
+    async fn fast_http_timeout_records_real_elapsed_latency_not_min_us() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind slow server");
+        let port = listener.local_addr().expect("addr").port();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(|_req| async {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(b"slow")))
+                                        .expect("resp"),
+                                )
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let plan = LoadPlanSpec {
+            id: "plan-timeout".to_owned(),
+            name: "Timeout Plan".to_owned(),
+            scenario_id: "scn-ping".to_owned(),
+            target_env_slug: "local".to_owned(),
+            profile: LoadProfileSpec {
+                mode: LoadProfileMode::FixedVu,
+                max_vus: 1,
+                target_rps: None,
+                duration_sec: Some(1),
+                stages: Vec::new(),
+            },
+            datasets: Vec::new(),
+            sla_rules: Vec::new(),
+            push_report_to_server: false,
+        };
+        let project = build_http_load_project(
+            format!("http://127.0.0.1:{port}"),
+            plan,
+            Vec::new(),
+            vec![ping_step("s1")],
+            Vec::new(),
+        );
+
+        let out = run_load_plan(
+            LoadControllerConfig::new(
+                project,
+                "plan-timeout",
+                LoadReportSource::Cli,
+                Arc::new(DesktopLocalPolicy::default()),
+                Arc::new(EmptySecrets),
+            )
+            .with_request_timeout_ms(80),
+        )
+        .await
+        .expect("timeout run completes");
+
+        assert!(out.report.summary.failed_requests > 0);
+        assert!(out.report.summary.error_breakdown.contains_key("timeout"));
+        assert!(
+            out.report.summary.latency_ms.min >= 40.0,
+            "timeout latency must record real elapsed ms, got min={} ms",
+            out.report.summary.latency_ms.min
+        );
+
+        let _ = stop_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn stop_slice_before_execute_slice_cancels_immediately_and_honors_pre_cancel() {
+        let (port, hits, _accepts, stop_srv) =
+            spawn_fast_http_server(StatusCode::OK, r#"{"ok":true}"#).await;
+
+        let plan = LoadPlanSpec {
+            id: "plan-pre-stop".to_owned(),
+            name: "Pre Stop".to_owned(),
+            scenario_id: "scn-ping".to_owned(),
+            target_env_slug: "local".to_owned(),
+            profile: LoadProfileSpec {
+                mode: LoadProfileMode::FixedVu,
+                max_vus: 2,
+                target_rps: None,
+                duration_sec: Some(10),
+                stages: Vec::new(),
+            },
+            datasets: Vec::new(),
+            sla_rules: Vec::new(),
+            push_report_to_server: false,
+        };
+        let project = build_http_load_project(
+            format!("http://127.0.0.1:{port}"),
+            plan,
+            Vec::new(),
+            vec![ping_step("s1")],
+            vec![ScenarioStepSpec {
+                id: "td".to_owned(),
+                kind: ScenarioStepKind::ApiCall,
+                api_key: Some("POST:/teardown".to_owned()),
+                operation_key: None,
+                override_body: None,
+                var_name: None,
+                value: None,
+                delay_ms: None,
+                extract: Vec::new(),
+                assertions: Vec::new(),
+            }],
+        );
+
+        // Case 1: stop_slice called BEFORE execute_slice starts.
+        let worker = LocalLoadWorker::new(LocalLoadWorkerConfig::new(
+            project.clone(),
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(EmptySecrets),
+        ));
+        worker
+            .stop_slice("pre-stopped-id")
+            .await
+            .expect("stop_slice before start");
+        let (tx, _rx) = mpsc::channel(8);
+        let started = Instant::now();
+        let report = worker
+            .execute_slice(
+                WorkSlice {
+                    slice_id: "pre-stopped-id".to_owned(),
+                    plan_id: "plan-pre-stop".to_owned(),
+                    scenario_id: "scn-ping".to_owned(),
+                    target_env_slug: "local".to_owned(),
+                    worker_index: 0,
+                    total_workers: 1,
+                    max_vus: 2,
+                    target_rps: None,
+                    duration_sec: 10,
+                    csv_offset: 0,
+                    csv_stride: 1,
+                },
+                tx,
+            )
+            .await
+            .expect("pre-stopped slice returns report");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(report.requests_total, 0);
+        assert!(report.errors.iter().any(|e| e.code == "runner.load_aborted"));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // Case 2: run_load_plan with pre-asserted cancel_rx exits promptly and runs teardown.
+        let (_cancel_tx, cancel_rx) = watch::channel(true);
+        let started2 = Instant::now();
+        let out = run_load_plan(
+            LoadControllerConfig::new(
+                project,
+                "plan-pre-stop",
+                LoadReportSource::Cli,
+                Arc::new(DesktopLocalPolicy::default()),
+                Arc::new(EmptySecrets),
+            )
+            .with_cancel_rx(cancel_rx),
+        )
+        .await
+        .expect("pre-cancelled run_load_plan returns report");
+        assert!(started2.elapsed() < Duration::from_secs(1));
+        assert_eq!(out.report.summary.total_requests, 0);
+        assert_eq!(out.teardown_results.len(), 1);
+        assert!(out.teardown_results[0].passed);
+
+        let _ = stop_srv.send(true);
+    }
+
+    #[tokio::test]
+    async fn fallback_delay_respects_deadline_and_does_not_miscount_load_aborted_as_failure() {
+        let (port, _hits, _accepts, stop_srv) =
+            spawn_fast_http_server(StatusCode::OK, r#"{"ok":true}"#).await;
+
+        let plan = LoadPlanSpec {
+            id: "plan-fallback-deadline".to_owned(),
+            name: "Fallback Deadline".to_owned(),
+            scenario_id: "scn-ping".to_owned(),
+            target_env_slug: "local".to_owned(),
+            profile: LoadProfileSpec {
+                mode: LoadProfileMode::FixedVu,
+                max_vus: 2,
+                target_rps: None,
+                duration_sec: Some(1),
+                stages: Vec::new(),
+            },
+            datasets: Vec::new(),
+            sla_rules: Vec::new(),
+            push_report_to_server: false,
+        };
+        let mut project = build_http_load_project(
+            format!("http://127.0.0.1:{port}"),
+            plan,
+            Vec::new(),
+            vec![
+                ping_step("s-fallback"),
+                ScenarioStepSpec {
+                    id: "long-delay".to_owned(),
+                    kind: ScenarioStepKind::Delay,
+                    api_key: None,
+                    operation_key: None,
+                    override_body: None,
+                    var_name: None,
+                    value: None,
+                    delay_ms: Some(10_000),
+                    extract: Vec::new(),
+                    assertions: Vec::new(),
+                },
+            ],
+            Vec::new(),
+        );
+        // Add a short pre_step on Ping so it exercises the Fallback path as well as Delay.
+        project.apis[0].pre_steps.push(ScenarioStepSpec {
+            id: "pre-var".to_owned(),
+            kind: ScenarioStepKind::SetVar,
+            api_key: None,
+            operation_key: None,
+            override_body: None,
+            var_name: Some("pre_flag".to_owned()),
+            value: Some(Value::String("1".to_owned())),
+            delay_ms: None,
+            extract: Vec::new(),
+            assertions: Vec::new(),
+        });
+
+        let started = Instant::now();
+        let out = run_load_plan(LoadControllerConfig::new(
+            project,
+            "plan-fallback-deadline",
+            LoadReportSource::Cli,
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(EmptySecrets),
+        ))
+        .await
+        .expect("fallback deadline run completes");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "10s Delay fallback must terminate at 1s deadline, took {elapsed:?}"
+        );
+        assert!(out.report.summary.total_requests >= 1);
+        assert_eq!(out.report.summary.failed_requests, 0);
+        assert!(
+            !out.report
+                .summary
+                .error_breakdown
+                .contains_key("runner.load_aborted")
+        );
+
+        let _ = stop_srv.send(true);
+    }
+
+    #[tokio::test]
+    async fn multi_step_fast_http_stops_iteration_when_step_one_fails() {
+        let (fail_port, fail_hits, _a1, stop_fail) =
+            spawn_fast_http_server(StatusCode::INTERNAL_SERVER_ERROR, r#"{"err":1}"#).await;
+        let (ok_port, ok_hits, _a2, stop_ok) =
+            spawn_fast_http_server(StatusCode::OK, r#"{"ok":1}"#).await;
+
+        let plan = LoadPlanSpec {
+            id: "plan-failfast".to_owned(),
+            name: "Fail Fast".to_owned(),
+            scenario_id: "scn-ping".to_owned(),
+            target_env_slug: "local".to_owned(),
+            profile: LoadProfileSpec {
+                mode: LoadProfileMode::FixedVu,
+                max_vus: 2,
+                target_rps: None,
+                duration_sec: Some(1),
+                stages: Vec::new(),
+            },
+            datasets: Vec::new(),
+            sla_rules: Vec::new(),
+            push_report_to_server: false,
+        };
+        let mut project = build_http_load_project(
+            format!("http://127.0.0.1:{fail_port}"),
+            plan,
+            Vec::new(),
+            vec![
+                ping_step("step-1-fail"),
+                ScenarioStepSpec {
+                    id: "step-2-should-skip".to_owned(),
+                    kind: ScenarioStepKind::ApiCall,
+                    api_key: Some("Teardown".to_owned()),
+                    operation_key: None,
+                    override_body: None,
+                    var_name: None,
+                    value: None,
+                    delay_ms: None,
+                    extract: Vec::new(),
+                    assertions: Vec::new(),
+                },
+            ],
+            Vec::new(),
+        );
+        project.apis[1].path = format!("http://127.0.0.1:{ok_port}/step2");
+
+        let out = run_load_plan(LoadControllerConfig::new(
+            project,
+            "plan-failfast",
+            LoadReportSource::Cli,
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(EmptySecrets),
+        ))
+        .await
+        .expect("fail-fast run completes");
+
+        assert!(fail_hits.load(Ordering::Relaxed) > 0);
+        assert!(out.report.summary.failed_requests > 0);
+        assert_eq!(
+            ok_hits.load(Ordering::Relaxed),
+            0,
+            "step 2 must NOT execute after step 1 fails"
+        );
+
+        let _ = stop_fail.send(true);
+        let _ = stop_ok.send(true);
+    }
+
+    #[tokio::test]
+    async fn keep_alive_client_handles_redirects_connection_close_and_cross_origin_auth() {
+        // Server B: target of 302 redirect; echoes method + whether Authorization header arrived.
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+        let port_b = listener_b.local_addr().expect("addr B").port();
+        let accepts_b = Arc::new(AtomicUsize::new(0));
+        let accepts_b_bg = Arc::clone(&accepts_b);
+        let (stop_b, mut stop_b_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_b_rx.changed() => break,
+                    accepted = listener_b.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        accepts_b_bg.fetch_add(1, Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                                let method = req.method().as_str().to_owned();
+                                let has_auth = req.headers().contains_key(http::header::AUTHORIZATION);
+                                let body = format!(r#"{{"method":"{method}","has_auth":{has_auth}}}"#);
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("connection", "foo, Close")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .expect("resp B"),
+                                )
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .keep_alive(true)
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        // Server A: returns 302 redirect to Server B.
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+        let port_a = listener_a.local_addr().expect("addr A").port();
+        let (stop_a, mut stop_a_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_a_rx.changed() => break,
+                    accepted = listener_a.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let target = format!("http://127.0.0.1:{port_b}/final");
+                            let svc = service_fn(move |_req| {
+                                let loc = target.clone();
+                                async move {
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::FOUND)
+                                            .header(http::header::LOCATION, loc)
+                                            .body(Full::new(Bytes::new()))
+                                            .expect("resp A"),
+                                    )
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .keep_alive(true)
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let mut client = KeepAliveHttpClient::new(
+            Arc::new(DesktopLocalPolicy::default()),
+            OutboundCaller::LoadWorker,
+            None,
+        );
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_owned(), "Bearer top-secret".to_owned());
+
+        // 1. Cross-origin 302 rewrites POST -> GET and strips Authorization.
+        let resp = client
+            .execute(
+                "POST",
+                &format!("http://127.0.0.1:{port_a}/start"),
+                &headers,
+                Some(br#"{"a":1}"#),
+                2_000,
+            )
+            .await
+            .expect("redirect succeeds");
+        assert_eq!(resp.view.status_code, Some(200));
+        assert_eq!(resp.view.body_text, r#"{"method":"GET","has_auth":false}"#);
+        assert_eq!(accepts_b.load(Ordering::SeqCst), 1);
+
+        // 2. Server B sent `Connection: foo, Close`, so a second request opens a fresh socket (accepts == 2).
+        let _ = client
+            .execute(
+                "GET",
+                &format!("http://127.0.0.1:{port_b}/final"),
+                &BTreeMap::new(),
+                None,
+                2_000,
+            )
+            .await
+            .expect("second request succeeds");
+        assert_eq!(accepts_b.load(Ordering::SeqCst), 2);
+
+        // 3. Request header `Connection: close` prevents pooling even against a keep-alive server.
+        let (ka_port, _ka_hits, ka_accepts, stop_ka) =
+            spawn_fast_http_server(StatusCode::OK, "ok").await;
+        let mut close_hdrs = BTreeMap::new();
+        close_hdrs.insert("Connection".to_owned(), "close".to_owned());
+        for _ in 0..2 {
+            let _ = client
+                .execute(
+                    "GET",
+                    &format!("http://127.0.0.1:{ka_port}/ping"),
+                    &close_hdrs,
+                    None,
+                    2_000,
+                )
+                .await
+                .expect("close request succeeds");
+        }
+        assert_eq!(ka_accepts.load(Ordering::Relaxed), 2);
+
+        let _ = stop_a.send(true);
+        let _ = stop_b.send(true);
+        let _ = stop_ka.send(true);
+    }
+
+    #[tokio::test]
+    async fn fast_http_renders_json_ast_directives_without_dollar_brace() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let captured_body = Arc::new(Mutex::new(String::new()));
+        let captured_bg = Arc::clone(&captured_body);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let cap = Arc::clone(&captured_bg);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let cap_inner = Arc::clone(&cap);
+                                async move {
+                                    let collected = req.into_body().collect().await.expect("body");
+                                    let text = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
+                                    if let Ok(mut guard) = cap_inner.lock() {
+                                        if guard.is_empty() {
+                                            *guard = text;
+                                        }
+                                    }
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::from_static(b"ok")))
+                                            .expect("resp"),
+                                    )
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .keep_alive(true)
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let plan = LoadPlanSpec {
+            id: "plan-ast".to_owned(),
+            name: "AST Plan".to_owned(),
+            scenario_id: "scn-ping".to_owned(),
+            target_env_slug: "local".to_owned(),
+            profile: LoadProfileSpec {
+                mode: LoadProfileMode::FixedVu,
+                max_vus: 1,
+                target_rps: None,
+                duration_sec: Some(1),
+                stages: Vec::new(),
+            },
+            datasets: Vec::new(),
+            sla_rules: Vec::new(),
+            push_report_to_server: false,
+        };
+        let mut project = build_http_load_project(
+            format!("http://127.0.0.1:{port}"),
+            plan,
+            Vec::new(),
+            vec![ScenarioStepSpec {
+                id: "ast-step".to_owned(),
+                kind: ScenarioStepKind::ApiCall,
+                api_key: Some("POST:/teardown".to_owned()),
+                operation_key: None,
+                override_body: Some(
+                    r#"{"$if": true, "$then": {"mode": "ast"}, "$else": {"mode": "raw"}}"#
+                        .to_owned(),
+                ),
+                var_name: None,
+                value: None,
+                delay_ms: None,
+                extract: Vec::new(),
+                assertions: Vec::new(),
+            }],
+            Vec::new(),
+        );
+        project.apis[1].path = "/teardown".to_owned();
+
+        let out = run_load_plan(LoadControllerConfig::new(
+            project,
+            "plan-ast",
+            LoadReportSource::Cli,
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(EmptySecrets),
+        ))
+        .await
+        .expect("AST body load run succeeds");
+        assert!(out.report.summary.total_requests > 0);
+        assert_eq!(out.report.summary.failed_requests, 0);
+
+        let body_seen = captured_body.lock().expect("lock").clone();
+        let parsed: Value = serde_json::from_str(&body_seen).expect("valid json body");
+        assert_eq!(parsed, serde_json::json!({ "mode": "ast" }));
+
+        let _ = stop_tx.send(true);
+    }
+
+    #[test]
+    fn collect_secret_values_recurses_into_nested_objects_and_arrays() {
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "bundle".to_owned(),
+            serde_json::json!({
+                "token": "top-secret-1",
+                "nested": ["top-secret-2", { "pw": "top-secret-3" }]
+            }),
+        );
+        vars.insert("public".to_owned(), serde_json::json!("visible"));
+        let mut secret_keys = HashSet::new();
+        secret_keys.insert("bundle".to_owned());
+
+        let collected = collect_secret_values(&vars, &secret_keys);
+        assert!(collected.contains(&"top-secret-1".to_owned()));
+        assert!(collected.contains(&"top-secret-2".to_owned()));
+        assert!(collected.contains(&"top-secret-3".to_owned()));
+        assert!(!collected.contains(&"visible".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn stage_targets_scale_by_total_workers_and_mixed_rps_none_stages_bypass_semaphore() {
+        let stages = vec![
+            LoadStageSpec {
+                duration_sec: 1,
+                target_rps: Some(400),
+                target_vus: Some(4),
+            },
+            LoadStageSpec {
+                duration_sec: 1,
+                target_rps: None,
+                target_vus: Some(2),
+            },
+            LoadStageSpec {
+                duration_sec: 1,
+                target_rps: Some(200),
+                target_vus: Some(4),
+            },
+        ];
+
+        // Multi-worker divisor = 4 scales stage RPS by 1/4.
+        let (vus0, rps0) = evaluate_stage_targets(&stages, 0.5, 8, 4.0, false);
+        assert_eq!(vus0, 4);
+        assert_eq!(rps0, Some(100.0));
+
+        // Stage 1 has target_rps: None (unthrottled).
+        let (vus1, rps1) = evaluate_stage_targets(&stages, 1.5, 8, 4.0, false);
+        assert_eq!(vus1, 2);
+        assert_eq!(rps1, None);
+
+        // Stage 2 ramps cleanly from 0 -> 50 RPS per worker when linear_ramp = true.
+        let (_vus2, rps2) = evaluate_stage_targets(&stages, 2.5, 8, 4.0, true);
+        assert!((rps2.expect("rps2") - 25.0).abs() < 1e-6);
+
+        // End-to-end mixed Spike profile: Stage 0 capped at 20 RPS, Stage 1 unthrottled (None).
+        let (port, _hits, _acc, stop_srv) =
+            spawn_fast_http_server(StatusCode::OK, r#"{"ok":true}"#).await;
+        let plan = LoadPlanSpec {
+            id: "plan-mixed".to_owned(),
+            name: "Mixed Stage Plan".to_owned(),
+            scenario_id: "scn-ping".to_owned(),
+            target_env_slug: "local".to_owned(),
+            profile: LoadProfileSpec {
+                mode: LoadProfileMode::Spike,
+                max_vus: 2,
+                target_rps: None,
+                duration_sec: None,
+                stages: vec![
+                    LoadStageSpec {
+                        duration_sec: 1,
+                        target_rps: Some(20),
+                        target_vus: Some(2),
+                    },
+                    LoadStageSpec {
+                        duration_sec: 1,
+                        target_rps: None,
+                        target_vus: Some(2),
+                    },
+                ],
+            },
+            datasets: Vec::new(),
+            sla_rules: Vec::new(),
+            push_report_to_server: false,
+        };
+        let project = build_http_load_project(
+            format!("http://127.0.0.1:{port}"),
+            plan,
+            Vec::new(),
+            vec![ping_step("s1")],
+            Vec::new(),
+        );
+        let out = run_load_plan(LoadControllerConfig::new(
+            project,
+            "plan-mixed",
+            LoadReportSource::Cli,
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(EmptySecrets),
+        ))
+        .await
+        .expect("mixed stage run succeeds");
+        assert!(
+            out.report.summary.total_requests > 60,
+            "unthrottled stage 2 should bypass arrival semaphore cleanly, got {} requests",
+            out.report.summary.total_requests
+        );
+        assert_eq!(out.report.summary.failed_requests, 0);
+
+        let _ = stop_srv.send(true);
     }
 }
