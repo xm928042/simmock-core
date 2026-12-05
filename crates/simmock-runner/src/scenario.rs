@@ -1814,17 +1814,10 @@ pub fn scenario_report_to_junit_xml(report: &ScenarioExecutionReport) -> String 
         .chain(report.teardown_results.iter())
         .collect();
 
-    let emit_synthetic_error = all_steps.is_empty() && report.error.is_some();
-    let total_tests = if emit_synthetic_error {
-        1
-    } else {
-        all_steps.len()
-    };
-    let total_failures = if emit_synthetic_error {
-        1
-    } else {
-        all_steps.iter().filter(|s| !s.passed).count()
-    };
+    let step_failures = all_steps.iter().filter(|s| !s.passed).count();
+    let emit_synthetic_error = step_failures == 0 && (report.error.is_some() || !report.passed);
+    let total_tests = all_steps.len() + usize::from(emit_synthetic_error);
+    let total_failures = step_failures + usize::from(emit_synthetic_error);
 
     let suite_name = if report.scenario_name.trim().is_empty() {
         report.scenario_id.as_str()
@@ -1833,7 +1826,7 @@ pub fn scenario_report_to_junit_xml(report: &ScenarioExecutionReport) -> String 
     };
     let suite_time = format_seconds(report.duration_ms);
 
-    let mut xml = String::with_capacity(512 + all_steps.len() * 192);
+    let mut xml = String::with_capacity(512 + total_tests * 192);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<testsuites>\n");
     xml.push_str(&format!(
@@ -1841,51 +1834,57 @@ pub fn scenario_report_to_junit_xml(report: &ScenarioExecutionReport) -> String 
         escape_xml(suite_name)
     ));
 
-    if emit_synthetic_error {
-        if let Some(err) = &report.error {
-            let classname = escape_xml(&report.scenario_id);
-            let msg = escape_xml(&err.en);
-            let detail = escape_xml(&format!("[{}] {} | {}", err.code, err.en, err.zh));
+    for step in all_steps {
+        let classname = escape_xml(&format!(
+            "{}.{}",
+            report.scenario_id,
+            phase_label(step.phase)
+        ));
+        let display_name = if step.target.trim().is_empty() {
+            step.step_id.clone()
+        } else {
+            format!("{} ({})", step.step_id, step.target)
+        };
+        let escaped_name = escape_xml(&display_name);
+        let step_time = format_seconds(step.duration_ms);
+
+        if step.passed {
             xml.push_str(&format!(
-                "    <testcase classname=\"{classname}\" name=\"scenario\" time=\"{suite_time}\">\n"
+                "    <testcase classname=\"{classname}\" name=\"{escaped_name}\" time=\"{step_time}\"/>\n"
+            ));
+        } else {
+            let (failure_msg, failure_body) = format_step_failure(step);
+            xml.push_str(&format!(
+                "    <testcase classname=\"{classname}\" name=\"{escaped_name}\" time=\"{step_time}\">\n"
             ));
             xml.push_str(&format!(
-                "      <failure message=\"{msg}\">{detail}</failure>\n"
+                "      <failure message=\"{}\">{}</failure>\n",
+                escape_xml(&failure_msg),
+                escape_xml(&failure_body)
             ));
             xml.push_str("    </testcase>\n");
         }
-    } else {
-        for step in all_steps {
-            let classname = escape_xml(&format!(
-                "{}.{}",
-                report.scenario_id,
-                phase_label(step.phase)
-            ));
-            let display_name = if step.target.trim().is_empty() {
-                step.step_id.clone()
-            } else {
-                format!("{} ({})", step.step_id, step.target)
-            };
-            let escaped_name = escape_xml(&display_name);
-            let step_time = format_seconds(step.duration_ms);
+    }
 
-            if step.passed {
-                xml.push_str(&format!(
-                    "    <testcase classname=\"{classname}\" name=\"{escaped_name}\" time=\"{step_time}\"/>\n"
-                ));
-            } else {
-                let (failure_msg, failure_body) = format_step_failure(step);
-                xml.push_str(&format!(
-                    "    <testcase classname=\"{classname}\" name=\"{escaped_name}\" time=\"{step_time}\">\n"
-                ));
-                xml.push_str(&format!(
-                    "      <failure message=\"{}\">{}</failure>\n",
-                    escape_xml(&failure_msg),
-                    escape_xml(&failure_body)
-                ));
-                xml.push_str("    </testcase>\n");
-            }
-        }
+    if emit_synthetic_error {
+        let classname = escape_xml(&report.scenario_id);
+        let (msg, detail) = match &report.error {
+            Some(err) => (
+                escape_xml(&err.en),
+                escape_xml(&format!("[{}] {} | {}", err.code, err.en, err.zh)),
+            ),
+            None => (
+                "Scenario execution failed".to_owned(),
+                "Scenario execution failed without step error details".to_owned(),
+            ),
+        };
+        xml.push_str(&format!(
+            "    <testcase classname=\"{classname}\" name=\"scenario\" time=\"0.000000\">\n"
+        ));
+        xml.push_str(&format!(
+            "      <failure message=\"{msg}\">{detail}</failure>\n"
+        ));
+        xml.push_str("    </testcase>\n");
     }
 
     xml.push_str("  </testsuite>\n");
@@ -3272,6 +3271,64 @@ service Commerce {
         assert!(xml.contains(
             "<failure message=\"Assertion failed: &lt;500&gt; &amp; &quot;err&quot; &apos;x&apos;\">"
         ));
+    }
+
+    #[test]
+    fn scenario_report_to_junit_xml_emits_synthetic_failure_when_steps_passed_but_scenario_failed() {
+        let report = ScenarioExecutionReport {
+            scenario_id: "scn-cancelled-after-setup".to_owned(),
+            scenario_name: "Cancelled After Setup".to_owned(),
+            env_slug: "local".to_owned(),
+            passed: false,
+            duration_ms: 42.0,
+            setup_results: vec![StepExecutionOutcome {
+                step_id: "setup-1".to_owned(),
+                phase: ScenarioPhase::Setup,
+                kind: ScenarioStepKind::SetVar,
+                target: "token".to_owned(),
+                passed: true,
+                duration_ms: 12.0,
+                status_code: None,
+                grpc_status: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                assertions: Vec::new(),
+                extracted_vars: BTreeMap::new(),
+                error: None,
+            }],
+            main_results: Vec::new(),
+            teardown_results: vec![StepExecutionOutcome {
+                step_id: "teardown-1".to_owned(),
+                phase: ScenarioPhase::Teardown,
+                kind: ScenarioStepKind::SetVar,
+                target: "cleaned".to_owned(),
+                passed: true,
+                duration_ms: 5.0,
+                status_code: None,
+                grpc_status: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                assertions: Vec::new(),
+                extracted_vars: BTreeMap::new(),
+                error: None,
+            }],
+            final_vars: BTreeMap::new(),
+            failed_assertions: 0,
+            error: Some(error::load_aborted(
+                "场景执行已取消",
+                "scenario execution cancelled",
+            )),
+            main_bank_ops: Vec::new(),
+        };
+
+        let xml = scenario_report_to_junit_xml(&report);
+        assert!(xml.contains("tests=\"3\""), "expected 2 passing steps + 1 synthetic failure: {xml}");
+        assert!(xml.contains("failures=\"1\""), "expected failures=1: {xml}");
+        assert!(xml.contains("<testcase classname=\"scn-cancelled-after-setup.setup\" name=\"setup-1 (token)\""));
+        assert!(xml.contains("<testcase classname=\"scn-cancelled-after-setup.teardown\" name=\"teardown-1 (cleaned)\""));
+        assert!(xml.contains("<testcase classname=\"scn-cancelled-after-setup\" name=\"scenario\" time=\"0.000000\">"));
+        assert!(xml.contains("<failure message=\"Load test aborted: scenario execution cancelled\">"));
+        assert!(xml.contains("[runner.load_aborted]"));
     }
 
     #[tokio::test]
