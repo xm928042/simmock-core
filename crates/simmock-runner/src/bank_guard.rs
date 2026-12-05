@@ -642,6 +642,7 @@ fn tokenize_sql(sql: &str, profile: LexerProfile) -> Result<Vec<SpannedToken>, L
             && matches!(byte, b'E' | b'e')
             && idx + 1 < len
             && bytes[idx + 1] == b'\''
+            && !is_preceded_by_ident(sql, idx, SqlDialect::Postgres)
         {
             let start = idx;
             idx += 2;
@@ -755,27 +756,30 @@ fn tokenize_sql(sql: &str, profile: LexerProfile) -> Result<Vec<SpannedToken>, L
             continue;
         }
 
-        // PostgreSQL dollar-quoted string `$tag$...$tag$` (never confused with `$1` / `${...}`).
+        // PostgreSQL dollar-quoted string `$tag$...$tag$` (never confused with `$1` / `${...}`
+        // or `$` embedded inside identifiers / immediately after numeric tokens).
         if profile.pg_dollar_quotes && byte == b'$' {
-            if let Some(delimiter) = parse_dollar_quote_delimiter(&sql[idx..]) {
-                let start = idx;
-                let content_start = idx + delimiter.len();
-                let Some(rel_end) = sql[content_start..].find(delimiter) else {
-                    return Err(LexError::Unclosed {
-                        err: error::sql_compile_failed(
-                            format!("存在未闭合的 PostgreSQL 美元引号字面量 `{delimiter}`"),
-                            format!("unclosed PostgreSQL dollar-quoted literal `{delimiter}`"),
-                        ),
-                        partial_tokens: tokens,
+            if !is_preceded_by_ident(sql, idx, SqlDialect::Postgres) {
+                if let Some(delimiter) = parse_dollar_quote_delimiter(&sql[idx..]) {
+                    let start = idx;
+                    let content_start = idx + delimiter.len();
+                    let Some(rel_end) = sql[content_start..].find(delimiter) else {
+                        return Err(LexError::Unclosed {
+                            err: error::sql_compile_failed(
+                                format!("存在未闭合的 PostgreSQL 美元引号字面量 `{delimiter}`"),
+                                format!("unclosed PostgreSQL dollar-quoted literal `{delimiter}`"),
+                            ),
+                            partial_tokens: tokens,
+                        });
+                    };
+                    idx = content_start + rel_end + delimiter.len();
+                    tokens.push(SpannedToken {
+                        token: SqlToken::StringLiteral,
+                        start,
+                        end: idx,
                     });
-                };
-                idx = content_start + rel_end + delimiter.len();
-                tokens.push(SpannedToken {
-                    token: SqlToken::StringLiteral,
-                    start,
-                    end: idx,
-                });
-                continue;
+                    continue;
+                }
             }
             let start = idx;
             idx += 1;
@@ -858,7 +862,7 @@ fn tokenize_sql(sql: &str, profile: LexerProfile) -> Result<Vec<SpannedToken>, L
             let start = idx;
             idx += ch.len_utf8();
             while let Some(next_ch) = sql[idx..].chars().next() {
-                if next_ch.is_alphanumeric() || next_ch == '_' {
+                if next_ch.is_alphanumeric() || next_ch == '_' || next_ch == '$' {
                     idx += next_ch.len_utf8();
                 } else {
                     break;
@@ -941,7 +945,18 @@ fn scan_numeric_literal(bytes: &[u8], idx: &mut usize) {
     }
 }
 
-fn parse_dollar_quote_delimiter(slice: &str) -> Option<&str> {
+/// Returns `true` when `sql[..byte_idx]` ends with an identifier or numeric character
+/// (`alphanumeric`, `_`, or `$`), preventing embedded `$` or `E'` sequences such as
+/// `a$b$`, `a$$`, `1$b$`, `col$e'...'`, or `测$b$` from starting a PostgreSQL dollar-quoted
+/// literal, escape string literal, or static `$N` placeholder.
+pub(crate) fn is_preceded_by_ident(sql: &str, byte_idx: usize, _dialect: SqlDialect) -> bool {
+    sql[..byte_idx]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+pub(crate) fn parse_dollar_quote_delimiter(slice: &str) -> Option<&str> {
     let bytes = slice.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'$' {
         return None;
@@ -1430,6 +1445,66 @@ mod tests {
         let crlf_ok = validate_sql_access("SELECT 1 -- comment\r\nFROM users", false)
             .expect("CRLF line comment should be valid read-only SQL");
         assert_eq!(crlf_ok.kind, SqlStatementKind::ReadOnly);
+    }
+
+    #[test]
+    fn sql_blocks_pg_dollar_and_escape_identifier_parser_differentials() {
+        let write_bypass_payloads = [
+            "WITH c AS (SELECT 1 AS a$b$), d AS (DELETE FROM users RETURNING id) SELECT * FROM d -- $b$",
+            "WITH c AS (SELECT 1 AS a$$), d AS (DELETE FROM users RETURNING id) SELECT * FROM d -- $$",
+            "SELECT * FROM users AS a$b$ FOR UPDATE -- $b$",
+            "WITH c AS (SELECT 1 AS col$e'\\'), d AS (DELETE FROM users RETURNING id) SELECT * FROM d --'",
+            "WITH c AS (SELECT 1 AS 测$b$), d AS (DELETE FROM users RETURNING id) SELECT * FROM d -- $b$",
+            "WITH c AS (SELECT 1$b$), d AS (DELETE FROM users RETURNING id) SELECT * FROM d -- $b$",
+            "WITH c AS (SELECT 1$$), d AS (DELETE FROM users RETURNING id) SELECT * FROM d -- $$",
+        ];
+
+        for sql in write_bypass_payloads {
+            let pg_err = validate_sql_access_for_dialect(sql, SqlDialect::Postgres, false)
+                .expect_err(&format!("PG must block read-only bypass `{sql}`"));
+            assert_bilingual_code(&pg_err, "runner.write_not_allowed");
+
+            let cross_err = validate_sql_access(sql, false)
+                .expect_err(&format!("cross-dialect must block read-only bypass `{sql}`"));
+            assert_bilingual_code(&cross_err, "runner.write_not_allowed");
+        }
+
+        let multi_stmt_payloads = [
+            "SELECT 1 AS a$b$; DROP TABLE users -- $b$",
+            "SELECT 1 AS a$$; DROP TABLE users -- $$",
+            "SELECT 1 AS col$e'\\'; DROP TABLE users --'",
+            "SELECT 1 AS 测$b$; DROP TABLE users -- $b$",
+            "SELECT 1$b$; DROP TABLE users -- $b$",
+        ];
+
+        for sql in multi_stmt_payloads {
+            for is_write in [false, true] {
+                let pg_err = validate_sql_access_for_dialect(sql, SqlDialect::Postgres, is_write)
+                    .expect_err(&format!(
+                        "PG must block multi-statement bypass `{sql}` (is_write={is_write})"
+                    ));
+                assert_bilingual_code(&pg_err, "runner.sql_multi_statement_forbidden");
+
+                let cross_err = validate_sql_access(sql, is_write).expect_err(&format!(
+                    "cross-dialect must block multi-statement bypass `{sql}` (is_write={is_write})"
+                ));
+                assert_bilingual_code(&cross_err, "runner.sql_multi_statement_forbidden");
+            }
+        }
+
+        // Benign identifiers with embedded `$` remain allowed as read-only SQL.
+        for benign in [
+            "SELECT 1 AS a$b$, 2 AS a$$, 3 AS 测$b$ FROM v$session",
+            "SELECT col$e FROM users",
+        ] {
+            let pg_ok = validate_sql_access_for_dialect(benign, SqlDialect::Postgres, false)
+                .unwrap_or_else(|e| panic!("benign PG ident `{benign}` should pass: {e:?}"));
+            assert_eq!(pg_ok.kind, SqlStatementKind::ReadOnly);
+
+            let cross_ok = validate_sql_access(benign, false)
+                .unwrap_or_else(|e| panic!("benign cross-dialect ident `{benign}` should pass: {e:?}"));
+            assert_eq!(cross_ok.kind, SqlStatementKind::ReadOnly);
+        }
     }
 
     #[test]

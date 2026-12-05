@@ -5,7 +5,7 @@
 //! clamping (`1..=32`), streaming `max_rows` truncation, full SQL-to-JSON column decoding,
 //! and secret scrubbing on every driver error.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::net::Ipv6Addr;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -22,7 +22,9 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgValueFormat};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Column as _, Row as _, TypeInfo as _, ValueRef as _};
 
-use crate::bank_guard::{SqlDialect, SqlStatementKind};
+use crate::bank_guard::{
+    is_preceded_by_ident, parse_dollar_quote_delimiter, SqlDialect, SqlStatementKind,
+};
 use crate::error::{self, BilingualError};
 use crate::sql_compiler::{CompiledSqlQuery, SqlBindValue};
 
@@ -229,7 +231,7 @@ pub fn datasource_dialect(db_type: DataSourceType) -> Result<SqlDialect, Bilingu
 /// # Errors
 ///
 /// - Returns `runner.invalid_datasource` for SQLite datasources, empty or malformed hosts, or port `0`.
-/// - Returns `runner.datasource_server_managed` when `ds.host` is `<server-managed>`.
+/// - Returns `runner.datasource_server_managed` when `ds.host` or `ds.database_name` is `<server-managed>`.
 pub fn build_policy_url_for_datasource(ds: &DataSourceSpec) -> Result<url::Url, BilingualError> {
     let default_port = match ds.db_type {
         DataSourceType::Mysql => 3306_u16,
@@ -244,7 +246,7 @@ pub fn build_policy_url_for_datasource(ds: &DataSourceSpec) -> Result<url::Url, 
     };
 
     let host = ds.host.trim();
-    if host == SERVER_MANAGED_HOST {
+    if host == SERVER_MANAGED_HOST || ds.database_name.trim() == SERVER_MANAGED_HOST {
         return Err(error::datasource_server_managed(&ds.key));
     }
     if host.is_empty() {
@@ -603,8 +605,9 @@ pub async fn connect_sql_pool(
                 let host = ds.host.trim();
                 let port = ds.port.unwrap_or(3306);
                 let mut opts = MySqlConnectOptions::new().host(host).port(port);
-                if !ds.username.is_empty() {
-                    opts = opts.username(&ds.username);
+                let username = ds.username.trim();
+                if !username.is_empty() {
+                    opts = opts.username(username);
                 }
                 if let Some(pwd) = secret.filter(|s| !s.is_empty()) {
                     opts = opts.password(pwd);
@@ -638,8 +641,9 @@ pub async fn connect_sql_pool(
                 let host = ds.host.trim();
                 let port = ds.port.unwrap_or(5432);
                 let mut opts = PgConnectOptions::new().host(host).port(port);
-                if !ds.username.is_empty() {
-                    opts = opts.username(&ds.username);
+                let username = ds.username.trim();
+                if !username.is_empty() {
+                    opts = opts.username(username);
                 }
                 if let Some(pwd) = secret.filter(|s| !s.is_empty()) {
                     opts = opts.password(pwd);
@@ -674,7 +678,8 @@ pub async fn connect_sql_pool(
 /// Executes a compiled parameterized SQL query or statement on `pool`.
 ///
 /// - Verifies that `pool.dialect() == compiled.dialect`.
-/// - Streams row-producing statements (`ReadOnly` or `Write` with unquoted `RETURNING` clause)
+/// - Streams row-producing statements (`ReadOnly`, row-locking `SELECT`, `EXPLAIN`, `SHOW`,
+///   query `PRAGMA`, writable CTE + `SELECT`, or DML with unquoted `RETURNING` clause)
 ///   up to `clamp_sql_max_rows(max_rows)` and sets `truncated = true` when extra rows exist.
 /// - Executes non-returning writes via `execute`, capturing `affected_rows` and `last_insert_id`.
 /// - Wraps execution in `timeout_ms` and scrubs `secret` from all driver errors.
@@ -703,8 +708,12 @@ pub async fn execute_sql_query(
     let effective_ms = effective_timeout_ms(timeout_ms);
     let timeout_dur = Duration::from_millis(effective_ms);
     let limit = clamp_sql_max_rows(max_rows) as usize;
-    let fetches_rows =
-        kind == SqlStatementKind::ReadOnly || sql_has_returning_clause(&compiled.sql, dialect);
+    let row_mode = if kind == SqlStatementKind::ReadOnly {
+        ResultRowMode::RowsOnly
+    } else {
+        classify_sql_result_row_mode(&compiled.sql, dialect)
+    };
+    let fetches_rows = row_mode != ResultRowMode::ExecuteOnly;
     let started = Instant::now();
 
     let exec_fut = async {
@@ -732,7 +741,7 @@ pub async fn execute_sql_query(
                     drop(stream);
 
                     let row_count = rows.len();
-                    let affected_rows = if kind == SqlStatementKind::Write {
+                    let affected_rows = if row_mode == ResultRowMode::ReturningDml {
                         row_count as u64
                     } else {
                         0
@@ -786,7 +795,7 @@ pub async fn execute_sql_query(
                     drop(stream);
 
                     let row_count = rows.len();
-                    let affected_rows = if kind == SqlStatementKind::Write {
+                    let affected_rows = if row_mode == ResultRowMode::ReturningDml {
                         row_count as u64
                     } else {
                         0
@@ -840,7 +849,7 @@ pub async fn execute_sql_query(
                     drop(stream);
 
                     let row_count = rows.len();
-                    let affected_rows = if kind == SqlStatementKind::Write {
+                    let affected_rows = if row_mode == ResultRowMode::ReturningDml {
                         row_count as u64
                     } else {
                         0
@@ -1288,6 +1297,19 @@ fn postgres_cell_to_json(row: &PgRow, idx: usize) -> serde_json::Value {
             .try_get::<Vec<u8>, _>(idx)
             .map(|b| encode_base64_value(&b))
             .unwrap_or(serde_json::Value::Null),
+        "NUMERIC" | "DECIMAL" => {
+            if raw.format() == PgValueFormat::Text {
+                raw.as_str()
+                    .map(|s| serde_json::Value::String(s.to_owned()))
+                    .unwrap_or(serde_json::Value::Null)
+            } else if let Ok(bytes) = raw.as_bytes() {
+                decode_pg_binary_numeric(bytes)
+                    .map(serde_json::Value::String)
+                    .unwrap_or_else(|| encode_base64_value(bytes))
+            } else {
+                serde_json::Value::Null
+            }
+        }
         "UUID" => {
             if let Ok(s) = raw.as_str() {
                 serde_json::Value::String(s.to_owned())
@@ -1330,14 +1352,429 @@ fn format_uuid_bytes(bytes: &[u8]) -> Option<String> {
     ))
 }
 
-/// Detects whether a SQL statement contains an unquoted, non-comment `RETURNING` clause.
-fn sql_has_returning_clause(sql: &str, dialect: SqlDialect) -> bool {
+/// Decodes PostgreSQL's `numeric_send` binary wire format into an exact decimal string.
+///
+/// Wire layout: big-endian `(ndigits: u16, weight: i16, sign: u16, dscale: u16)` followed by
+/// `ndigits` big-endian base-10000 `u16` digits (`0..=9999`).
+pub(crate) fn decode_pg_binary_numeric(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let ndigits = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let weight = i16::from_be_bytes([bytes[2], bytes[3]]);
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let dscale = u16::from_be_bytes([bytes[6], bytes[7]]);
+
+    let expected_len = 8usize.checked_add(usize::from(ndigits).checked_mul(2)?)?;
+    if bytes.len() != expected_len {
+        return None;
+    }
+
+    const NUMERIC_POS: u16 = 0x0000;
+    const NUMERIC_NEG: u16 = 0x4000;
+    const NUMERIC_NAN: u16 = 0xC000;
+    const NUMERIC_PINF: u16 = 0xD000;
+    const NUMERIC_NINF: u16 = 0xF000;
+    const NUMERIC_DSCALE_MAX: u16 = 0x3FFF;
+
+    match sign {
+        NUMERIC_NAN => return (ndigits == 0).then(|| "NaN".to_owned()),
+        NUMERIC_PINF => return (ndigits == 0).then(|| "Infinity".to_owned()),
+        NUMERIC_NINF => return (ndigits == 0).then(|| "-Infinity".to_owned()),
+        NUMERIC_POS | NUMERIC_NEG => {}
+        _ => return None,
+    }
+
+    if dscale > NUMERIC_DSCALE_MAX {
+        return None;
+    }
+
+    let mut digits = Vec::with_capacity(usize::from(ndigits));
+    let (digit_chunks, remainder) = bytes[8..].as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for &chunk in digit_chunks {
+        let d = u16::from_be_bytes(chunk);
+        if d >= 10_000 {
+            return None;
+        }
+        digits.push(d);
+    }
+
+    let dscale_usize = usize::from(dscale);
+    if digits.is_empty() || digits.iter().all(|&d| d == 0) {
+        if dscale_usize == 0 {
+            return Some("0".to_owned());
+        }
+        let mut out = String::with_capacity(2 + dscale_usize);
+        out.push_str("0.");
+        for _ in 0..dscale_usize {
+            out.push('0');
+        }
+        return Some(out);
+    }
+
+    let is_neg = sign == NUMERIC_NEG;
+    let weight_i32 = i32::from(weight);
+    let ndigits_i32 = digits.len() as i32;
+    let mut out = String::new();
+    if is_neg {
+        out.push('-');
+    }
+
+    if weight_i32 < 0 {
+        out.push('0');
+    } else {
+        let mut wrote_int = false;
+        for group_idx in 0..=weight_i32 {
+            let d = if group_idx < ndigits_i32 {
+                digits[group_idx as usize]
+            } else {
+                0
+            };
+            if !wrote_int {
+                if d != 0 {
+                    let _ = write!(out, "{d}");
+                    wrote_int = true;
+                }
+            } else {
+                let _ = write!(out, "{d:04}");
+            }
+        }
+        if !wrote_int {
+            out.push('0');
+        }
+    }
+
+    if dscale_usize > 0 {
+        out.push('.');
+        let mut remaining = dscale_usize;
+        let mut frac_group: i32 = 1;
+        while remaining > 0 {
+            let digit_idx = weight_i32 + frac_group;
+            let d = if digit_idx >= 0 && digit_idx < ndigits_i32 {
+                digits[digit_idx as usize]
+            } else {
+                0
+            };
+            let group_chars = [
+                (b'0' + (d / 1000) as u8) as char,
+                (b'0' + ((d / 100) % 10) as u8) as char,
+                (b'0' + ((d / 10) % 10) as u8) as char,
+                (b'0' + (d % 10) as u8) as char,
+            ];
+            let take = remaining.min(4);
+            for ch in group_chars.iter().take(take) {
+                out.push(*ch);
+            }
+            remaining -= take;
+            frac_group += 1;
+        }
+    }
+
+    Some(out)
+}
+
+/// Execution mode deciding whether a SQL statement should be streamed for result rows
+/// (`fetch`) or executed for mutation counts only (`execute`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultRowMode {
+    /// Query-like statement returning result rows with `affected_rows = 0`
+    /// (e.g., locking `SELECT`, `EXPLAIN`, `SHOW`, query `PRAGMA`, writable CTE + `SELECT`).
+    RowsOnly,
+    /// DML statement (`INSERT`/`UPDATE`/`DELETE`/`MERGE`/`REPLACE`) with top-level `RETURNING`
+    /// returning result rows and setting `affected_rows = rows.len()`.
+    ReturningDml,
+    /// Non-row-returning statement executed via `execute()` to capture `affected_rows` and
+    /// `last_insert_id`.
+    ExecuteOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowModeToken {
+    Word(String),
+    QuotedIdent,
+    StringLiteral,
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Equals,
+    Semicolon,
+    Other,
+}
+
+/// Classifies whether a SQL statement produces result rows (`RowsOnly` / `ReturningDml`)
+/// or only mutation counts (`ExecuteOnly`), using lexical rules synchronized with `bank_guard`.
+pub(crate) fn classify_sql_result_row_mode(sql: &str, dialect: SqlDialect) -> ResultRowMode {
+    let tokens = tokenize_row_mode_sql(sql, dialect);
+    let stmt = match tokens.iter().position(|tok| *tok == RowModeToken::Semicolon) {
+        Some(pos) => &tokens[..pos],
+        None => &tokens[..],
+    };
+    let Some(first) = stmt.first() else {
+        return ResultRowMode::ExecuteOnly;
+    };
+
+    if matches!(first, RowModeToken::Word(w) if w == "WITH") {
+        let Some(main_stmt) = skip_with_ctes(stmt) else {
+            return ResultRowMode::ExecuteOnly;
+        };
+        return classify_non_cte_statement(main_stmt, dialect);
+    }
+
+    classify_non_cte_statement(stmt, dialect)
+}
+
+fn classify_non_cte_statement(tokens: &[RowModeToken], dialect: SqlDialect) -> ResultRowMode {
+    match tokens.first() {
+        Some(RowModeToken::Word(w)) => match w.as_str() {
+            "SELECT" => {
+                if has_top_level_into(tokens, 0) {
+                    ResultRowMode::ExecuteOnly
+                } else {
+                    ResultRowMode::RowsOnly
+                }
+            }
+            "VALUES" | "TABLE" | "EXPLAIN" | "SHOW" => ResultRowMode::RowsOnly,
+            "PRAGMA" if dialect == SqlDialect::Sqlite => {
+                if tokens.contains(&RowModeToken::Equals) {
+                    ResultRowMode::ExecuteOnly
+                } else {
+                    ResultRowMode::RowsOnly
+                }
+            }
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" => {
+                if has_top_level_returning(tokens) {
+                    ResultRowMode::ReturningDml
+                } else {
+                    ResultRowMode::ExecuteOnly
+                }
+            }
+            _ => ResultRowMode::ExecuteOnly,
+        },
+        Some(RowModeToken::LParen) => {
+            let lead_parens = tokens
+                .iter()
+                .take_while(|tok| **tok == RowModeToken::LParen)
+                .count();
+            match tokens.get(lead_parens) {
+                Some(RowModeToken::Word(w)) if w == "SELECT" => {
+                    if has_top_level_into(&tokens[lead_parens..], 0) {
+                        ResultRowMode::ExecuteOnly
+                    } else {
+                        ResultRowMode::RowsOnly
+                    }
+                }
+                Some(RowModeToken::Word(w)) if matches!(w.as_str(), "VALUES" | "TABLE") => {
+                    ResultRowMode::RowsOnly
+                }
+                _ => ResultRowMode::ExecuteOnly,
+            }
+        }
+        _ => ResultRowMode::ExecuteOnly,
+    }
+}
+
+fn skip_with_ctes(tokens: &[RowModeToken]) -> Option<&[RowModeToken]> {
+    let mut i = 1usize;
+    if matches!(tokens.get(i), Some(RowModeToken::Word(w)) if w == "RECURSIVE") {
+        i += 1;
+    }
+
+    loop {
+        // CTE name: unquoted or quoted identifier
+        match tokens.get(i) {
+            Some(RowModeToken::Word(_) | RowModeToken::QuotedIdent) => i += 1,
+            _ => return None,
+        }
+
+        // Optional column list `(col1, col2, ...)`
+        if tokens.get(i) == Some(&RowModeToken::LParen) {
+            i = skip_balanced_parens(tokens, i)?;
+        }
+
+        // `AS`
+        if !matches!(tokens.get(i), Some(RowModeToken::Word(w)) if w == "AS") {
+            return None;
+        }
+        i += 1;
+
+        // Optional `[NOT] MATERIALIZED`
+        if matches!(tokens.get(i), Some(RowModeToken::Word(w)) if w == "NOT")
+            && matches!(tokens.get(i + 1), Some(RowModeToken::Word(w)) if w == "MATERIALIZED")
+        {
+            i += 2;
+        } else if matches!(tokens.get(i), Some(RowModeToken::Word(w)) if w == "MATERIALIZED") {
+            i += 1;
+        }
+
+        // Required CTE subquery `( ... )`
+        if tokens.get(i) != Some(&RowModeToken::LParen) {
+            return None;
+        }
+        i = skip_balanced_parens(tokens, i)?;
+
+        // Optional PostgreSQL `SEARCH ...` / `CYCLE ...` clauses after a CTE body
+        while matches!(tokens.get(i), Some(RowModeToken::Word(w)) if matches!(w.as_str(), "SEARCH" | "CYCLE"))
+        {
+            i += 1;
+            while let Some(tok) = tokens.get(i) {
+                match tok {
+                    RowModeToken::Comma => break,
+                    RowModeToken::LParen => {
+                        i = skip_balanced_parens(tokens, i)?;
+                    }
+                    RowModeToken::Word(w)
+                        if matches!(
+                            w.as_str(),
+                            "SELECT"
+                                | "VALUES"
+                                | "TABLE"
+                                | "INSERT"
+                                | "UPDATE"
+                                | "DELETE"
+                                | "MERGE"
+                                | "REPLACE"
+                                | "SEARCH"
+                                | "CYCLE"
+                        ) =>
+                    {
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+
+        if tokens.get(i) == Some(&RowModeToken::Comma) {
+            i += 1;
+            continue;
+        }
+        return Some(&tokens[i..]);
+    }
+}
+
+fn skip_balanced_parens(tokens: &[RowModeToken], open_idx: usize) -> Option<usize> {
+    if tokens.get(open_idx) != Some(&RowModeToken::LParen) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while let Some(tok) = tokens.get(i) {
+        match tok {
+            RowModeToken::LParen => depth += 1,
+            RowModeToken::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_top_level_into(tokens: &[RowModeToken], target_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut prev_was_dot = false;
+    for tok in tokens {
+        match tok {
+            RowModeToken::LParen => {
+                depth += 1;
+                prev_was_dot = false;
+            }
+            RowModeToken::RParen => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                prev_was_dot = false;
+            }
+            RowModeToken::Dot => {
+                prev_was_dot = true;
+            }
+            RowModeToken::Word(w) => {
+                if depth == target_depth && w == "INTO" && !prev_was_dot {
+                    return true;
+                }
+                prev_was_dot = false;
+            }
+            _ => {
+                prev_was_dot = false;
+            }
+        }
+    }
+    false
+}
+
+fn has_top_level_returning(tokens: &[RowModeToken]) -> bool {
+    let mut depth = 0usize;
+    let mut prev_was_dot = false;
+    let mut prev_word: Option<&str> = None;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok {
+            RowModeToken::LParen => {
+                depth += 1;
+                prev_was_dot = false;
+                prev_word = None;
+            }
+            RowModeToken::RParen => {
+                depth = depth.saturating_sub(1);
+                prev_was_dot = false;
+                prev_word = None;
+            }
+            RowModeToken::Dot => {
+                prev_was_dot = true;
+                prev_word = None;
+            }
+            RowModeToken::Word(word) => {
+                if depth == 0
+                    && word == "RETURNING"
+                    && !prev_was_dot
+                    && !prev_word.is_some_and(|w| {
+                        matches!(
+                            w,
+                            "SET"
+                                | "WHERE"
+                                | "AND"
+                                | "OR"
+                                | "ON"
+                                | "AS"
+                                | "BY"
+                                | "FROM"
+                                | "INTO"
+                                | "TABLE"
+                                | "COLUMN"
+                                | "UPDATE"
+                        )
+                    })
+                    && tokens.get(idx + 1) != Some(&RowModeToken::Equals)
+                {
+                    return true;
+                }
+                prev_was_dot = false;
+                prev_word = Some(word.as_str());
+            }
+            _ => {
+                prev_was_dot = false;
+                prev_word = None;
+            }
+        }
+    }
+
+    false
+}
+
+fn tokenize_row_mode_sql(sql: &str, dialect: SqlDialect) -> Vec<RowModeToken> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut idx = 0usize;
-    let mut paren_depth = 0usize;
-    let mut prev_was_dot = false;
-    let mut prev_word: Option<&str> = None;
+    let mut tokens = Vec::new();
 
     while idx < len {
         let byte = bytes[idx];
@@ -1394,16 +1831,16 @@ fn sql_has_returning_clause(sql: &str, dialect: SqlDialect) -> bool {
             continue;
         }
 
-        // PostgreSQL escape string `E'...'`
+        // PostgreSQL escape string `E'...'` (guarded against identifier suffix like `col$e'...'`)
         if dialect == SqlDialect::Postgres
             && matches!(byte, b'E' | b'e')
             && idx + 1 < len
             && bytes[idx + 1] == b'\''
+            && !is_preceded_by_ident(sql, idx, dialect)
         {
             idx += 2;
             skip_quoted(sql, &mut idx, b'\'', true);
-            prev_was_dot = false;
-            prev_word = None;
+            tokens.push(RowModeToken::StringLiteral);
             continue;
         }
 
@@ -1411,8 +1848,7 @@ fn sql_has_returning_clause(sql: &str, dialect: SqlDialect) -> bool {
         if byte == b'\'' {
             idx += 1;
             skip_quoted(sql, &mut idx, b'\'', dialect == SqlDialect::Mysql);
-            prev_was_dot = false;
-            prev_word = None;
+            tokens.push(RowModeToken::StringLiteral);
             continue;
         }
 
@@ -1420,8 +1856,7 @@ fn sql_has_returning_clause(sql: &str, dialect: SqlDialect) -> bool {
         if byte == b'"' {
             idx += 1;
             skip_quoted(sql, &mut idx, b'"', dialect == SqlDialect::Mysql);
-            prev_was_dot = false;
-            prev_word = None;
+            tokens.push(RowModeToken::QuotedIdent);
             continue;
         }
 
@@ -1429,8 +1864,7 @@ fn sql_has_returning_clause(sql: &str, dialect: SqlDialect) -> bool {
         if matches!(dialect, SqlDialect::Mysql | SqlDialect::Sqlite) && byte == b'`' {
             idx += 1;
             skip_quoted(sql, &mut idx, b'`', false);
-            prev_was_dot = false;
-            prev_word = None;
+            tokens.push(RowModeToken::QuotedIdent);
             continue;
         }
 
@@ -1444,98 +1878,119 @@ fn sql_has_returning_clause(sql: &str, dialect: SqlDialect) -> bool {
                 }
                 idx += 1;
             }
-            prev_was_dot = false;
-            prev_word = None;
+            tokens.push(RowModeToken::QuotedIdent);
             continue;
         }
 
-        // PostgreSQL dollar-quoted string `$tag$...$tag$`
+        // PostgreSQL dollar-quoted string `$tag$...$tag$` (guarded against embedded `$` in idents)
         if dialect == SqlDialect::Postgres && byte == b'$' {
-            if let Some(delim) = parse_dollar_delim(&sql[idx..]) {
-                let body_start = idx + delim.len();
-                if let Some(rel_end) = sql[body_start..].find(delim) {
-                    idx = body_start + rel_end + delim.len();
-                } else {
-                    idx = len;
+            if !is_preceded_by_ident(sql, idx, dialect) {
+                if let Some(delim) = parse_dollar_quote_delimiter(&sql[idx..]) {
+                    let body_start = idx + delim.len();
+                    if let Some(rel_end) = sql[body_start..].find(delim) {
+                        idx = body_start + rel_end + delim.len();
+                    } else {
+                        idx = len;
+                    }
+                    tokens.push(RowModeToken::StringLiteral);
+                    continue;
                 }
-                prev_was_dot = false;
-                prev_word = None;
-                continue;
             }
-        }
-
-        if byte == b'(' {
-            paren_depth = paren_depth.saturating_add(1);
-            prev_was_dot = false;
-            prev_word = None;
             idx += 1;
+            tokens.push(RowModeToken::Other);
             continue;
         }
 
-        if byte == b')' {
-            paren_depth = paren_depth.saturating_sub(1);
-            prev_was_dot = false;
-            prev_word = None;
-            idx += 1;
-            continue;
-        }
-
-        if byte == b'.' {
-            prev_was_dot = true;
-            prev_word = None;
-            idx += 1;
-            continue;
-        }
-
-        if byte.is_ascii_alphabetic() || byte == b'_' {
-            let start = idx;
-            idx += 1;
-            while idx < len
-                && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_' || bytes[idx] == b'$')
-            {
+        // Numeric literal: `123`, `1.5`, `.5`, `1.e-3`
+        if byte.is_ascii_digit()
+            || (byte == b'.' && idx + 1 < len && bytes[idx + 1].is_ascii_digit())
+        {
+            while idx < len && bytes[idx].is_ascii_digit() {
                 idx += 1;
             }
-            let word = &sql[start..idx];
-            if paren_depth == 0
-                && word.eq_ignore_ascii_case("RETURNING")
-                && !prev_was_dot
-                && !prev_word.is_some_and(|w| {
-                    matches!(
-                        w.to_ascii_uppercase().as_str(),
-                        "SET"
-                            | "WHERE"
-                            | "AND"
-                            | "OR"
-                            | "ON"
-                            | "AS"
-                            | "BY"
-                            | "FROM"
-                            | "INTO"
-                            | "TABLE"
-                            | "COLUMN"
-                            | "UPDATE"
-                    )
-                })
-            {
-                let next_non_ws = bytes[idx..].iter().find(|b| !b.is_ascii_whitespace());
-                if next_non_ws != Some(&b'=') {
-                    return true;
+            if idx < len && bytes[idx] == b'.' {
+                idx += 1;
+                while idx < len && bytes[idx].is_ascii_digit() {
+                    idx += 1;
                 }
             }
-            prev_was_dot = false;
-            prev_word = Some(word);
+            if idx < len && matches!(bytes[idx], b'e' | b'E') {
+                let mut exp_idx = idx + 1;
+                if exp_idx < len && matches!(bytes[exp_idx], b'+' | b'-') {
+                    exp_idx += 1;
+                }
+                let digit_start = exp_idx;
+                while exp_idx < len && bytes[exp_idx].is_ascii_digit() {
+                    exp_idx += 1;
+                }
+                if exp_idx > digit_start {
+                    idx = exp_idx;
+                }
+            }
+            tokens.push(RowModeToken::Other);
             continue;
         }
 
-        prev_was_dot = false;
-        prev_word = None;
+        match byte {
+            b'(' => {
+                idx += 1;
+                tokens.push(RowModeToken::LParen);
+                continue;
+            }
+            b')' => {
+                idx += 1;
+                tokens.push(RowModeToken::RParen);
+                continue;
+            }
+            b',' => {
+                idx += 1;
+                tokens.push(RowModeToken::Comma);
+                continue;
+            }
+            b'.' => {
+                idx += 1;
+                tokens.push(RowModeToken::Dot);
+                continue;
+            }
+            b'=' => {
+                idx += 1;
+                tokens.push(RowModeToken::Equals);
+                continue;
+            }
+            b';' => {
+                idx += 1;
+                tokens.push(RowModeToken::Semicolon);
+                continue;
+            }
+            _ => {}
+        }
+
         let Some(ch) = sql[idx..].chars().next() else {
             break;
         };
+        if ch.is_whitespace() {
+            idx += ch.len_utf8();
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let start = idx;
+            idx += ch.len_utf8();
+            while let Some(next_ch) = sql[idx..].chars().next() {
+                if next_ch.is_alphanumeric() || next_ch == '_' || next_ch == '$' {
+                    idx += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(RowModeToken::Word(sql[start..idx].to_ascii_uppercase()));
+            continue;
+        }
+
         idx += ch.len_utf8();
+        tokens.push(RowModeToken::Other);
     }
 
-    false
+    tokens
 }
 
 fn skip_quoted(sql: &str, idx: &mut usize, quote: u8, allow_backslash: bool) {
@@ -1560,28 +2015,6 @@ fn skip_quoted(sql: &str, idx: &mut usize, quote: u8, allow_backslash: bool) {
         } else {
             *idx += 1;
         }
-    }
-}
-
-fn parse_dollar_delim(slice: &str) -> Option<&str> {
-    let bytes = slice.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'$' {
-        return None;
-    }
-    if bytes[1] == b'$' {
-        return Some(&slice[..2]);
-    }
-    if !(bytes[1].is_ascii_alphabetic() || bytes[1] == b'_') {
-        return None;
-    }
-    let mut end = 2usize;
-    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-        end += 1;
-    }
-    if end < bytes.len() && bytes[end] == b'$' {
-        Some(&slice[..=end])
-    } else {
-        None
     }
 }
 
@@ -1807,39 +2240,358 @@ mod tests {
     }
 
     #[test]
-    fn returning_clause_detector_ignores_quotes_comments_and_assignments() {
-        assert!(sql_has_returning_clause(
-            "INSERT INTO t (a) VALUES (1) RETURNING id",
-            SqlDialect::Postgres
-        ));
-        assert!(sql_has_returning_clause(
-            "DELETE FROM t WHERE id = ? returning *",
-            SqlDialect::Sqlite
-        ));
-        assert!(!sql_has_returning_clause(
-            "INSERT INTO t (note) VALUES ('RETURNING id')",
-            SqlDialect::Postgres
-        ));
-        assert!(!sql_has_returning_clause(
-            "INSERT INTO t (note) VALUES ($$RETURNING id$$)",
-            SqlDialect::Postgres
-        ));
-        assert!(!sql_has_returning_clause(
-            "UPDATE t SET returning = 1 -- RETURNING id",
-            SqlDialect::Sqlite
-        ));
-        assert!(!sql_has_returning_clause(
-            "UPDATE t SET t.returning = 1 /* RETURNING * */",
-            SqlDialect::Postgres
-        ));
-        assert!(!sql_has_returning_clause(
-            "INSERT INTO t (returning) VALUES (1)",
-            SqlDialect::Sqlite
-        ));
-        assert!(!sql_has_returning_clause(
-            "DELETE FROM t WHERE returning IS NULL",
-            SqlDialect::Postgres
-        ));
+    fn result_row_mode_classifier_handles_returning_locking_select_cte_explain_and_pragma() {
+        // DML with top-level RETURNING -> ReturningDml
+        assert_eq!(
+            classify_sql_result_row_mode(
+                "INSERT INTO t (a) VALUES (1) RETURNING id",
+                SqlDialect::Postgres
+            ),
+            ResultRowMode::ReturningDml
+        );
+        assert_eq!(
+            classify_sql_result_row_mode(
+                "DELETE FROM t WHERE id = ? returning *",
+                SqlDialect::Sqlite
+            ),
+            ResultRowMode::ReturningDml
+        );
+        assert_eq!(
+            classify_sql_result_row_mode(
+                "WITH cte AS (SELECT 1 AS id) DELETE FROM t WHERE id IN (SELECT id FROM cte) RETURNING id",
+                SqlDialect::Postgres
+            ),
+            ResultRowMode::ReturningDml
+        );
+        assert_eq!(
+            classify_sql_result_row_mode(
+                "UPDATE t SET a = 1 WHERE col = a$b$ RETURNING id -- $b$",
+                SqlDialect::Postgres
+            ),
+            ResultRowMode::ReturningDml
+        );
+
+        // Non-returning DML -> ExecuteOnly
+        for (sql, dialect) in [
+            ("INSERT INTO t (note) VALUES ('RETURNING id')", SqlDialect::Postgres),
+            ("INSERT INTO t (note) VALUES ($$RETURNING id$$)", SqlDialect::Postgres),
+            ("UPDATE t SET returning = 1 -- RETURNING id", SqlDialect::Sqlite),
+            ("UPDATE t SET t.returning = 1 /* RETURNING * */", SqlDialect::Postgres),
+            ("INSERT INTO t (returning) VALUES (1)", SqlDialect::Sqlite),
+            ("DELETE FROM t WHERE returning IS NULL", SqlDialect::Postgres),
+            ("WITH cte AS (SELECT 1) DELETE FROM t", SqlDialect::Postgres),
+            ("WITH cte AS (INSERT INTO a VALUES (1) RETURNING id) UPDATE b SET x = 1", SqlDialect::Postgres),
+            ("SELECT * INTO backup FROM t", SqlDialect::Postgres),
+            ("SELECT a INTO @v FROM t", SqlDialect::Mysql),
+            ("WITH cte AS (DELETE FROM t RETURNING id) SELECT * INTO backup FROM cte", SqlDialect::Postgres),
+            ("PRAGMA foreign_keys = ON", SqlDialect::Sqlite),
+            ("PRAGMA main.journal_mode = WAL", SqlDialect::Sqlite),
+        ] {
+            assert_eq!(
+                classify_sql_result_row_mode(sql, dialect),
+                ResultRowMode::ExecuteOnly,
+                "expected ExecuteOnly for `{sql}` ({dialect:?})"
+            );
+        }
+
+        // Row-producing statements under is_write = true -> RowsOnly
+        for (sql, dialect) in [
+            ("SELECT * FROM t FOR UPDATE", SqlDialect::Postgres),
+            ("SELECT * FROM t FOR SHARE", SqlDialect::Postgres),
+            ("SELECT * FROM t LOCK IN SHARE MODE", SqlDialect::Mysql),
+            ("SELECT t.into FROM t FOR UPDATE", SqlDialect::Postgres),
+            ("SELECT * FROM t AS a$b$ FOR UPDATE -- $b$", SqlDialect::Postgres),
+            (
+                "WITH cte AS (DELETE FROM t RETURNING id) SELECT * FROM cte",
+                SqlDialect::Postgres,
+            ),
+            (
+                "WITH RECURSIVE a(x) AS MATERIALIZED (SELECT 1), b AS NOT MATERIALIZED (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM b",
+                SqlDialect::Postgres,
+            ),
+            ("EXPLAIN ANALYZE DELETE FROM t", SqlDialect::Postgres),
+            ("EXPLAIN QUERY PLAN INSERT INTO t (a) VALUES (1)", SqlDialect::Sqlite),
+            ("SHOW CREATE TABLE t", SqlDialect::Mysql),
+            ("PRAGMA table_info(t)", SqlDialect::Sqlite),
+            ("PRAGMA journal_mode", SqlDialect::Sqlite),
+        ] {
+            assert_eq!(
+                classify_sql_result_row_mode(sql, dialect),
+                ResultRowMode::RowsOnly,
+                "expected RowsOnly for `{sql}` ({dialect:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_write_mode_preserves_rows_for_explain_pragma_and_returning() {
+        let policy = DesktopLocalPolicy::default();
+        let ctx = SqlConnectContext {
+            outbound_policy: &policy,
+            caller: OutboundCaller::RunnerStep,
+            local_mock_port: None,
+            max_connections: 1,
+            timeout_ms: 5_000,
+            sqlite_root: None,
+        };
+        let ds = make_ds(DataSourceType::Sqlite, "", None, ":memory:");
+        let pool = connect_sql_pool(&ds, None, &ctx)
+            .await
+            .expect("connect sqlite :memory:");
+
+        let create = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)".to_owned(),
+            params: Vec::new(),
+        };
+        execute_sql_query(&pool, &create, SqlStatementKind::Write, None, 5_000, None)
+            .await
+            .expect("create items");
+
+        // 1. EXPLAIN QUERY PLAN INSERT ... SELECT & EXPLAIN INSERT under Write must return plan rows
+        let explain_insert = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "EXPLAIN QUERY PLAN INSERT INTO items (name) SELECT name FROM items".to_owned(),
+            params: Vec::new(),
+        };
+        let explain_res = execute_sql_query(
+            &pool,
+            &explain_insert,
+            SqlStatementKind::Write,
+            None,
+            5_000,
+            None,
+        )
+        .await
+        .expect("EXPLAIN QUERY PLAN INSERT ... SELECT should return rows");
+        assert!(
+            explain_res.row_count >= 1,
+            "expected plan rows, got {explain_res:?}"
+        );
+        assert_eq!(explain_res.affected_rows, 0);
+
+        let explain_bytecode = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "EXPLAIN INSERT INTO items (name) VALUES ('widget')".to_owned(),
+            params: Vec::new(),
+        };
+        let bytecode_res = execute_sql_query(
+            &pool,
+            &explain_bytecode,
+            SqlStatementKind::Write,
+            None,
+            5_000,
+            None,
+        )
+        .await
+        .expect("EXPLAIN INSERT should return bytecode plan rows");
+        assert!(
+            bytecode_res.row_count >= 1,
+            "expected bytecode rows, got {bytecode_res:?}"
+        );
+        assert_eq!(bytecode_res.affected_rows, 0);
+
+        // 2. PRAGMA table_info(items) under Write must return schema rows
+        let pragma_info = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "PRAGMA table_info(items)".to_owned(),
+            params: Vec::new(),
+        };
+        let pragma_res = execute_sql_query(
+            &pool,
+            &pragma_info,
+            SqlStatementKind::Write,
+            None,
+            5_000,
+            None,
+        )
+        .await
+        .expect("PRAGMA table_info should return column rows");
+        assert_eq!(pragma_res.row_count, 2);
+        assert_eq!(pragma_res.affected_rows, 0);
+        let col_names: Vec<&str> = pragma_res
+            .rows
+            .iter()
+            .filter_map(|row| row.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(col_names, vec!["id", "name"]);
+
+        // 3. PRAGMA foreign_keys = ON executes cleanly, then query PRAGMA foreign_keys returns row
+        let pragma_set = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "PRAGMA foreign_keys = ON".to_owned(),
+            params: Vec::new(),
+        };
+        let set_res = execute_sql_query(
+            &pool,
+            &pragma_set,
+            SqlStatementKind::Write,
+            None,
+            5_000,
+            None,
+        )
+        .await
+        .expect("PRAGMA foreign_keys = ON should succeed");
+        assert_eq!(set_res.row_count, 0);
+
+        let pragma_get = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "PRAGMA foreign_keys".to_owned(),
+            params: Vec::new(),
+        };
+        let get_res = execute_sql_query(
+            &pool,
+            &pragma_get,
+            SqlStatementKind::Write,
+            None,
+            5_000,
+            None,
+        )
+        .await
+        .expect("PRAGMA foreign_keys query should return row");
+        assert_eq!(get_res.row_count, 1);
+        assert_eq!(get_res.rows[0].get("foreign_keys"), Some(&json!(1)));
+
+        // 4. INSERT ... RETURNING id, name returns inserted row and sets affected_rows = 1
+        let insert_returning = CompiledSqlQuery {
+            dialect: SqlDialect::Sqlite,
+            sql: "INSERT INTO items (name) VALUES (?) RETURNING id, name".to_owned(),
+            params: vec![SqlBindValue::String("alpha".to_owned())],
+        };
+        let ret_res = execute_sql_query(
+            &pool,
+            &insert_returning,
+            SqlStatementKind::Write,
+            None,
+            5_000,
+            None,
+        )
+        .await
+        .expect("INSERT ... RETURNING should return row");
+        assert_eq!(ret_res.row_count, 1);
+        assert_eq!(ret_res.affected_rows, 1);
+        assert_eq!(ret_res.rows[0].get("id"), Some(&json!(1)));
+        assert_eq!(ret_res.rows[0].get("name"), Some(&json!("alpha")));
+
+        pool.close().await;
+    }
+
+    #[test]
+    fn decode_pg_binary_numeric_handles_exact_decimals_specials_and_malformed_bytes() {
+        fn encode_pg_numeric(weight: i16, sign: u16, dscale: u16, digits: &[u16]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + digits.len() * 2);
+            out.extend_from_slice(&(digits.len() as u16).to_be_bytes());
+            out.extend_from_slice(&weight.to_be_bytes());
+            out.extend_from_slice(&sign.to_be_bytes());
+            out.extend_from_slice(&dscale.to_be_bytes());
+            for &d in digits {
+                out.extend_from_slice(&d.to_be_bytes());
+            }
+            out
+        }
+
+        // Zero with and without fractional scale
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0x0000, 0, &[])),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0x0000, 2, &[])),
+            Some("0.00".to_owned())
+        );
+
+        // Positive and negative integers
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0x0000, 0, &[42])),
+            Some("42".to_owned())
+        );
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0x4000, 0, &[42])),
+            Some("-42".to_owned())
+        );
+
+        // Multi-group decimals and negative sub-1 decimals
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(1, 0x0000, 4, &[1, 2345, 6700])),
+            Some("12345.6700".to_owned())
+        );
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(-1, 0x4000, 3, &[50])),
+            Some("-0.005".to_owned())
+        );
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(-2, 0x0000, 7, &[50])),
+            Some("0.0000005".to_owned())
+        );
+
+        // Large high-precision values (including stripped trailing zero integer groups)
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(5, 0x0000, 0, &[1])),
+            Some("100000000000000000000".to_owned())
+        );
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(
+                5,
+                0x0000,
+                8,
+                &[1, 0, 0, 0, 0, 0, 1234, 5678]
+            )),
+            Some("100000000000000000000.12345678".to_owned())
+        );
+
+        // Special IEEE-like PG NUMERIC values
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0xC000, 0, &[])),
+            Some("NaN".to_owned())
+        );
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0xD000, 0, &[])),
+            Some("Infinity".to_owned())
+        );
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0xF000, 0, &[])),
+            Some("-Infinity".to_owned())
+        );
+
+        // Malformed wire payloads -> None
+        assert_eq!(decode_pg_binary_numeric(&[]), None);
+        assert_eq!(decode_pg_binary_numeric(&[0, 1, 0, 0, 0, 0, 0]), None);
+        // Declared ndigits=1 but missing digit payload
+        assert_eq!(decode_pg_binary_numeric(&[0, 1, 0, 0, 0, 0, 0, 0]), None);
+        // Digit >= 10_000
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0x0000, 0, &[10_000])),
+            None
+        );
+        // Unknown sign
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0x1234, 0, &[1])),
+            None
+        );
+        // Special sign with non-zero ndigits
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0xC000, 0, &[1])),
+            None
+        );
+        // dscale > 0x3FFF
+        assert_eq!(
+            decode_pg_binary_numeric(&encode_pg_numeric(0, 0x0000, 0x4000, &[1])),
+            None
+        );
+    }
+
+    #[test]
+    fn build_policy_url_rejects_server_managed_database_name() {
+        let ds = make_ds(
+            DataSourceType::Postgres,
+            "db.example.com",
+            Some(5432),
+            "<server-managed>",
+        );
+        let err = build_policy_url_for_datasource(&ds)
+            .expect_err("<server-managed> database_name must be rejected");
+        assert_eq!(err.code, "runner.datasource_server_managed");
+        assert!(err.en.is_ascii());
     }
 
     #[tokio::test]

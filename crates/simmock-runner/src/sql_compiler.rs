@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use simmock_template::TemplateEngine;
 
-use crate::bank_guard::SqlDialect;
+use crate::bank_guard::{is_preceded_by_ident, parse_dollar_quote_delimiter, SqlDialect};
 use crate::error::{self, BilingualError};
 
 /// Strongly typed SQL bind parameter produced from template evaluation or explicit arguments.
@@ -515,6 +515,7 @@ struct MysqlMarkerSpan {
 
 struct MysqlModeScan {
     lex_clean: bool,
+    saw_conditional_comment: bool,
     markers: Vec<MysqlMarkerSpan>,
     semicolons: Vec<usize>,
 }
@@ -531,6 +532,16 @@ fn verify_mysql_mode_consistency(
         ("ANSI_QUOTES", true, false),
     ] {
         let alt = scan_mysql_mode_markers(sql_template, single_backslash, double_backslash);
+        if alt.saw_conditional_comment {
+            return Err(error::sql_compile_failed(
+                format!(
+                    "MySQL 反斜杠转义引号在 `{mode_name}` 模式下暴露了被禁止的可执行条件注释 `/*! ... */` 或 `/*M! ... */`"
+                ),
+                format!(
+                    "MySQL backslash-escaped quote exposes forbidden executable conditional comment `/*! ... */` or `/*M! ... */` under `{mode_name}`"
+                ),
+            ));
+        }
         let diverges_cleanly = alt.lex_clean && alt.markers.as_slice() != primary_markers;
         let exposes_hidden_marker = alt
             .markers
@@ -566,6 +577,7 @@ fn scan_mysql_mode_markers(
     let mut semicolons = Vec::new();
     let mut idx = 0usize;
     let mut lex_clean = true;
+    let mut saw_conditional_comment = false;
 
     while idx < len {
         let byte = bytes[idx];
@@ -593,6 +605,15 @@ fn scan_mysql_mode_markers(
         }
 
         if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            let is_mysql_exec = idx + 2 < len && bytes[idx + 2] == b'!';
+            let is_mariadb_exec = idx + 3 < len
+                && matches!(bytes[idx + 2], b'M' | b'm')
+                && bytes[idx + 3] == b'!';
+            if is_mysql_exec || is_mariadb_exec {
+                saw_conditional_comment = true;
+                lex_clean = false;
+                break;
+            }
             idx += 2;
             let mut closed = false;
             while idx < len {
@@ -702,15 +723,10 @@ fn scan_mysql_mode_markers(
 
     MysqlModeScan {
         lex_clean,
+        saw_conditional_comment,
         markers,
         semicolons,
     }
-}
-
-fn is_preceded_by_ident(sql: &str, idx: usize, dialect: SqlDialect) -> bool {
-    sql[..idx].chars().next_back().is_some_and(|c| {
-        c.is_alphanumeric() || c == '_' || (dialect == SqlDialect::Postgres && c == '$')
-    })
 }
 
 fn scan_quoted_literal(
@@ -742,28 +758,6 @@ fn scan_quoted_literal(
         }
     }
     false
-}
-
-fn parse_dollar_quote_delimiter(slice: &str) -> Option<&str> {
-    let bytes = slice.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'$' {
-        return None;
-    }
-    if bytes[1] == b'$' {
-        return Some(&slice[..2]);
-    }
-    if !(bytes[1].is_ascii_alphabetic() || bytes[1] == b'_') {
-        return None;
-    }
-    let mut end = 2usize;
-    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-        end += 1;
-    }
-    if end < bytes.len() && bytes[end] == b'$' {
-        Some(&slice[..=end])
-    } else {
-        None
-    }
 }
 
 fn scan_balanced_expr(
@@ -1444,6 +1438,26 @@ mod tests {
                 "SELECT 'a\\'b', ${vars.x}, 'c\\'d' FROM t",
                 vec![],
             ),
+            (
+                "single-quote backslash exposes MySQL /*! conditional comment under NO_BACKSLASH_ESCAPES",
+                "SELECT 'a\\' /*!50000 ${vars.x} */ -- '",
+                vec![],
+            ),
+            (
+                "single-quote backslash exposes MariaDB /*M! conditional comment under NO_BACKSLASH_ESCAPES",
+                "SELECT 'a\\' /*M!50000 ; DROP TABLE t */ -- '",
+                vec![],
+            ),
+            (
+                "single-quote backslash exposes lowercase MariaDB /*m! conditional comment",
+                "SELECT 'a\\' /*m!50000 ; DROP TABLE t */ -- '",
+                vec![],
+            ),
+            (
+                "double-quote backslash exposes MySQL /*! conditional comment under ANSI_QUOTES",
+                "SELECT \"a\\\" /*!50000 ${vars.x} */ -- \"",
+                vec![],
+            ),
         ];
 
         for (label, sql, explicit) in ambiguous_cases {
@@ -1476,5 +1490,28 @@ mod tests {
             "SELECT 'it\\'s ok', 'a\\\\' FROM t WHERE id = ?"
         );
         assert_eq!(benign.params, vec![SqlBindValue::Int(7)]);
+
+        // PostgreSQL identifiers containing `$` or ending in `$e` must not swallow following `${vars.x}`
+        for pg_sql in [
+            "SELECT 1 AS a$b$ FROM t WHERE id = ${vars.x} -- $b$",
+            "SELECT 1 AS a$$ FROM t WHERE id = ${vars.x} -- $$",
+            "SELECT 1 AS 测$b$ FROM t WHERE id = ${vars.x} -- $b$",
+            "SELECT 1 AS col$e'\\' FROM t WHERE id = ${vars.x}",
+        ] {
+            let compiled = compile_parameterized_sql(
+                pg_sql,
+                SqlDialect::Postgres,
+                &mut engine,
+                &ctx,
+                &[],
+            )
+            .unwrap_or_else(|err| panic!("PG ident `{pg_sql}` should compile cleanly: {err:?}"));
+            assert!(
+                compiled.sql.contains("$1"),
+                "expected `$1` placeholder in compiled SQL for `{pg_sql}`, got `{}`",
+                compiled.sql
+            );
+            assert_eq!(compiled.params, vec![SqlBindValue::Int(7)]);
+        }
     }
 }

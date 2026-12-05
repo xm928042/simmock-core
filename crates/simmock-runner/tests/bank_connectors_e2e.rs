@@ -2109,3 +2109,150 @@ async fn datasource_guards_type_mismatch_missing_secret_and_pool_cap() {
         DEFAULT_BANK_POOL_CONNECTIONS
     );
 }
+
+#[tokio::test]
+async fn e2e_blocks_pg_dollar_ident_bypasses_and_returns_rows_for_write_queries() {
+    let config = BankConnectorConfig::new(
+        Arc::new(DesktopLocalPolicy::default()),
+        Arc::new(MapSecretProvider::empty()),
+    );
+    let manager = BankConnectorManager::new(config);
+    let pg_ds = network_ds(
+        "pg_guard_check",
+        DataSourceType::Postgres,
+        "127.0.0.1",
+        5432,
+        "app",
+        "tester",
+        None,
+    );
+
+    // All PG dollar-in-identifier & escape-string bypass vectors must fail at the safety gate
+    // BEFORE any TCP connection is attempted.
+    let write_bypass_cases = [
+        "WITH c AS (SELECT 1 AS a$b$), d AS (DELETE FROM users RETURNING id) SELECT * FROM d -- $b$",
+        "WITH c AS (SELECT 1 AS a$$), d AS (DELETE FROM users RETURNING id) SELECT * FROM d -- $$",
+        "SELECT * FROM users AS a$b$ FOR UPDATE -- $b$",
+        "WITH c AS (SELECT 1 AS col$e'\\'), d AS (DELETE FROM users RETURNING id) SELECT * FROM d --'",
+        "WITH c AS (SELECT 1 AS 测$b$), d AS (DELETE FROM users RETURNING id) SELECT * FROM d -- $b$",
+    ];
+    for (idx, sql) in write_bypass_cases.iter().enumerate() {
+        let op = sql_op(
+            &format!("pg_ro_bypass_{idx}"),
+            &pg_ds.key,
+            sql,
+            false,
+            None,
+            vec![],
+        );
+        let err = manager
+            .execute_operation(&pg_ds, &op, &json!({}), &[])
+            .await
+            .expect_err(&format!("PG read-only gate must block `{sql}`"));
+        assert_bilingual_error(&err, "runner.write_not_allowed");
+    }
+
+    let multi_stmt_cases = [
+        "SELECT 1 AS a$b$; DROP TABLE users -- $b$",
+        "SELECT 1 AS col$e'\\'; DROP TABLE users --'",
+        "SELECT 1 AS 测$b$; DROP TABLE users -- $b$",
+    ];
+    for (idx, sql) in multi_stmt_cases.iter().enumerate() {
+        for is_write in [false, true] {
+            let op = sql_op(
+                &format!("pg_multi_bypass_{idx}_{is_write}"),
+                &pg_ds.key,
+                sql,
+                is_write,
+                None,
+                vec![],
+            );
+            let err = manager
+                .execute_operation(&pg_ds, &op, &json!({}), &[])
+                .await
+                .expect_err(&format!(
+                    "PG multi-statement gate must block `{sql}` (is_write={is_write})"
+                ));
+            assert_bilingual_error(&err, "runner.sql_multi_statement_forbidden");
+        }
+    }
+
+    // End-to-end SQLite row-returning writes (EXPLAIN QUERY PLAN INSERT, PRAGMA table_info, INSERT RETURNING)
+    let sqlite = sqlite_ds("sqlite_row_writes", ":memory:");
+    let create_op = sql_op(
+        "create_t",
+        &sqlite.key,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)",
+        true,
+        None,
+        vec![],
+    );
+    manager
+        .execute_operation(&sqlite, &create_op, &json!({}), &[])
+        .await
+        .expect("create notes table");
+
+    let explain_res = manager
+        .execute_operation(
+            &sqlite,
+            &sql_op(
+                "explain_insert",
+                &sqlite.key,
+                "EXPLAIN QUERY PLAN INSERT INTO notes (body) SELECT body FROM notes",
+                true,
+                None,
+                vec![],
+            ),
+            &json!({}),
+            &[],
+        )
+        .await
+        .expect("EXPLAIN QUERY PLAN INSERT ... SELECT must succeed");
+    let explain_sql = explain_res.sql.expect("sql result");
+    assert!(explain_sql.row_count >= 1);
+    assert_eq!(explain_sql.affected_rows, 0);
+
+    let pragma_res = manager
+        .execute_operation(
+            &sqlite,
+            &sql_op(
+                "pragma_info",
+                &sqlite.key,
+                "PRAGMA table_info(notes)",
+                true,
+                None,
+                vec![],
+            ),
+            &json!({}),
+            &[],
+        )
+        .await
+        .expect("PRAGMA table_info must return column rows");
+    let pragma_sql = pragma_res.sql.expect("sql result");
+    assert_eq!(pragma_sql.row_count, 2);
+    assert_eq!(pragma_sql.affected_rows, 0);
+
+    let returning_res = manager
+        .execute_operation(
+            &sqlite,
+            &sql_op(
+                "insert_ret",
+                &sqlite.key,
+                "INSERT INTO notes (body) VALUES (${vars.body}) RETURNING id, body",
+                true,
+                None,
+                vec![],
+            ),
+            &json!({ "vars": { "body": "saved" } }),
+            &[],
+        )
+        .await
+        .expect("INSERT ... RETURNING must return row");
+    let returning_sql = returning_res.sql.expect("sql result");
+    assert_eq!(returning_sql.row_count, 1);
+    assert_eq!(returning_sql.affected_rows, 1);
+    assert_eq!(returning_sql.rows[0].get("id"), Some(&json!(1)));
+    assert_eq!(returning_sql.rows[0].get("body"), Some(&json!("saved")));
+
+    manager.close_all().await;
+}
