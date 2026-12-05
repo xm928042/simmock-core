@@ -17,6 +17,19 @@ workspace = true
 [dependencies]
 simmock-runner = { workspace = true }
 simmock-protocol = { workspace = true }
+simmock-matcher = { workspace = true }
 simmock-template = { workspace = true }
 clap = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true }
+chrono = { workspace = true }
+url = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }

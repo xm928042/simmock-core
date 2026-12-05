@@ -1,15 +1,42 @@
 //! Command-line interface and isolated load-test worker for SimMock.
 
+mod worker_ipc;
+mod workspace;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::{json, Value};
+use simmock_matcher::{compile_linear_regex, MatchOperator, MatchType, StubCandidate};
 use simmock_protocol::{
-    project_canonical_sha256, validate_project_json_secrets, validate_project_secrets,
-    SimMockProjectEnvelope,
+    compute_project_sync_plan, compute_stats, current_rfc3339, export_api_to_curl,
+    export_native_json, export_openapi_json, export_openapi_yaml, export_postman_collection,
+    import_curl, import_har, import_native_json, import_openapi, import_postman_collection,
+    import_postman_environment, import_proto, project_canonical_sha256,
+    validate_project_json_secrets, validate_project_secrets, ApiSpec, AssetKind, BankSpec,
+    EnvironmentScope, ImportFormat as ProtocolImportFormat, ImportOptions, ImportReport,
+    LoadReportSource, ProjectMeta, ProtocolKind, ScenarioStepSpec, SimMockProjectEnvelope,
+    SyncAction, SyncEntityKind, SyncPlan, PROJECT_FORMAT,
 };
-use simmock_template::BilingualError;
+use simmock_runner::error::sanitize_ascii;
+use simmock_runner::{
+    detect_main_bank_ops, run_load_plan, scenario_report_to_junit_xml, validate_sla_rules,
+    LoadControllerConfig, MockServerConfig, MockServerHandle, RunnerHttpClient, RunnerHttpRequest,
+    ScenarioExecutor, ScenarioRunConfig, MAX_BANK_POOL_CONNECTIONS,
+};
+use simmock_template::{BilingualError, DesktopLocalPolicy, OutboundCaller, TemplateEngine};
+use url::Url;
+
+use crate::workspace::{
+    is_loopback_target_url, load_validated_project, resolve_env_base_url, scrub_bilingual_error,
+    validate_relative_asset_path, write_text_file, EnvSecretProvider,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -174,17 +201,43 @@ enum SyncCommands {
     Push(SyncPushArgs),
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum EnvScopeArg {
     Local,
     Server,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+impl EnvScopeArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Server => "server",
+        }
+    }
+
+    const fn matches_scope(self, scope: EnvironmentScope) -> bool {
+        matches!(
+            (self, scope),
+            (Self::Local, EnvironmentScope::Local) | (Self::Server, EnvironmentScope::Server)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ConflictStrategyArg {
     Abort,
     PreferLocal,
     PreferRemote,
+}
+
+impl ConflictStrategyArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Abort => "abort",
+            Self::PreferLocal => "prefer_local",
+            Self::PreferRemote => "prefer_remote",
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -214,6 +267,27 @@ struct SyncPushArgs {
     conflict: ConflictStrategyArg,
 }
 
+struct CliOutcome {
+    stdout: Option<String>,
+    exit_code: ExitCode,
+}
+
+impl CliOutcome {
+    fn ok_stdout(msg: String) -> Self {
+        Self {
+            stdout: Some(msg),
+            exit_code: ExitCode::SUCCESS,
+        }
+    }
+
+    fn silent_ok() -> Self {
+        Self {
+            stdout: None,
+            exit_code: ExitCode::SUCCESS,
+        }
+    }
+}
+
 fn format_workspace_info() -> String {
     format!(
         "simmock-cli -> ({}, {})",
@@ -222,54 +296,28 @@ fn format_workspace_info() -> String {
     )
 }
 
-fn resolve_project_file(path: &Path) -> PathBuf {
-    if path.is_dir() {
-        path.join("simmock.project.json")
-    } else {
-        path.to_path_buf()
+// ---------------------------------------------------------------------------
+// 1. validate
+// ---------------------------------------------------------------------------
+
+fn execute_validate(args: &ValidateArgs) -> Result<CliOutcome, BilingualError> {
+    let ws = load_validated_project(&args.path)?;
+
+    if args.strict {
+        run_strict_project_checks(&ws.project)?;
     }
+
+    let digest = project_canonical_sha256(&ws.project)?;
+    Ok(CliOutcome::ok_stdout(format!(
+        "OK: `{}` validated (project={}, sha256={})",
+        ws.project_file.display(),
+        ws.project.project.code,
+        digest
+    )))
 }
 
-fn execute_validate(args: &ValidateArgs) -> Result<String, BilingualError> {
-    let target = resolve_project_file(&args.path);
-    let raw = fs::read_to_string(&target).map_err(|err| {
-        BilingualError::new(
-            "cli.io_error",
-            format!("无法读取项目契约文件 `{}`: {err}", target.display()),
-            format!(
-                "Failed to read project contract file `{}`: {err}",
-                target.display()
-            ),
-        )
-    })?;
-
-    let raw_value: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
-        BilingualError::new(
-            "cli.invalid_json",
-            format!("项目契约 JSON 解析失败 `{}`: {err}", target.display()),
-            format!(
-                "Failed to parse project contract JSON `{}`: {err}",
-                target.display()
-            ),
-        )
-    })?;
-
-    validate_project_json_secrets(&raw_value)?;
-
-    let envelope: SimMockProjectEnvelope = serde_json::from_value(raw_value).map_err(|err| {
-        BilingualError::new(
-            "cli.invalid_json",
-            format!("项目契约 JSON 解析失败 `{}`: {err}", target.display()),
-            format!(
-                "Failed to parse project contract JSON `{}`: {err}",
-                target.display()
-            ),
-        )
-    })?;
-
-    validate_project_secrets(&envelope)?;
-
-    if args.strict && envelope.project.code.trim().is_empty() {
+fn run_strict_project_checks(project: &SimMockProjectEnvelope) -> Result<(), BilingualError> {
+    if project.project.code.trim().is_empty() {
         return Err(BilingualError::new(
             "protocol.empty_project_code",
             "严格校验失败：project.code 不能为空",
@@ -277,86 +325,1506 @@ fn execute_validate(args: &ValidateArgs) -> Result<String, BilingualError> {
         ));
     }
 
-    let digest = project_canonical_sha256(&envelope)?;
-    Ok(format!(
-        "OK: `{}` validated (project={}, sha256={})",
-        target.display(),
-        envelope.project.code,
-        digest
-    ))
+    let mut engine = TemplateEngine::new().with_locale(Some(project.project.faker_locale.as_str()));
+    let placeholder_ctx = build_strict_template_context(project);
+
+    for api in &project.apis {
+        if api.match_type == MatchType::Regex {
+            compile_linear_regex(&api.path)?;
+        }
+
+        validate_assertion_regexes(&api.assertions)?;
+        validate_step_regexes(&api.pre_steps)?;
+        validate_step_regexes(&api.post_steps)?;
+
+        for stub in &api.examples {
+            let candidate = StubCandidate::from_maps(
+                stub.name.clone(),
+                stub.match_mode,
+                stub.is_default,
+                stub.sort_order,
+                Some(&stub.match_headers),
+                Some(&stub.match_query),
+                Some(&stub.match_path_params),
+                Some(&stub.match_body),
+            );
+            for rule in &candidate.predicates {
+                if rule.operator == MatchOperator::Matches {
+                    if let Some(Value::String(pattern)) = &rule.expected {
+                        if !pattern.contains("${") {
+                            compile_linear_regex(pattern)?;
+                        }
+                    }
+                }
+            }
+
+            if let Some(ws_rules) = &stub.ws_rules {
+                for on_msg in &ws_rules.on_message {
+                    if on_msg.match_operator == MatchOperator::Matches
+                        && !on_msg.match_value.contains("${")
+                    {
+                        compile_linear_regex(&on_msg.match_value)?;
+                    }
+                }
+            }
+
+            validate_step_regexes(&stub.pre_steps)?;
+
+            for header_val in stub.response_headers.values() {
+                if header_val.contains("${") {
+                    if let Err(err) = engine.render_text(header_val, &placeholder_ctx) {
+                        if is_static_template_error(&err) {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+
+            if !stub.response_body.trim().is_empty() {
+                validate_stub_response_template(&mut engine, &stub.response_body, &placeholder_ctx)?;
+            }
+        }
+    }
+
+    for scenario in &project.scenarios {
+        validate_step_regexes(&scenario.setup_steps)?;
+        validate_step_regexes(&scenario.main_steps)?;
+        validate_step_regexes(&scenario.teardown_steps)?;
+    }
+
+    for plan in &project.load_plans {
+        validate_sla_rules(&plan.sla_rules)?;
+    }
+
+    Ok(())
 }
 
-fn runtime_pending(command_name: &str) -> Result<String, BilingualError> {
-    Err(BilingualError::new(
-        "cli.runtime_pending",
-        format!("命令 `{command_name}` 运行时执行器将在 Runner 迭代中接入"),
-        format!("Command `{command_name}` runtime executor is scheduled for the runner iteration"),
-    ))
+fn validate_assertion_regexes(
+    assertions: &[simmock_protocol::AssertionSpec],
+) -> Result<(), BilingualError> {
+    for assertion in assertions {
+        if assertion.operator == MatchOperator::Matches {
+            if let Some(Value::String(pattern)) = &assertion.expected {
+                if !pattern.contains("${") {
+                    compile_linear_regex(pattern)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-fn run_cli(cli: Cli) -> Result<Option<String>, BilingualError> {
+fn validate_step_regexes(steps: &[ScenarioStepSpec]) -> Result<(), BilingualError> {
+    for step in steps {
+        validate_assertion_regexes(&step.assertions)?;
+        for extract in &step.extract {
+            if extract.source.eq_ignore_ascii_case("regex") && !extract.expr.contains("${") {
+                compile_linear_regex(&extract.expr)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_strict_template_context(project: &SimMockProjectEnvelope) -> Value {
+    let mut vars = serde_json::Map::new();
+    if let Some(env) = project
+        .environments
+        .iter()
+        .find(|e| e.is_default)
+        .or_else(|| project.environments.first())
+    {
+        for v in &env.variables {
+            if !v.is_secret {
+                if let Some(val) = &v.default_value {
+                    vars.insert(v.key.clone(), Value::String(val.clone()));
+                }
+            }
+        }
+    }
+    json!({
+        "req": {
+            "method": "GET",
+            "path": "/",
+            "headers": {},
+            "query": {},
+            "path_params": {},
+            "body": {},
+        },
+        "vars": vars,
+        "csv": {},
+        "bank": {},
+    })
+}
+
+fn is_static_template_error(err: &BilingualError) -> bool {
+    !matches!(
+        err.code.as_str(),
+        "template.undefined_variable" | "template.http_disabled"
+    )
+}
+
+fn validate_stub_response_template(
+    engine: &mut TemplateEngine,
+    response_body: &str,
+    placeholder_ctx: &Value,
+) -> Result<(), BilingualError> {
+    if let Ok(parsed_json) = serde_json::from_str::<Value>(response_body) {
+        // First inspect every string leaf independently so an earlier runtime-variable reference
+        // (`${req.body.id}`) does not mask a syntax error in a sibling field.
+        validate_json_template_leaves(engine, &parsed_json, placeholder_ctx)?;
+
+        if let Err(err) = engine.render_json(&parsed_json, placeholder_ctx) {
+            if is_static_template_error(&err) {
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Err(err) = engine.render_text(response_body, placeholder_ctx) {
+        if is_static_template_error(&err) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn validate_json_template_leaves(
+    engine: &mut TemplateEngine,
+    node: &Value,
+    placeholder_ctx: &Value,
+) -> Result<(), BilingualError> {
+    match node {
+        Value::String(s) => {
+            if s.contains("${") {
+                if let Err(err) = engine.render_text(s, placeholder_ctx) {
+                    if is_static_template_error(&err) {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_json_template_leaves(engine, item, placeholder_ctx)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            // Skip inside `$raw` payloads because they are intentionally unevaluated literals.
+            if map.len() == 1 && map.contains_key("$raw") {
+                return Ok(());
+            }
+            // Validate object-level `$` directive names/typos/homoglyphs directly via empty-value probe.
+            let mut key_probe = serde_json::Map::new();
+            for key in map.keys() {
+                if key.starts_with('$') {
+                    key_probe.insert(key.clone(), Value::Null);
+                }
+            }
+            if !key_probe.is_empty() {
+                if let Err(err) = engine.render_json(&Value::Object(key_probe), placeholder_ctx) {
+                    if matches!(
+                        err.code.as_str(),
+                        "template.directive_repeat_object_key"
+                            | "template.directive_homoglyph"
+                            | "template.directive_typo"
+                            | "template.unknown_directive"
+                    ) {
+                        return Err(err);
+                    }
+                }
+            }
+            for (k, v) in map {
+                if k == "$raw" {
+                    continue;
+                }
+                validate_json_template_leaves(engine, v, placeholder_ctx)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. mock serve
+// ---------------------------------------------------------------------------
+
+async fn execute_mock_serve(args: &MockServeArgs) -> Result<CliOutcome, BilingualError> {
+    let ws = load_validated_project(&args.dir)?;
+    let ip = if args.lan {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let bind_addr = SocketAddr::new(IpAddr::V4(ip), args.port);
+
+    let cfg = MockServerConfig::new(ws.project, Arc::new(DesktopLocalPolicy::default()))
+        .with_bind_addr(bind_addr)
+        .with_asset_root(ws.workspace_dir)
+        .with_proto_sources(ws.proto_sources);
+
+    let handle = MockServerHandle::start(cfg).await?;
+
+    let ready = json!({
+        "status": "listening",
+        "addr": handle.local_addr().to_string(),
+        "port": handle.port(),
+    });
+    println!("{ready}");
+    let _ = std::io::stdout().flush();
+
+    wait_for_shutdown_signal().await;
+    handle.shutdown().await;
+    Ok(CliOutcome::silent_ok())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        match sigterm.as_mut() {
+            Some(term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            None => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. run
+// ---------------------------------------------------------------------------
+
+async fn execute_run(args: &RunArgs) -> Result<CliOutcome, BilingualError> {
+    let ws = load_validated_project(&args.dir)?;
+
+    let mut cfg = ScenarioRunConfig::new(
+        ws.project,
+        Arc::new(DesktopLocalPolicy::default()),
+        Arc::new(EnvSecretProvider),
+    )
+    .with_proto_sources(ws.proto_sources)
+    .with_sqlite_root(ws.workspace_dir);
+
+    if let Some(env_slug) = &args.env {
+        cfg = cfg.with_env_slug(env_slug.clone());
+    }
+
+    let executor = ScenarioExecutor::build(cfg).await?;
+    let report_res = executor.run_scenario(&args.scenario).await;
+    executor.close().await;
+    let report = report_res?;
+
+    if let Some(junit_path) = &args.junit {
+        let xml = scenario_report_to_junit_xml(&report);
+        write_text_file(junit_path, &xml)?;
+    }
+
+    let rendered = serde_json::to_string_pretty(&report).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.serialize_failed",
+            format!("场景执行报告序列化失败: {detail}"),
+            format!(
+                "Failed to serialize scenario report: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    Ok(CliOutcome {
+        stdout: Some(rendered),
+        exit_code: if report.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 4. load
+// ---------------------------------------------------------------------------
+
+async fn execute_load(args: &LoadArgs) -> Result<CliOutcome, BilingualError> {
+    let ws = load_validated_project(&args.dir)?;
+
+    let plan = ws
+        .project
+        .load_plans
+        .iter()
+        .find(|p| p.id == args.plan)
+        .ok_or_else(|| {
+            BilingualError::new(
+                "cli.load_plan_not_found",
+                format!("未找到标识为 `{}` 的压测计划", args.plan),
+                format!(
+                    "Load plan `{}` not found in project",
+                    sanitize_ascii(&args.plan)
+                ),
+            )
+        })?
+        .clone();
+
+    let scenario = ws
+        .project
+        .scenarios
+        .iter()
+        .find(|s| s.id == plan.scenario_id)
+        .ok_or_else(|| {
+            BilingualError::new(
+                "cli.scenario_not_found",
+                format!("压测计划引用的场景 `{}` 不存在", plan.scenario_id),
+                format!(
+                    "Scenario `{}` referenced by load plan not found",
+                    sanitize_ascii(&plan.scenario_id)
+                ),
+            )
+        })?;
+
+    // Guard non-loopback target hosts unless `--confirm-target` is explicitly supplied.
+    if let Some(base_url) = resolve_env_base_url(&ws.project, Some(&plan.target_env_slug)) {
+        if !is_loopback_target_url(&base_url) && !args.confirm_target {
+            return Err(BilingualError::new(
+                "cli.target_confirmation_required",
+                format!(
+                    "目标环境 `{}` 的 BASE_URL `{base_url}` 非本机回环地址，请显式传入 `--confirm-target` 确认压测目标",
+                    plan.target_env_slug
+                ),
+                format!(
+                    "Target environment `{}` BASE_URL `{}` is non-loopback; pass `--confirm-target` to confirm load execution",
+                    sanitize_ascii(&plan.target_env_slug),
+                    sanitize_ascii(&base_url)
+                ),
+            ));
+        }
+    }
+
+    // Pre-validate optional `--push-server` URL and bearer token before running the load test.
+    let push_target = if let Some(server_url) = &args.push_server {
+        let normalized_server = validate_http_server_url(server_url, "--push-server")?;
+        let token_env = args.token_env.as_deref().unwrap_or("SIMMOCK_TOKEN");
+        let token = std::env::var(token_env)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                BilingualError::new(
+                    "cli.missing_token",
+                    format!("启用 `--push-server` 时环境变量 `{token_env}` 未设置或为空"),
+                    format!(
+                        "Environment variable `{}` is missing or empty while `--push-server` is set",
+                        sanitize_ascii(token_env)
+                    ),
+                )
+            })?;
+        Some((normalized_server, token))
+    } else {
+        None
+    };
+
+    let main_bank_ops = detect_main_bank_ops(scenario, &ws.project);
+    if !main_bank_ops.is_empty() {
+        let notice = json!({
+            "level": "warning",
+            "code": "cli.main_loop_bank_ops_warning",
+            "zh": format!(
+                "检测到压测主循环包含数据银行 DB/Redis 步骤 ({})，已强制限制连接池上限 <= {}",
+                main_bank_ops.join(", "),
+                MAX_BANK_POOL_CONNECTIONS
+            ),
+            "en": format!(
+                "Detected data bank DB/Redis operations in load main loop ({}); enforced pool cap <= {}",
+                sanitize_ascii(&main_bank_ops.join(", ")),
+                MAX_BANK_POOL_CONNECTIONS
+            ),
+            "operations": main_bank_ops,
+        });
+        eprintln!("{notice}");
+    }
+
+    let mut cfg = LoadControllerConfig::new(
+        ws.project.clone(),
+        args.plan.clone(),
+        LoadReportSource::Cli,
+        Arc::new(DesktopLocalPolicy::default()),
+        Arc::new(EnvSecretProvider),
+    )
+    .with_asset_root(ws.workspace_dir.clone())
+    .with_sqlite_root(ws.workspace_dir.clone())
+    .with_proto_sources(ws.proto_sources);
+
+    if !main_bank_ops.is_empty() {
+        cfg = cfg.with_max_bank_connections(MAX_BANK_POOL_CONNECTIONS);
+    }
+
+    let output = run_load_plan(cfg).await?;
+
+    if let Some((server_url, token)) = push_target {
+        let endpoint = format!(
+            "{}/api/projects/{}/load-reports",
+            server_url.trim_end_matches('/'),
+            percent_encode_path_segment(&ws.project.project.code)
+        );
+        let payload = serde_json::to_vec(&output.report).map_err(|err| {
+            let detail = err.to_string();
+            BilingualError::new(
+                "cli.serialize_failed",
+                format!("压测报告序列化失败: {detail}"),
+                format!(
+                    "Failed to serialize load report: {}",
+                    sanitize_ascii(&detail)
+                ),
+            )
+        })?;
+
+        let client = RunnerHttpClient::new(
+            Arc::new(DesktopLocalPolicy::default()),
+            OutboundCaller::RunnerStep,
+        );
+        let mut req = RunnerHttpRequest::new("POST", endpoint);
+        req.headers
+            .insert("content-type".to_owned(), "application/json".to_owned());
+        req.headers
+            .insert("authorization".to_owned(), format!("Bearer {token}"));
+        req.body = Some(payload);
+
+        let resp = client
+            .execute(req)
+            .await
+            .map_err(|err| scrub_bilingual_error(err, Some(&token)))?;
+
+        if !(200..300).contains(&resp.status) {
+            let body_preview: String = resp.body_text().chars().take(256).collect();
+            let err = BilingualError::new(
+                "cli.push_report_failed",
+                format!(
+                    "推送压测报告至服务端失败 (HTTP {}): {}",
+                    resp.status, body_preview
+                ),
+                format!(
+                    "Failed to push load report to server (HTTP {}): {}",
+                    resp.status,
+                    sanitize_ascii(&body_preview)
+                ),
+            );
+            return Err(scrub_bilingual_error(err, Some(&token)));
+        }
+    }
+
+    let rendered = serde_json::to_string_pretty(&output.report).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.serialize_failed",
+            format!("压测报告序列化失败: {detail}"),
+            format!(
+                "Failed to serialize load report: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    Ok(CliOutcome {
+        stdout: Some(rendered),
+        exit_code: if output.report.sla_passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. worker
+// ---------------------------------------------------------------------------
+
+async fn execute_worker(args: &WorkerArgs) -> Result<CliOutcome, BilingualError> {
+    if !args.stdio_ipc {
+        return Err(BilingualError::new(
+            "cli.invalid_arguments",
+            "worker 子命令必须传入 `--stdio-ipc` 以启用 NDJSON 协议模式",
+            "The `worker` subcommand requires `--stdio-ipc` to enable NDJSON IPC mode",
+        ));
+    }
+
+    worker_ipc::run_stdio_ipc().await?;
+    Ok(CliOutcome::silent_ok())
+}
+
+// ---------------------------------------------------------------------------
+// 6. import
+// ---------------------------------------------------------------------------
+
+fn execute_import(args: &ImportArgs) -> Result<CliOutcome, BilingualError> {
+    let raw = fs::read_to_string(&args.input).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.io_error",
+            format!("无法读取导入源文件 `{}`: {detail}", args.input.display()),
+            format!(
+                "Failed to read import source file `{}`: {}",
+                sanitize_ascii(&args.input.display().to_string()),
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    let options = ImportOptions::default();
+    let report: ImportReport = match args.format {
+        ImportFormat::Simmock => import_native_json(&raw)?,
+        ImportFormat::Postman => import_postman_any(&raw, &options)?,
+        ImportFormat::Openapi => import_openapi(&raw, &options)?,
+        ImportFormat::Curl => import_curl(&raw, &options)?,
+        ImportFormat::Har => import_har(&raw, &options)?,
+        ImportFormat::Proto => import_proto(&raw, &options)?,
+    };
+
+    validate_project_secrets(&report.project)?;
+
+    let (output_file, workspace_dir) = resolve_import_output_path(&args.output);
+    let serialized = export_native_json(&report.project, true)?;
+    write_text_file(&output_file, &serialized)?;
+
+    // When importing `.proto`, materialize the `.proto` file referenced in `assets_manifest`
+    // so the resulting workspace can immediately run `mock serve`, `run`, or `load`.
+    if matches!(args.format, ImportFormat::Proto) {
+        if let Some(entry) = report
+            .project
+            .assets_manifest
+            .iter()
+            .find(|a| a.kind == AssetKind::Proto)
+        {
+            let clean_rel = validate_relative_asset_path(&entry.relative_path)?;
+            write_text_file(&workspace_dir.join(clean_rel), &raw)?;
+        }
+    }
+
+    let summary = json!({
+        "status": "imported",
+        "format": report.format,
+        "project_code": report.project.project.code,
+        "output_path": output_file.display().to_string(),
+        "apis_count": report.stats.apis,
+        "examples_count": report.stats.examples,
+        "environments_count": report.stats.environments,
+        "skipped_scripts": report.skipped_scripts,
+        "warnings": report.diagnostics,
+        "stats": report.stats,
+    });
+
+    let rendered = serde_json::to_string_pretty(&summary).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.serialize_failed",
+            format!("导入摘要序列化失败: {detail}"),
+            format!(
+                "Failed to serialize import summary: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    Ok(CliOutcome::ok_stdout(rendered))
+}
+
+fn import_postman_any(raw: &str, options: &ImportOptions) -> Result<ImportReport, BilingualError> {
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+    {
+        if obj.get("values").is_some_and(Value::is_array) && !obj.contains_key("item") {
+            let (env, diagnostics) = import_postman_environment(raw, options.environment_scope)?;
+            let code = options
+                .project_code
+                .clone()
+                .unwrap_or_else(|| env.slug.clone());
+            let name = options
+                .project_name
+                .clone()
+                .unwrap_or_else(|| env.name.clone());
+            let project = SimMockProjectEnvelope {
+                format: PROJECT_FORMAT.to_owned(),
+                exported_at: current_rfc3339(),
+                project: ProjectMeta {
+                    code,
+                    name,
+                    description: String::new(),
+                    faker_locale: options.faker_locale.clone(),
+                    base_path: String::new(),
+                    default_port: options.default_port,
+                    global_headers: BTreeMap::new(),
+                    upstream_proxy: None,
+                },
+                directories: Vec::new(),
+                environments: vec![env],
+                apis: Vec::new(),
+                bank: BankSpec::default(),
+                scenarios: Vec::new(),
+                load_plans: Vec::new(),
+                assets_manifest: Vec::new(),
+            };
+            validate_project_secrets(&project)?;
+            let stats = compute_stats(&project, 0, 0);
+            return Ok(ImportReport {
+                format: ProtocolImportFormat::PostmanCollection,
+                project,
+                diagnostics,
+                skipped_scripts: Vec::new(),
+                stats,
+            });
+        }
+    }
+
+    import_postman_collection(raw, options)
+}
+
+fn resolve_import_output_path(output: &Path) -> (PathBuf, PathBuf) {
+    let is_json_file = !output.is_dir()
+        && output
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    if is_json_file {
+        let dir = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        (output.to_path_buf(), dir)
+    } else {
+        (output.join("simmock.project.json"), output.to_path_buf())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. export
+// ---------------------------------------------------------------------------
+
+fn execute_export(args: &ExportArgs) -> Result<CliOutcome, BilingualError> {
+    let ws = load_validated_project(&args.dir)?;
+
+    let (format_label, content) = match args.format {
+        ExportFormat::Simmock => ("simmock", export_native_json(&ws.project, true)?),
+        ExportFormat::Openapi => {
+            let wants_yaml = args
+                .output
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+            if wants_yaml {
+                ("openapi_yaml", export_openapi_yaml(&ws.project)?)
+            } else {
+                ("openapi", export_openapi_json(&ws.project)?)
+            }
+        }
+        ExportFormat::Postman => ("postman", export_postman_collection(&ws.project)?),
+        ExportFormat::Curl => {
+            let base_url = resolve_env_base_url(&ws.project, None).unwrap_or_else(|| {
+                format!("http://127.0.0.1:{}", ws.project.project.default_port)
+            });
+            let commands: Vec<String> = ws
+                .project
+                .apis
+                .iter()
+                .map(|api| {
+                    let cmd = export_api_to_curl(api, &base_url);
+                    if ws.project.apis.len() > 1 {
+                        format!("# {}\n{cmd}", api.name)
+                    } else {
+                        cmd
+                    }
+                })
+                .collect();
+            ("curl", commands.join("\n\n"))
+        }
+        ExportFormat::Har => ("har", export_project_to_har_json(&ws.project)?),
+    };
+
+    write_text_file(&args.output, &content)?;
+
+    let summary = json!({
+        "status": "exported",
+        "format": format_label,
+        "project_code": ws.project.project.code,
+        "apis_count": ws.project.apis.len(),
+        "output_path": args.output.display().to_string(),
+        "bytes_written": content.len(),
+    });
+
+    let rendered = serde_json::to_string_pretty(&summary).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.serialize_failed",
+            format!("导出摘要序列化失败: {detail}"),
+            format!(
+                "Failed to serialize export summary: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    Ok(CliOutcome::ok_stdout(rendered))
+}
+
+fn export_project_to_har_json(project: &SimMockProjectEnvelope) -> Result<String, BilingualError> {
+    validate_project_secrets(project)?;
+    let base_url = resolve_env_base_url(project, None)
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", project.project.default_port));
+    let trimmed_base = base_url.trim_end_matches('/');
+
+    let mut entries = Vec::new();
+    for api in &project.apis {
+        let path = if api.path.starts_with('/') {
+            api.path.clone()
+        } else {
+            format!("/{}", api.path)
+        };
+        let url = format!("{trimmed_base}{path}");
+        let method = if api.method.trim().is_empty() {
+            "GET".to_owned()
+        } else {
+            api.method.trim().to_ascii_uppercase()
+        };
+        let default_stub = api
+            .examples
+            .iter()
+            .find(|stub| stub.is_default)
+            .or_else(|| api.examples.first());
+
+        let (status, resp_body, resp_headers, mime_type) = if let Some(stub) = default_stub {
+            let headers: Vec<Value> = stub
+                .response_headers
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            let mime = stub
+                .response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| {
+                    if stub.response_format.eq_ignore_ascii_case("text") {
+                        "text/plain".to_owned()
+                    } else {
+                        "application/json".to_owned()
+                    }
+                });
+            (stub.status_code, stub.response_body.clone(), headers, mime)
+        } else {
+            (200, "{}".to_owned(), Vec::new(), "application/json".to_owned())
+        };
+
+        entries.push(json!({
+            "startedDateTime": current_rfc3339(),
+            "time": 0,
+            "request": {
+                "method": method,
+                "url": url,
+                "httpVersion": "HTTP/1.1",
+                "cookies": [],
+                "headers": [],
+                "queryString": [],
+                "headersSize": -1,
+                "bodySize": 0
+            },
+            "response": {
+                "status": status,
+                "statusText": "",
+                "httpVersion": "HTTP/1.1",
+                "cookies": [],
+                "headers": resp_headers,
+                "content": {
+                    "size": resp_body.len(),
+                    "mimeType": mime_type,
+                    "text": resp_body
+                },
+                "redirectURL": "",
+                "headersSize": -1,
+                "bodySize": resp_body.len()
+            },
+            "cache": {},
+            "timings": { "send": 0, "wait": 0, "receive": 0 }
+        }));
+    }
+
+    let har = json!({
+        "log": {
+            "version": "1.2",
+            "creator": {
+                "name": "simmock-cli",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "entries": entries
+        }
+    });
+
+    serde_json::to_string_pretty(&har).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.serialize_failed",
+            format!("HAR 导出序列化失败: {detail}"),
+            format!("Failed to serialize HAR export: {}", sanitize_ascii(&detail)),
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 8. sync pull / sync push
+// ---------------------------------------------------------------------------
+
+struct RemoteSyncSnapshot {
+    project: SimMockProjectEnvelope,
+    base_hashes: BTreeMap<String, String>,
+}
+
+async fn execute_sync_pull(args: &SyncPullArgs) -> Result<CliOutcome, BilingualError> {
+    let server_raw = args.server.as_deref().unwrap_or("").trim();
+    if server_raw.is_empty() {
+        return Err(BilingualError::new(
+            "cli.invalid_arguments",
+            "`sync pull` 必须指定 `--server <url>`",
+            "`sync pull` requires `--server <url>`",
+        ));
+    }
+    let server_url = validate_http_server_url(server_raw, "--server")?;
+    let token = std::env::var("SIMMOCK_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+
+    let ws = load_validated_project(&args.dir)?;
+    let remote_snap = fetch_remote_sync_snapshot(
+        &server_url,
+        &ws.project.project.code,
+        args.env_scope,
+        token.as_deref(),
+        false,
+        &ws.project,
+    )
+    .await?;
+
+    let include_local_envs = matches!(args.env_scope, Some(EnvScopeArg::Local));
+    let plan = compute_project_sync_plan(
+        &remote_snap.base_hashes,
+        &ws.project,
+        &remote_snap.project,
+        include_local_envs,
+    )?;
+
+    let mut merged = ws.project.clone();
+    let mut applied_pulls = Vec::new();
+    let mut conflicts = Vec::new();
+
+    for item in &plan.items {
+        match item.action {
+            SyncAction::Pull => {
+                if item.kind == SyncEntityKind::Environment
+                    && !env_item_allowed_for_scope(&item.entity_key, &remote_snap.project, &ws.project, args.env_scope)
+                {
+                    continue;
+                }
+                apply_entity_from_source(
+                    &mut merged,
+                    &remote_snap.project,
+                    item.kind,
+                    &item.entity_key,
+                );
+                applied_pulls.push(item.entity_key.clone());
+            }
+            SyncAction::ResolveConflict => {
+                conflicts.push(item.entity_key.clone());
+            }
+            SyncAction::Skip | SyncAction::Push | SyncAction::UpdateBase => {}
+        }
+    }
+
+    validate_project_secrets(&merged)?;
+    let serialized = export_native_json(&merged, true)?;
+    write_text_file(&ws.project_file, &serialized)?;
+
+    let summary = json!({
+        "status": "pulled",
+        "project_code": merged.project.code,
+        "output_path": ws.project_file.display().to_string(),
+        "applied_pulls": applied_pulls,
+        "conflicts": conflicts,
+        "plan": sync_plan_summary_json(&plan),
+    });
+
+    let rendered = serde_json::to_string_pretty(&summary).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.serialize_failed",
+            format!("同步拉取摘要序列化失败: {detail}"),
+            format!(
+                "Failed to serialize sync pull summary: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    Ok(CliOutcome::ok_stdout(rendered))
+}
+
+async fn execute_sync_push(args: &SyncPushArgs) -> Result<CliOutcome, BilingualError> {
+    let server_raw = args.server.as_deref().unwrap_or("").trim();
+    if server_raw.is_empty() {
+        return Err(BilingualError::new(
+            "cli.invalid_arguments",
+            "`sync push` 必须指定 `--server <url>`",
+            "`sync push` requires `--server <url>`",
+        ));
+    }
+    let server_url = validate_http_server_url(server_raw, "--server")?;
+    let token = std::env::var("SIMMOCK_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+
+    let ws = load_validated_project(&args.dir)?;
+    let remote_snap = fetch_remote_sync_snapshot(
+        &server_url,
+        &ws.project.project.code,
+        args.env_scope,
+        token.as_deref(),
+        true,
+        &ws.project,
+    )
+    .await?;
+
+    let include_local_envs = matches!(args.env_scope, Some(EnvScopeArg::Local));
+    let plan = compute_project_sync_plan(
+        &remote_snap.base_hashes,
+        &ws.project,
+        &remote_snap.project,
+        include_local_envs,
+    )?;
+
+    let conflict_keys: Vec<String> = plan
+        .items
+        .iter()
+        .filter(|item| item.action == SyncAction::ResolveConflict)
+        .map(|item| item.entity_key.clone())
+        .collect();
+
+    if !conflict_keys.is_empty() && args.conflict == ConflictStrategyArg::Abort {
+        return Err(BilingualError::new(
+            "cli.sync_conflict",
+            format!(
+                "检测到 {} 项远端同步冲突（{}），已按 abort 策略中止推送",
+                conflict_keys.len(),
+                conflict_keys.join(", ")
+            ),
+            format!(
+                "Detected {} remote sync conflicts ({}); aborted push per abort strategy",
+                conflict_keys.len(),
+                sanitize_ascii(&conflict_keys.join(", "))
+            ),
+        ));
+    }
+
+    let mut payload = remote_snap.project.clone();
+    payload.project = ws.project.project.clone();
+    payload.exported_at = current_rfc3339();
+
+    let mut pushed_items = Vec::new();
+    for item in &plan.items {
+        let should_push = match item.action {
+            SyncAction::Push => true,
+            SyncAction::ResolveConflict => args.conflict == ConflictStrategyArg::PreferLocal,
+            SyncAction::Skip | SyncAction::Pull | SyncAction::UpdateBase => false,
+        };
+        if !should_push {
+            continue;
+        }
+        if item.kind == SyncEntityKind::Environment
+            && !env_item_allowed_for_scope(
+                &item.entity_key,
+                &ws.project,
+                &remote_snap.project,
+                args.env_scope,
+            )
+        {
+            continue;
+        }
+        apply_entity_from_source(&mut payload, &ws.project, item.kind, &item.entity_key);
+        if item.kind == SyncEntityKind::Bank {
+            // Preserve read-only Server-managed preset datasources from remote.
+            for preset in remote_snap
+                .project
+                .bank
+                .datasources
+                .iter()
+                .filter(|ds| ds.managed_by_server)
+            {
+                if let Some(existing) = payload
+                    .bank
+                    .datasources
+                    .iter_mut()
+                    .find(|ds| ds.key == preset.key)
+                {
+                    *existing = preset.clone();
+                } else {
+                    payload.bank.datasources.push(preset.clone());
+                }
+            }
+        }
+        pushed_items.push(item.entity_key.clone());
+    }
+
+    validate_project_secrets(&payload)?;
+
+    let mut push_url = format!(
+        "{}/api/projects/{}/sync/push",
+        server_url.trim_end_matches('/'),
+        percent_encode_path_segment(&ws.project.project.code)
+    );
+    if let Some(scope) = args.env_scope {
+        push_url.push_str("?env_scope=");
+        push_url.push_str(scope.as_str());
+    }
+
+    let body_bytes = serde_json::to_vec(&payload).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.serialize_failed",
+            format!("同步推送报文序列化失败: {detail}"),
+            format!(
+                "Failed to serialize sync push payload: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    let client = RunnerHttpClient::new(
+        Arc::new(DesktopLocalPolicy::default()),
+        OutboundCaller::RunnerStep,
+    );
+    let mut req = RunnerHttpRequest::new("POST", push_url);
+    req.headers
+        .insert("content-type".to_owned(), "application/json".to_owned());
+    if let Some(tok) = token.as_deref() {
+        req.headers
+            .insert("authorization".to_owned(), format!("Bearer {tok}"));
+    }
+    req.body = Some(body_bytes);
+
+    let resp = client
+        .execute(req)
+        .await
+        .map_err(|err| scrub_bilingual_error(err, token.as_deref()))?;
+
+    if !(200..300).contains(&resp.status) {
+        let preview: String = resp.body_text().chars().take(256).collect();
+        let err = BilingualError::new(
+            "cli.sync_push_failed",
+            format!("同步推送至服务端失败 (HTTP {}): {preview}", resp.status),
+            format!(
+                "Sync push to server failed (HTTP {}): {}",
+                resp.status,
+                sanitize_ascii(&preview)
+            ),
+        );
+        return Err(scrub_bilingual_error(err, token.as_deref()));
+    }
+
+    let summary = json!({
+        "status": "pushed",
+        "project_code": payload.project.code,
+        "conflict_strategy": args.conflict.as_str(),
+        "pushed_items": pushed_items,
+        "resolved_conflicts": conflict_keys,
+        "plan": sync_plan_summary_json(&plan),
+    });
+
+    let rendered = serde_json::to_string_pretty(&summary).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.serialize_failed",
+            format!("同步推送摘要序列化失败: {detail}"),
+            format!(
+                "Failed to serialize sync push summary: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    Ok(CliOutcome::ok_stdout(rendered))
+}
+
+async fn fetch_remote_sync_snapshot(
+    server_url: &str,
+    project_code: &str,
+    env_scope: Option<EnvScopeArg>,
+    token: Option<&str>,
+    allow_not_found_empty: bool,
+    local_template: &SimMockProjectEnvelope,
+) -> Result<RemoteSyncSnapshot, BilingualError> {
+    let mut pull_url = format!(
+        "{}/api/projects/{}/sync/pull",
+        server_url.trim_end_matches('/'),
+        percent_encode_path_segment(project_code)
+    );
+    if let Some(scope) = env_scope {
+        pull_url.push_str("?env_scope=");
+        pull_url.push_str(scope.as_str());
+    }
+
+    let client = RunnerHttpClient::new(
+        Arc::new(DesktopLocalPolicy::default()),
+        OutboundCaller::RunnerStep,
+    );
+    let mut req = RunnerHttpRequest::new("GET", pull_url);
+    req.headers
+        .insert("accept".to_owned(), "application/json".to_owned());
+    if let Some(tok) = token {
+        req.headers
+            .insert("authorization".to_owned(), format!("Bearer {tok}"));
+    }
+
+    let resp = client
+        .execute(req)
+        .await
+        .map_err(|err| scrub_bilingual_error(err, token))?;
+
+    if allow_not_found_empty && resp.status == 404 {
+        return Ok(RemoteSyncSnapshot {
+            project: SimMockProjectEnvelope {
+                format: PROJECT_FORMAT.to_owned(),
+                exported_at: current_rfc3339(),
+                project: local_template.project.clone(),
+                directories: Vec::new(),
+                environments: Vec::new(),
+                apis: Vec::new(),
+                bank: BankSpec::default(),
+                scenarios: Vec::new(),
+                load_plans: Vec::new(),
+                assets_manifest: Vec::new(),
+            },
+            base_hashes: BTreeMap::new(),
+        });
+    }
+
+    if !(200..300).contains(&resp.status) {
+        let preview: String = resp.body_text().chars().take(256).collect();
+        let err = BilingualError::new(
+            "cli.sync_pull_failed",
+            format!("从服务端拉取同步快照失败 (HTTP {}): {preview}", resp.status),
+            format!(
+                "Failed to fetch remote sync snapshot (HTTP {}): {}",
+                resp.status,
+                sanitize_ascii(&preview)
+            ),
+        );
+        return Err(scrub_bilingual_error(err, token));
+    }
+
+    let raw_value: Value = serde_json::from_slice(&resp.body).map_err(|err| {
+        let detail = err.to_string();
+        scrub_bilingual_error(
+            BilingualError::new(
+                "cli.invalid_json",
+                format!("远端同步快照 JSON 解析失败: {detail}"),
+                format!(
+                    "Failed to parse remote sync snapshot JSON: {}",
+                    sanitize_ascii(&detail)
+                ),
+            ),
+            token,
+        )
+    })?;
+
+    let (project_val, base_hashes) = if raw_value.get("format").and_then(Value::as_str)
+        == Some(PROJECT_FORMAT)
+    {
+        (raw_value, BTreeMap::new())
+    } else if let Some(proj_val) = raw_value.get("project").cloned() {
+        let hashes = raw_value
+            .get("base_hashes")
+            .cloned()
+            .map(serde_json::from_value::<BTreeMap<String, String>>)
+            .transpose()
+            .map_err(|err| {
+                let detail = err.to_string();
+                BilingualError::new(
+                    "cli.invalid_json",
+                    format!("远端同步基线哈希解析失败: {detail}"),
+                    format!(
+                        "Failed to parse remote sync base_hashes: {}",
+                        sanitize_ascii(&detail)
+                    ),
+                )
+            })?
+            .unwrap_or_default();
+        (proj_val, hashes)
+    } else {
+        return Err(BilingualError::new(
+            "cli.invalid_json",
+            "远端同步响应缺少有效的 SimMock 项目快照",
+            "Remote sync response is missing a valid SimMock project snapshot",
+        ));
+    };
+
+    validate_project_json_secrets(&project_val)?;
+    let project: SimMockProjectEnvelope = serde_json::from_value(project_val).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.invalid_json",
+            format!("远端项目契约反序列化失败: {detail}"),
+            format!(
+                "Failed to deserialize remote project contract: {}",
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+    validate_project_secrets(&project)?;
+
+    Ok(RemoteSyncSnapshot {
+        project,
+        base_hashes,
+    })
+}
+
+fn env_item_allowed_for_scope(
+    entity_key: &str,
+    source: &SimMockProjectEnvelope,
+    target: &SimMockProjectEnvelope,
+    env_scope: Option<EnvScopeArg>,
+) -> bool {
+    let Some(scope_arg) = env_scope else {
+        return true;
+    };
+    let Some(slug) = entity_key.strip_prefix("env:") else {
+        return true;
+    };
+    if let Some(env) = source.environments.iter().find(|e| e.slug == slug) {
+        return scope_arg.matches_scope(env.scope);
+    }
+    if let Some(env) = target.environments.iter().find(|e| e.slug == slug) {
+        return scope_arg.matches_scope(env.scope);
+    }
+    true
+}
+
+fn api_sync_key(api: &ApiSpec) -> String {
+    let proto = match api.protocol {
+        ProtocolKind::Http => "http",
+        ProtocolKind::Graphql => "graphql",
+        ProtocolKind::Sse => "sse",
+        ProtocolKind::Websocket => "websocket",
+        ProtocolKind::Grpc => "grpc",
+    };
+    format!("api:{proto}:{}:{}", api.method, api.path)
+}
+
+fn apply_entity_from_source(
+    dest: &mut SimMockProjectEnvelope,
+    source: &SimMockProjectEnvelope,
+    kind: SyncEntityKind,
+    entity_key: &str,
+) {
+    match kind {
+        SyncEntityKind::Directory => {
+            if let Some(dir) = entity_key.strip_prefix("dir:") {
+                let exists_in_source = source.directories.iter().any(|d| d == dir);
+                if exists_in_source {
+                    let set: BTreeSet<String> = dest
+                        .directories
+                        .iter()
+                        .cloned()
+                        .chain(std::iter::once(dir.to_owned()))
+                        .collect();
+                    dest.directories = set.into_iter().collect();
+                } else {
+                    dest.directories.retain(|d| d != dir);
+                }
+            }
+        }
+        SyncEntityKind::Environment => {
+            if let Some(slug) = entity_key.strip_prefix("env:") {
+                if let Some(src_env) = source.environments.iter().find(|e| e.slug == slug) {
+                    if let Some(dst_env) = dest.environments.iter_mut().find(|e| e.slug == slug) {
+                        *dst_env = src_env.clone();
+                    } else {
+                        dest.environments.push(src_env.clone());
+                    }
+                } else {
+                    dest.environments.retain(|e| e.slug != slug);
+                }
+            }
+        }
+        SyncEntityKind::Bank => {
+            dest.bank = source.bank.clone();
+        }
+        SyncEntityKind::Api => {
+            if let Some(src_api) = source.apis.iter().find(|api| api_sync_key(api) == entity_key) {
+                if let Some(dst_api) = dest
+                    .apis
+                    .iter_mut()
+                    .find(|api| api_sync_key(api) == entity_key)
+                {
+                    *dst_api = src_api.clone();
+                } else {
+                    dest.apis.push(src_api.clone());
+                }
+            } else {
+                dest.apis.retain(|api| api_sync_key(api) != entity_key);
+            }
+        }
+        SyncEntityKind::Scenario => {
+            if let Some(id) = entity_key.strip_prefix("scenario:") {
+                if let Some(src_scn) = source.scenarios.iter().find(|s| s.id == id) {
+                    if let Some(dst_scn) = dest.scenarios.iter_mut().find(|s| s.id == id) {
+                        *dst_scn = src_scn.clone();
+                    } else {
+                        dest.scenarios.push(src_scn.clone());
+                    }
+                } else {
+                    dest.scenarios.retain(|s| s.id != id);
+                }
+            }
+        }
+        SyncEntityKind::LoadPlan => {
+            if let Some(id) = entity_key.strip_prefix("load_plan:") {
+                if let Some(src_plan) = source.load_plans.iter().find(|p| p.id == id) {
+                    if let Some(dst_plan) = dest.load_plans.iter_mut().find(|p| p.id == id) {
+                        *dst_plan = src_plan.clone();
+                    } else {
+                        dest.load_plans.push(src_plan.clone());
+                    }
+                } else {
+                    dest.load_plans.retain(|p| p.id != id);
+                }
+            }
+        }
+        SyncEntityKind::Asset => {
+            if let Some(key) = entity_key.strip_prefix("asset:") {
+                if let Some(src_asset) = source
+                    .assets_manifest
+                    .iter()
+                    .find(|a| a.asset_key == key)
+                {
+                    if let Some(dst_asset) = dest
+                        .assets_manifest
+                        .iter_mut()
+                        .find(|a| a.asset_key == key)
+                    {
+                        *dst_asset = src_asset.clone();
+                    } else {
+                        dest.assets_manifest.push(src_asset.clone());
+                    }
+                } else {
+                    dest.assets_manifest.retain(|a| a.asset_key != key);
+                }
+            }
+        }
+    }
+}
+
+fn sync_plan_summary_json(plan: &SyncPlan) -> Value {
+    json!({
+        "unchanged_count": plan.unchanged_count,
+        "push_count": plan.push_count,
+        "pull_count": plan.pull_count,
+        "converged_count": plan.converged_count,
+        "conflict_count": plan.conflict_count,
+        "skipped_local_envs": plan.skipped_local_envs,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shared URL helpers
+// ---------------------------------------------------------------------------
+
+fn validate_http_server_url(raw: &str, flag_name: &str) -> Result<String, BilingualError> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.invalid_arguments",
+            format!("参数 `{flag_name}` 提供的服务端 URL `{trimmed}` 无效: {detail}"),
+            format!(
+                "Invalid server URL `{}` provided for `{flag_name}`: {}",
+                sanitize_ascii(trimmed),
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(BilingualError::new(
+            "cli.invalid_arguments",
+            format!("参数 `{flag_name}` 必须为有效的 http/https URL"),
+            format!("Flag `{flag_name}` must be a valid http/https URL"),
+        ));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Top-level dispatch
+// ---------------------------------------------------------------------------
+
+async fn run_cli(cli: Cli) -> Result<CliOutcome, BilingualError> {
     if cli.info {
-        return Ok(Some(format_workspace_info()));
+        return Ok(CliOutcome::ok_stdout(format_workspace_info()));
     }
 
     let Some(command) = cli.command else {
-        return Ok(None);
+        return Ok(CliOutcome::silent_ok());
     };
 
-    let output = match command {
-        Commands::Validate(args) => execute_validate(&args)?,
+    match command {
+        Commands::Validate(args) => execute_validate(&args),
         Commands::Mock(mock) => match mock.command {
-            MockCommands::Serve(args) => {
-                let _ = (args.dir, args.port, args.lan);
-                runtime_pending("mock serve")?
-            }
+            MockCommands::Serve(args) => execute_mock_serve(&args).await,
         },
-        Commands::Run(args) => {
-            let _ = (args.dir, args.scenario, args.env, args.junit);
-            runtime_pending("run")?
-        }
-        Commands::Load(args) => {
-            let _ = (args.dir, args.plan, args.push_server, args.token_env, args.confirm_target);
-            runtime_pending("load")?
-        }
-        Commands::Worker(args) => {
-            let _ = args.stdio_ipc;
-            runtime_pending("worker")?
-        }
-        Commands::Import(args) => {
-            let _ = (args.format, args.input, args.output);
-            runtime_pending("import")?
-        }
-        Commands::Export(args) => {
-            let _ = (args.dir, args.format, args.output);
-            runtime_pending("export")?
-        }
+        Commands::Run(args) => execute_run(&args).await,
+        Commands::Load(args) => execute_load(&args).await,
+        Commands::Worker(args) => execute_worker(&args).await,
+        Commands::Import(args) => execute_import(&args),
+        Commands::Export(args) => execute_export(&args),
         Commands::Sync(sync) => match sync.command {
-            SyncCommands::Pull(args) => {
-                let _ = (args.dir, args.server, args.env_scope);
-                runtime_pending("sync pull")?
-            }
-            SyncCommands::Push(args) => {
-                let _ = (args.dir, args.server, args.env_scope, args.conflict);
-                runtime_pending("sync push")?
-            }
+            SyncCommands::Pull(args) => execute_sync_pull(&args).await,
+            SyncCommands::Push(args) => execute_sync_push(&args).await,
         },
-    };
-
-    Ok(Some(output))
+    }
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run_cli(cli) {
-        Ok(Some(msg)) => {
-            println!("{msg}");
-            ExitCode::SUCCESS
+    match run_cli(cli).await {
+        Ok(outcome) => {
+            if let Some(msg) = outcome.stdout {
+                println!("{msg}");
+            }
+            outcome.exit_code
         }
-        Ok(None) => ExitCode::SUCCESS,
         Err(err) => {
-            let payload = serde_json::to_string_pretty(&err)
-                .unwrap_or_else(|_| err.to_string());
+            let payload =
+                serde_json::to_string_pretty(&err).unwrap_or_else(|_| err.to_string());
             eprintln!("{payload}");
             ExitCode::FAILURE
         }
@@ -438,12 +1906,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn info_flag_runs_cleanly() {
+    #[tokio::test]
+    async fn info_flag_runs_cleanly() {
         let cli = Cli::try_parse_from(["simmock-cli", "--info"]).expect("parse --info");
-        let output = run_cli(cli).expect("run_cli --info");
+        let outcome = run_cli(cli).await.expect("run_cli --info");
         assert_eq!(
-            output.as_deref(),
+            outcome.stdout.as_deref(),
             Some("simmock-cli -> (simmock-protocol, simmock-runner)")
         );
     }
