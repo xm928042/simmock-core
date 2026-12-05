@@ -1,7 +1,12 @@
 //! Multi-protocol execution engine, scenario runner, and load-test core for SimMock.
 
+// Reserved for microsecond latency histogram aggregation in the load-test engine.
+use hdrhistogram as _;
+
+pub mod assertion;
 pub mod bank_guard;
 pub mod bank_manager;
+pub mod dataset;
 pub mod error;
 pub mod graphql;
 pub mod grpc;
@@ -15,6 +20,9 @@ pub mod sse;
 pub mod websocket;
 pub mod worker;
 
+pub use assertion::{
+    evaluate_assertions, evaluate_extract_rules, AssertionOutcome, StepResponseView,
+};
 pub use bank_guard::{
     analyze_sql_statement, analyze_sql_statement_for_dialect, validate_redis_command,
     validate_sql_access, validate_sql_access_for_dialect, SqlAnalysis, SqlDialect,
@@ -23,6 +31,7 @@ pub use bank_guard::{
 pub use bank_manager::{
     BankConnectorConfig, BankConnectorManager, BankOperationResult, DataSourceHealthReport,
 };
+pub use dataset::{CsvDataset, DatasetPartition, MAX_CSV_DATASET_BYTES};
 pub use graphql::{
     GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GraphQlSchemaSummary,
     GraphQlTypeSummary,

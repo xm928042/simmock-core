@@ -324,6 +324,78 @@ pub fn redis_failed(detail_zh: impl AsRef<str>, detail_en: impl AsRef<str>) -> B
     )
 }
 
+/// Creates a `"runner.dataset_error"` error when loading, parsing, or partitioning a dataset fails.
+#[must_use]
+pub fn dataset_error(detail_zh: impl AsRef<str>, detail_en: impl AsRef<str>) -> BilingualError {
+    BilingualError::new(
+        "runner.dataset_error",
+        format!("数据集处理失败：{}", detail_zh.as_ref()),
+        format!("Dataset error: {}", sanitize_ascii(detail_en.as_ref())),
+    )
+}
+
+/// Creates a `"runner.scenario_failed"` error when scenario configuration or step execution fails.
+#[must_use]
+pub fn scenario_failed(detail_zh: impl AsRef<str>, detail_en: impl AsRef<str>) -> BilingualError {
+    BilingualError::new(
+        "runner.scenario_failed",
+        format!("场景执行失败：{}", detail_zh.as_ref()),
+        format!(
+            "Scenario execution failed: {}",
+            sanitize_ascii(detail_en.as_ref())
+        ),
+    )
+}
+
+/// Creates a `"runner.assertion_failed"` error when assertion configuration or evaluation fails.
+#[must_use]
+pub fn assertion_failed(detail_zh: impl AsRef<str>, detail_en: impl AsRef<str>) -> BilingualError {
+    BilingualError::new(
+        "runner.assertion_failed",
+        format!("断言校验失败：{}", detail_zh.as_ref()),
+        format!("Assertion failed: {}", sanitize_ascii(detail_en.as_ref())),
+    )
+}
+
+/// Creates a `"runner.load_config_invalid"` error when a load-test plan or profile is invalid.
+#[must_use]
+pub fn load_config_invalid(
+    detail_zh: impl AsRef<str>,
+    detail_en: impl AsRef<str>,
+) -> BilingualError {
+    BilingualError::new(
+        "runner.load_config_invalid",
+        format!("压测配置无效：{}", detail_zh.as_ref()),
+        format!(
+            "Invalid load test configuration: {}",
+            sanitize_ascii(detail_en.as_ref())
+        ),
+    )
+}
+
+/// Creates a `"runner.load_aborted"` error when an active load run is aborted.
+#[must_use]
+pub fn load_aborted(detail_zh: impl AsRef<str>, detail_en: impl AsRef<str>) -> BilingualError {
+    BilingualError::new(
+        "runner.load_aborted",
+        format!("压测已中止：{}", detail_zh.as_ref()),
+        format!("Load test aborted: {}", sanitize_ascii(detail_en.as_ref())),
+    )
+}
+
+/// Creates a `"runner.histogram_error"` error when recording, encoding, or merging latency histograms fails.
+#[must_use]
+pub fn histogram_error(detail_zh: impl AsRef<str>, detail_en: impl AsRef<str>) -> BilingualError {
+    BilingualError::new(
+        "runner.histogram_error",
+        format!("延迟直方图处理失败：{}", detail_zh.as_ref()),
+        format!(
+            "Latency histogram error: {}",
+            sanitize_ascii(detail_en.as_ref())
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +473,30 @@ mod tests {
             (
                 redis_failed("连接超时", "connection timed out"),
                 "runner.redis_failed",
+            ),
+            (
+                dataset_error("CSV 文件为空", "CSV file is empty: 数据"),
+                "runner.dataset_error",
+            ),
+            (
+                scenario_failed("步骤提取源未知", "unknown extract source 类型"),
+                "runner.scenario_failed",
+            ),
+            (
+                assertion_failed("不支持的断言目标", "unsupported assertion target 目标"),
+                "runner.assertion_failed",
+            ),
+            (
+                load_config_invalid("并发数不能为 0", "max_vus must be positive 数量"),
+                "runner.load_config_invalid",
+            ),
+            (
+                load_aborted("触发 SLA 熔断阈值", "SLA threshold breached 阈值"),
+                "runner.load_aborted",
+            ),
+            (
+                histogram_error("直方图快照损坏", "corrupted histogram snapshot 快照"),
+                "runner.histogram_error",
             ),
         ];
 

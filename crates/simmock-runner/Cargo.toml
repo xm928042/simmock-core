@@ -44,3 +44,5 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
 redis = { workspace = true }
+hdrhistogram = { workspace = true }
+csv = { workspace = true }
