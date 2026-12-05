@@ -13,6 +13,7 @@ pub mod grpc;
 pub mod http_client;
 pub mod mock_server;
 pub mod redis_connector;
+pub mod scenario;
 pub mod secrets;
 pub mod sql_compiler;
 pub mod sql_connector;
@@ -52,6 +53,10 @@ pub use mock_server::{
 pub use redis_connector::{
     connect_redis, execute_redis_command, parse_redis_db_index, ping_redis, redis_value_to_json,
     RedisConnectContext, RedisExecutionResult, RedisPoolHandle,
+};
+pub use scenario::{
+    detect_main_bank_ops, scenario_report_to_junit_xml, ScenarioExecutionReport, ScenarioExecutor,
+    ScenarioRunConfig, StepExecutionOutcome, MAX_STEP_NESTING_DEPTH,
 };
 pub use secrets::SecretProvider;
 pub use sql_compiler::{compile_parameterized_sql, CompiledSqlQuery, SqlBindValue};
