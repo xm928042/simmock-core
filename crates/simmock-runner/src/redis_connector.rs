@@ -5,6 +5,7 @@
 //! lossless RESP-to-JSON conversion, timeouts, and secret scrubbing on every driver error.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -15,18 +16,35 @@ use simmock_protocol::{DataSourceSpec, DataSourceType};
 use simmock_template::{OutboundCaller, OutboundContext, OutboundPolicy};
 
 use crate::error::{self, BilingualError};
-use crate::sql_connector::{build_policy_url_for_datasource, DEFAULT_BANK_TIMEOUT_MS};
+use crate::sql_connector::{
+    build_policy_url_for_datasource, clamp_bank_timeout_ms, DEFAULT_BANK_TIMEOUT_MS,
+};
 
 const MAX_REDIS_DB_INDEX: i64 = 65_535;
 const SERVER_MANAGED_HOST: &str = "<server-managed>";
 
+static NEXT_REDIS_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
 #[must_use]
 const fn effective_timeout_ms(timeout_ms: u64) -> u64 {
-    if timeout_ms == 0 {
-        DEFAULT_BANK_TIMEOUT_MS
-    } else {
-        timeout_ms
-    }
+    clamp_bank_timeout_ms(timeout_ms, DEFAULT_BANK_TIMEOUT_MS)
+}
+
+/// Internal classification of a Redis command/ping failure for cache eviction & retry decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedisFailureKind {
+    /// Connection dropped, I/O failure, or unrecoverable multiplexed connection state.
+    ConnectionDropped,
+    /// Operation exceeded its timeout budget.
+    Timeout,
+    /// Application/server-level Redis error on an otherwise healthy connection.
+    Command,
+}
+
+/// Returns `true` when `err` indicates that the underlying Redis connection is broken or dropped.
+#[must_use]
+pub(crate) fn is_redis_connection_error(err: &redis::RedisError) -> bool {
+    err.is_connection_dropped() || err.is_io_error() || err.is_unrecoverable_error()
 }
 
 /// Structured result of executing a single Redis command.
@@ -66,6 +84,7 @@ impl fmt::Debug for RedisConnectContext<'_> {
 /// Multiplexed asynchronous Redis connection handle with redacted `Debug` output.
 #[derive(Clone)]
 pub struct RedisPoolHandle {
+    id: u64,
     conn: redis::aio::MultiplexedConnection,
     host: String,
     port: u16,
@@ -83,6 +102,12 @@ impl fmt::Debug for RedisPoolHandle {
 }
 
 impl RedisPoolHandle {
+    /// Returns the monotonic handle identifier used for safe cache eviction.
+    #[must_use]
+    pub(crate) const fn handle_id(&self) -> u64 {
+        self.id
+    }
+
     /// Returns the target Redis hostname.
     #[must_use]
     pub fn host(&self) -> &str {
@@ -271,6 +296,7 @@ pub async fn connect_redis(
             .map_err(|err| format_scrubbed_redis_error(&err.to_string(), secret, "建连或认证失败", "connection or authentication failed"))?;
 
         Ok(RedisPoolHandle {
+            id: NEXT_REDIS_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
             conn,
             host,
             port,
@@ -288,26 +314,32 @@ pub async fn connect_redis(
         })?
 }
 
-/// Executes a Redis command with arguments under `timeout_ms` and scrubs `secret` from errors.
-pub async fn execute_redis_command(
+/// Executes a Redis command and classifies errors for cache eviction and single-shot reconnect.
+pub(crate) async fn execute_redis_command_with_retry_hint(
     handle: &RedisPoolHandle,
     command: &str,
     args: &[String],
     timeout_ms: u64,
     secret: Option<&str>,
-) -> Result<RedisExecutionResult, BilingualError> {
+) -> Result<RedisExecutionResult, (BilingualError, RedisFailureKind)> {
     if command.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
-        return Err(error::invalid_redis_command(
-            "Redis 命令名禁止包含 CR/LF/NUL 控制字符",
-            "Redis command name must not contain CR/LF/NUL control characters",
+        return Err((
+            error::invalid_redis_command(
+                "Redis 命令名禁止包含 CR/LF/NUL 控制字符",
+                "Redis command name must not contain CR/LF/NUL control characters",
+            ),
+            RedisFailureKind::Command,
         ));
     }
 
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return Err(error::invalid_redis_command(
-            "Redis 命令名不能为空",
-            "Redis command name must not be empty",
+        return Err((
+            error::invalid_redis_command(
+                "Redis 命令名不能为空",
+                "Redis command name must not be empty",
+            ),
+            RedisFailureKind::Command,
         ));
     }
     if !trimmed.is_ascii()
@@ -315,12 +347,15 @@ pub async fn execute_redis_command(
             .chars()
             .any(|c| c.is_whitespace() || c.is_ascii_control())
     {
-        return Err(error::invalid_redis_command(
-            format!("Redis 命令名 `{trimmed}` 包含非法字符"),
-            format!(
-                "Redis command name `{}` contains forbidden characters",
-                error::sanitize_ascii(trimmed)
+        return Err((
+            error::invalid_redis_command(
+                format!("Redis 命令名 `{trimmed}` 包含非法字符"),
+                format!(
+                    "Redis command name `{}` contains forbidden characters",
+                    error::sanitize_ascii(trimmed)
+                ),
             ),
+            RedisFailureKind::Command,
         ));
     }
 
@@ -338,17 +373,28 @@ pub async fn execute_redis_command(
     let value = tokio::time::timeout(timeout_dur, cmd.query_async::<redis::Value>(&mut conn))
         .await
         .map_err(|_| {
-            error::timeout(
-                format!("Redis 命令 `{normalized}` 执行超时（{effective_ms} ms）"),
-                format!("Redis command `{normalized}` timed out after {effective_ms} ms"),
+            (
+                error::timeout(
+                    format!("Redis 命令 `{normalized}` 执行超时（{effective_ms} ms）"),
+                    format!("Redis command `{normalized}` timed out after {effective_ms} ms"),
+                ),
+                RedisFailureKind::Timeout,
             )
         })?
         .map_err(|err| {
-            format_scrubbed_redis_error(
-                &err.to_string(),
-                secret,
-                &format!("命令 `{normalized}` 执行失败"),
-                &format!("command `{normalized}` execution failed"),
+            let kind = if is_redis_connection_error(&err) {
+                RedisFailureKind::ConnectionDropped
+            } else {
+                RedisFailureKind::Command
+            };
+            (
+                format_scrubbed_redis_error(
+                    &err.to_string(),
+                    secret,
+                    &format!("命令 `{normalized}` 执行失败"),
+                    &format!("command `{normalized}` execution failed"),
+                ),
+                kind,
             )
         })?;
 
@@ -359,14 +405,39 @@ pub async fn execute_redis_command(
     })
 }
 
+/// Executes a Redis command with arguments under `timeout_ms` and scrubs `secret` from errors.
+pub async fn execute_redis_command(
+    handle: &RedisPoolHandle,
+    command: &str,
+    args: &[String],
+    timeout_ms: u64,
+    secret: Option<&str>,
+) -> Result<RedisExecutionResult, BilingualError> {
+    execute_redis_command_with_retry_hint(handle, command, args, timeout_ms, secret)
+        .await
+        .map_err(|(err, _)| err)
+}
+
+/// Sends a lightweight `PING` command and classifies errors for cache eviction and reconnect.
+pub(crate) async fn ping_redis_with_retry_hint(
+    handle: &RedisPoolHandle,
+    timeout_ms: u64,
+    secret: Option<&str>,
+) -> Result<f64, (BilingualError, RedisFailureKind)> {
+    let result =
+        execute_redis_command_with_retry_hint(handle, "PING", &[], timeout_ms, secret).await?;
+    Ok(result.duration_ms)
+}
+
 /// Sends a lightweight `PING` command to verify Redis liveness and returns latency in milliseconds.
 pub async fn ping_redis(
     handle: &RedisPoolHandle,
     timeout_ms: u64,
     secret: Option<&str>,
 ) -> Result<f64, BilingualError> {
-    let result = execute_redis_command(handle, "PING", &[], timeout_ms, secret).await?;
-    Ok(result.duration_ms)
+    ping_redis_with_retry_hint(handle, timeout_ms, secret)
+        .await
+        .map_err(|(err, _)| err)
 }
 
 fn format_scrubbed_redis_error(
@@ -393,7 +464,15 @@ pub(crate) mod test_resp_server {
 
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::Mutex;
+    use tokio::sync::{broadcast, Mutex};
+
+    struct ActiveClientGuard(Arc<AtomicUsize>);
+
+    impl Drop for ActiveClientGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     #[derive(Default)]
     struct Store {
@@ -406,11 +485,14 @@ pub(crate) mod test_resp_server {
         pub(crate) addr: SocketAddr,
         store: Arc<Mutex<Store>>,
         connection_count: Arc<AtomicUsize>,
+        active_clients: Arc<AtomicUsize>,
+        disconnect_tx: broadcast::Sender<()>,
         task: tokio::task::JoinHandle<()>,
     }
 
     impl Drop for MockRespServer {
         fn drop(&mut self) {
+            let _ = self.disconnect_tx.send(());
             self.task.abort();
         }
     }
@@ -426,22 +508,30 @@ pub(crate) mod test_resp_server {
             let addr = listener.local_addr().expect("local addr");
             let store = Arc::new(Mutex::new(Store::default()));
             let connection_count = Arc::new(AtomicUsize::new(0));
+            let active_clients = Arc::new(AtomicUsize::new(0));
+            let (disconnect_tx, _) = broadcast::channel(16);
             let expected_user = expected_user.map(str::to_owned);
             let expected_password = expected_password.map(str::to_owned);
 
             let store_clone = Arc::clone(&store);
             let count_clone = Arc::clone(&connection_count);
+            let active_clone = Arc::clone(&active_clients);
+            let tx_clone = disconnect_tx.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
                         break;
                     };
                     count_clone.fetch_add(1, Ordering::SeqCst);
+                    active_clone.fetch_add(1, Ordering::SeqCst);
+                    let active_guard = ActiveClientGuard(Arc::clone(&active_clone));
                     let st = Arc::clone(&store_clone);
                     let user = expected_user.clone();
                     let pass = expected_password.clone();
+                    let disconnect_rx = tx_clone.subscribe();
                     tokio::spawn(async move {
-                        let _ = handle_client(stream, st, user, pass).await;
+                        let _guard = active_guard;
+                        let _ = handle_client(stream, st, user, pass, disconnect_rx).await;
                     });
                 }
             });
@@ -450,6 +540,8 @@ pub(crate) mod test_resp_server {
                 addr,
                 store,
                 connection_count,
+                active_clients,
+                disconnect_tx,
                 task,
             }
         }
@@ -461,6 +553,18 @@ pub(crate) mod test_resp_server {
 
         pub(crate) fn connection_count(&self) -> usize {
             self.connection_count.load(Ordering::SeqCst)
+        }
+
+        pub(crate) async fn drop_active_connections(&self) {
+            let _ = self.disconnect_tx.send(());
+            for _ in 0..250 {
+                if self.active_clients.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // Give the kernel TCP loopback stack a moment to deliver FIN/EOF to the client task.
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
 
@@ -513,12 +617,20 @@ pub(crate) mod test_resp_server {
         store: Arc<Mutex<Store>>,
         expected_user: Option<String>,
         expected_password: Option<String>,
+        mut disconnect_rx: broadcast::Receiver<()>,
     ) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream);
         let mut authed = expected_password.is_none();
         let mut current_db: i64 = 0;
 
-        while let Some(parts) = read_resp_command(&mut reader).await? {
+        loop {
+            let maybe_parts = tokio::select! {
+                res = read_resp_command(&mut reader) => res?,
+                _ = disconnect_rx.recv() => break,
+            };
+            let Some(parts) = maybe_parts else {
+                break;
+            };
             if parts.is_empty() {
                 continue;
             }

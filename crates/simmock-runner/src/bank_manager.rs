@@ -18,16 +18,15 @@ use simmock_protocol::{BankOperationSpec, BankOperationType, DataSourceSpec, Dat
 use simmock_template::{OutboundCaller, OutboundContext, OutboundPolicy, TemplateEngine};
 use tokio::sync::RwLock;
 
-use crate::bank_guard::{
-    validate_redis_command, validate_sql_access_for_dialect, SqlDialect, SqlStatementKind,
-};
+use crate::bank_guard::{validate_redis_command, validate_sql_access_for_dialect, SqlDialect};
 use crate::error::{self, BilingualError};
 use crate::redis_connector::{
-    connect_redis, execute_redis_command, ping_redis, RedisConnectContext, RedisExecutionResult,
-    RedisPoolHandle,
+    connect_redis, execute_redis_command_with_retry_hint, ping_redis_with_retry_hint,
+    RedisConnectContext, RedisExecutionResult, RedisFailureKind, RedisPoolHandle,
 };
 use crate::secrets::SecretProvider;
 use crate::sql_compiler::compile_parameterized_sql;
+pub use crate::sql_connector::{clamp_bank_timeout_ms, MAX_BANK_TIMEOUT_MS};
 use crate::sql_connector::{
     build_policy_url_for_datasource, clamp_pool_max_connections, clamp_sql_max_rows,
     connect_sql_pool, datasource_dialect, execute_sql_query, ping_sql_pool, resolve_sqlite_path,
@@ -103,14 +102,10 @@ impl BankConnectorConfig {
         self
     }
 
-    /// Sets default operation/connect timeout in milliseconds (`0` falls back to default).
+    /// Sets default operation/connect timeout in milliseconds (`0` falls back to default; clamped to `1..=MAX_BANK_TIMEOUT_MS`).
     #[must_use]
     pub const fn with_default_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.default_timeout_ms = if timeout_ms == 0 {
-            DEFAULT_BANK_TIMEOUT_MS
-        } else {
-            timeout_ms
-        };
+        self.default_timeout_ms = clamp_bank_timeout_ms(timeout_ms, DEFAULT_BANK_TIMEOUT_MS);
         self
     }
 
@@ -285,6 +280,12 @@ impl BankConnectorManager {
             .map_err(BilingualError::from)
     }
 
+    fn compute_deadline(effective_timeout_ms: u64) -> Instant {
+        let now = Instant::now();
+        now.checked_add(Duration::from_millis(effective_timeout_ms))
+            .unwrap_or_else(|| now + Duration::from_millis(MAX_BANK_TIMEOUT_MS))
+    }
+
     fn remaining_timeout_ms(deadline: Instant, total_timeout_ms: u64) -> Result<u64, BilingualError> {
         let now = Instant::now();
         if now >= deadline {
@@ -346,12 +347,22 @@ impl BankConnectorManager {
         Ok(selected)
     }
 
+    async fn evict_redis_handle_if_matching(&self, key: &PoolCacheKey, handle_id: u64) {
+        let mut guard = self.redis_pools.write().await;
+        if guard
+            .get(key)
+            .is_some_and(|cached| cached.handle_id() == handle_id)
+        {
+            guard.remove(key);
+        }
+    }
+
     async fn get_or_connect_redis_handle(
         &self,
         ds: &DataSourceSpec,
         secret: Option<&str>,
         timeout_ms: u64,
-    ) -> Result<RedisPoolHandle, BilingualError> {
+    ) -> Result<(RedisPoolHandle, bool), BilingualError> {
         let key = PoolCacheKey::from_datasource(ds, secret);
         let cached = {
             let guard = self.redis_pools.read().await;
@@ -361,7 +372,7 @@ impl BankConnectorManager {
         if let Some(handle) = cached {
             // Always re-check OutboundPolicy even on cache hit so policy changes take effect immediately.
             self.enforce_outbound_policy(ds).await?;
-            return Ok(handle);
+            return Ok((handle, true));
         }
 
         let ctx = RedisConnectContext {
@@ -372,16 +383,123 @@ impl BankConnectorManager {
         };
         let created = connect_redis(ds, secret, &ctx).await?;
 
-        let selected = {
+        let (selected, was_cached) = {
             let mut guard = self.redis_pools.write().await;
             if let Some(existing) = guard.get(&key).cloned() {
-                existing
+                (existing, true)
             } else {
                 guard.insert(key, created.clone());
-                created
+                (created, false)
             }
         };
-        Ok(selected)
+        Ok((selected, was_cached))
+    }
+
+    async fn execute_redis_with_recovery(
+        &self,
+        ds: &DataSourceSpec,
+        secret: Option<&str>,
+        command: &str,
+        args: &[String],
+        deadline: Instant,
+        total_timeout: u64,
+    ) -> Result<RedisExecutionResult, BilingualError> {
+        let key = PoolCacheKey::from_datasource(ds, secret);
+        let rem_connect = Self::remaining_timeout_ms(deadline, total_timeout)?;
+        let (handle, was_cached) = self
+            .get_or_connect_redis_handle(ds, secret, rem_connect)
+            .await?;
+        let rem_exec = Self::remaining_timeout_ms(deadline, total_timeout)?;
+
+        match execute_redis_command_with_retry_hint(&handle, command, args, rem_exec, secret).await
+        {
+            Ok(res) => Ok(res),
+            Err((err, RedisFailureKind::Command)) => Err(err),
+            Err((err, RedisFailureKind::Timeout)) => {
+                self.evict_redis_handle_if_matching(&key, handle.handle_id())
+                    .await;
+                Err(err)
+            }
+            Err((err, RedisFailureKind::ConnectionDropped)) => {
+                self.evict_redis_handle_if_matching(&key, handle.handle_id())
+                    .await;
+                if !was_cached {
+                    return Err(err);
+                }
+                let Ok(rem_reconnect) = Self::remaining_timeout_ms(deadline, total_timeout) else {
+                    return Err(err);
+                };
+                let (fresh_handle, _) = self
+                    .get_or_connect_redis_handle(ds, secret, rem_reconnect)
+                    .await?;
+                let rem_retry = Self::remaining_timeout_ms(deadline, total_timeout)?;
+                match execute_redis_command_with_retry_hint(
+                    &fresh_handle,
+                    command,
+                    args,
+                    rem_retry,
+                    secret,
+                )
+                .await
+                {
+                    Ok(res) => Ok(res),
+                    Err((retry_err, RedisFailureKind::Command)) => Err(retry_err),
+                    Err((retry_err, RedisFailureKind::ConnectionDropped | RedisFailureKind::Timeout)) => {
+                        self.evict_redis_handle_if_matching(&key, fresh_handle.handle_id())
+                            .await;
+                        Err(retry_err)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn ping_redis_with_recovery(
+        &self,
+        ds: &DataSourceSpec,
+        secret: Option<&str>,
+        deadline: Instant,
+        total_timeout: u64,
+    ) -> Result<f64, BilingualError> {
+        let key = PoolCacheKey::from_datasource(ds, secret);
+        let rem_connect = Self::remaining_timeout_ms(deadline, total_timeout)?;
+        let (handle, was_cached) = self
+            .get_or_connect_redis_handle(ds, secret, rem_connect)
+            .await?;
+        let rem_ping = Self::remaining_timeout_ms(deadline, total_timeout)?;
+
+        match ping_redis_with_retry_hint(&handle, rem_ping, secret).await {
+            Ok(latency) => Ok(latency),
+            Err((err, RedisFailureKind::Command)) => Err(err),
+            Err((err, RedisFailureKind::Timeout)) => {
+                self.evict_redis_handle_if_matching(&key, handle.handle_id())
+                    .await;
+                Err(err)
+            }
+            Err((err, RedisFailureKind::ConnectionDropped)) => {
+                self.evict_redis_handle_if_matching(&key, handle.handle_id())
+                    .await;
+                if !was_cached {
+                    return Err(err);
+                }
+                let Ok(rem_reconnect) = Self::remaining_timeout_ms(deadline, total_timeout) else {
+                    return Err(err);
+                };
+                let (fresh_handle, _) = self
+                    .get_or_connect_redis_handle(ds, secret, rem_reconnect)
+                    .await?;
+                let rem_retry = Self::remaining_timeout_ms(deadline, total_timeout)?;
+                match ping_redis_with_retry_hint(&fresh_handle, rem_retry, secret).await {
+                    Ok(latency) => Ok(latency),
+                    Err((retry_err, RedisFailureKind::Command)) => Err(retry_err),
+                    Err((retry_err, RedisFailureKind::ConnectionDropped | RedisFailureKind::Timeout)) => {
+                        self.evict_redis_handle_if_matching(&key, fresh_handle.handle_id())
+                            .await;
+                        Err(retry_err)
+                    }
+                }
+            }
+        }
     }
 
     /// Executes a [`BankOperationSpec`] against `ds` with template evaluation, safety guards,
@@ -428,17 +546,14 @@ impl BankConnectorManager {
             }
         }
 
-        let effective_timeout = if op.timeout_ms > 0 {
-            op.timeout_ms
-        } else {
-            self.config.default_timeout_ms
-        };
+        let effective_timeout =
+            clamp_bank_timeout_ms(op.timeout_ms, self.config.default_timeout_ms);
 
         // 2. Run lexical read-only guards and template compilation BEFORE any secret lookup or connection.
         enum PreparedOperation {
             Sql {
                 compiled: crate::sql_compiler::CompiledSqlQuery,
-                kind: SqlStatementKind,
+                kind: crate::bank_guard::SqlStatementKind,
             },
             Redis {
                 command: String,
@@ -450,7 +565,7 @@ impl BankConnectorManager {
             BankOperationType::DbQuery => {
                 let dialect: SqlDialect = datasource_dialect(ds.db_type)?;
                 let sql_text = op.sql_text.as_deref().unwrap_or("");
-                let pre_analysis = validate_sql_access_for_dialect(sql_text, dialect, op.is_write)?;
+                let _pre_analysis = validate_sql_access_for_dialect(sql_text, dialect, op.is_write)?;
                 let mut engine = TemplateEngine::new();
                 let compiled = compile_parameterized_sql(
                     sql_text,
@@ -461,14 +576,10 @@ impl BankConnectorManager {
                 )?;
                 let post_analysis =
                     validate_sql_access_for_dialect(&compiled.sql, dialect, op.is_write)?;
-                let kind = if pre_analysis.kind == SqlStatementKind::Write
-                    || post_analysis.kind == SqlStatementKind::Write
-                {
-                    SqlStatementKind::Write
-                } else {
-                    SqlStatementKind::ReadOnly
-                };
-                PreparedOperation::Sql { compiled, kind }
+                PreparedOperation::Sql {
+                    compiled,
+                    kind: post_analysis.kind,
+                }
             }
             BankOperationType::RedisCmd => {
                 let raw_cmd = op.redis_command.as_deref().unwrap_or("");
@@ -492,7 +603,7 @@ impl BankConnectorManager {
         };
 
         // 3. Execute within overall timeout budget (secret lookup + policy check + pool + execution).
-        let deadline = Instant::now() + Duration::from_millis(effective_timeout);
+        let deadline = Self::compute_deadline(effective_timeout);
         let exec_fut = async {
             let secret = self.resolve_secret(ds).await?;
 
@@ -520,19 +631,16 @@ impl BankConnectorManager {
                     Ok::<_, BilingualError>((Some(sql_res), None))
                 }
                 PreparedOperation::Redis { command, args } => {
-                    let rem_connect = Self::remaining_timeout_ms(deadline, effective_timeout)?;
-                    let handle = self
-                        .get_or_connect_redis_handle(ds, secret.as_deref(), rem_connect)
+                    let redis_res = self
+                        .execute_redis_with_recovery(
+                            ds,
+                            secret.as_deref(),
+                            &command,
+                            &args,
+                            deadline,
+                            effective_timeout,
+                        )
                         .await?;
-                    let rem_exec = Self::remaining_timeout_ms(deadline, effective_timeout)?;
-                    let redis_res = execute_redis_command(
-                        &handle,
-                        &command,
-                        &args,
-                        rem_exec,
-                        secret.as_deref(),
-                    )
-                    .await?;
                     Ok::<_, BilingualError>((None, Some(redis_res)))
                 }
             }
@@ -597,8 +705,9 @@ impl BankConnectorManager {
     ) -> Result<DataSourceHealthReport, BilingualError> {
         Self::validate_datasource_runnable(ds)?;
 
-        let total_timeout = self.config.default_timeout_ms;
-        let deadline = Instant::now() + Duration::from_millis(total_timeout);
+        let total_timeout =
+            clamp_bank_timeout_ms(self.config.default_timeout_ms, DEFAULT_BANK_TIMEOUT_MS);
+        let deadline = Self::compute_deadline(total_timeout);
 
         let probe_fut = async {
             let secret = self.resolve_secret(ds).await?;
@@ -612,12 +721,8 @@ impl BankConnectorManager {
                     ping_sql_pool(&pool, rem_ping, secret.as_deref()).await?
                 }
                 DataSourceType::Redis => {
-                    let rem_connect = Self::remaining_timeout_ms(deadline, total_timeout)?;
-                    let handle = self
-                        .get_or_connect_redis_handle(ds, secret.as_deref(), rem_connect)
-                        .await?;
-                    let rem_ping = Self::remaining_timeout_ms(deadline, total_timeout)?;
-                    ping_redis(&handle, rem_ping, secret.as_deref()).await?
+                    self.ping_redis_with_recovery(ds, secret.as_deref(), deadline, total_timeout)
+                        .await?
                 }
             };
 
@@ -1230,6 +1335,157 @@ mod tests {
             .await
             .expect("GET raw literal");
         assert_eq!(got.captured_vars.get("val"), Some(&json!("42")));
+
+        manager.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn redis_evicts_dropped_cached_handle_and_transparently_recovers() {
+        let server = MockRespServer::start(None, Some("recover-secret")).await;
+        let secrets = Arc::new(TrackingSecretProvider::new(&[(
+            "keychain://redis_recover",
+            "recover-secret",
+        )]));
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let manager = BankConnectorManager::new(BankConnectorConfig::new(policy, secrets));
+        let ds = redis_ds(
+            "cache_recover",
+            server.addr.port(),
+            "1",
+            Some("keychain://redis_recover"),
+        );
+
+        // 1. Prime cache and persist a key on connection #1.
+        let set_op = redis_op(
+            "set_k",
+            &ds.key,
+            "SET",
+            &["session:1", "active"],
+            true,
+            vec![],
+        );
+        manager
+            .execute_operation(&ds, &set_op, &json!({}), &[])
+            .await
+            .expect("initial SET succeeds");
+        assert_eq!(server.connection_count(), 1);
+
+        // 2. Simulate abrupt TCP drop/server restart closing connection #1.
+        server.drop_active_connections().await;
+
+        // 3. Next execute_operation must detect the dropped cached handle, evict it,
+        //    transparently open connection #2, and succeed!
+        let get_op = redis_op(
+            "get_k",
+            &ds.key,
+            "GET",
+            &["session:1"],
+            false,
+            vec![CaptureRuleSpec {
+                var: "state".to_owned(),
+                path: "$.value".to_owned(),
+            }],
+        );
+        let res = manager
+            .execute_operation(&ds, &get_op, &json!({}), &[])
+            .await
+            .expect("execute_operation must recover transparently after TCP drop");
+        assert_eq!(res.captured_vars.get("state"), Some(&json!("active")));
+        assert_eq!(
+            server.connection_count(),
+            2,
+            "expected exactly one reconnect after first connection dropped"
+        );
+
+        // 4. Drop connection #2 as well and verify test_connection also transparently recovers!
+        server.drop_active_connections().await;
+        let health = manager
+            .test_connection(&ds)
+            .await
+            .expect("test_connection must recover transparently after TCP drop");
+        assert!(health.ok);
+        assert_eq!(
+            server.connection_count(),
+            3,
+            "expected reconnect on test_connection after second drop"
+        );
+
+        manager.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn huge_timeout_is_clamped_without_panic_and_write_select_with_keyword_var_fetches_rows()
+    {
+        assert_eq!(
+            clamp_bank_timeout_ms(0, DEFAULT_BANK_TIMEOUT_MS),
+            DEFAULT_BANK_TIMEOUT_MS
+        );
+        assert_eq!(clamp_bank_timeout_ms(0, 0), 1);
+        assert_eq!(clamp_bank_timeout_ms(0, u64::MAX), MAX_BANK_TIMEOUT_MS);
+        assert_eq!(clamp_bank_timeout_ms(u64::MAX, 5_000), MAX_BANK_TIMEOUT_MS);
+        assert_eq!(clamp_bank_timeout_ms(250, 5_000), 250);
+
+        let secrets = Arc::new(TrackingSecretProvider::new(&[]));
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let cfg =
+            BankConnectorConfig::new(policy, secrets).with_default_timeout_ms(u64::MAX);
+        assert_eq!(cfg.default_timeout_ms(), MAX_BANK_TIMEOUT_MS);
+
+        let manager = BankConnectorManager::new(cfg);
+        let ds = sqlite_ds("mem_huge_timeout");
+
+        // execute_operation with op.timeout_ms == u64::MAX must never panic on deadline arithmetic
+        let mut create_op = sql_op(
+            "ddl",
+            &ds.key,
+            "CREATE TABLE flags (id INTEGER PRIMARY KEY, flag TEXT NOT NULL)",
+            true,
+            vec![],
+        );
+        create_op.timeout_ms = u64::MAX;
+        manager
+            .execute_operation(&ds, &create_op, &json!({}), &[])
+            .await
+            .expect("create table with u64::MAX timeout");
+
+        let mut ins_op = sql_op(
+            "ins",
+            &ds.key,
+            "INSERT INTO flags (id, flag) VALUES (1, 'enabled')",
+            true,
+            vec![],
+        );
+        ins_op.timeout_ms = u64::MAX;
+        manager
+            .execute_operation(&ds, &ins_op, &json!({}), &[])
+            .await
+            .expect("insert with u64::MAX timeout");
+
+        // Bonus P3 verification: `is_write = true` with `SELECT ... WHERE flag = ${set}`
+        // where `set` is a template var whose name coincides with a SQL write keyword must still fetch rows!
+        let mut sel_op = sql_op(
+            "sel_var_named_set",
+            &ds.key,
+            "SELECT id, flag FROM flags WHERE flag = ${set}",
+            true,
+            vec![CaptureRuleSpec {
+                var: "matched_id".to_owned(),
+                path: "$.rows[0].id".to_owned(),
+            }],
+        );
+        sel_op.timeout_ms = u64::MAX;
+        let res = manager
+            .execute_operation(&ds, &sel_op, &json!({ "set": "enabled" }), &[])
+            .await
+            .expect("SELECT with ${set} and u64::MAX timeout must fetch rows without panic");
+        assert_eq!(res.sql.as_ref().expect("sql res").row_count, 1);
+        assert_eq!(res.captured_vars.get("matched_id"), Some(&json!(1)));
+
+        let health = manager
+            .test_connection(&ds)
+            .await
+            .expect("test_connection with clamped MAX_BANK_TIMEOUT_MS must not panic");
+        assert!(health.ok);
 
         manager.close_all().await;
     }

@@ -35,6 +35,9 @@ pub const DEFAULT_BANK_POOL_CONNECTIONS: u32 = 8;
 /// Default timeout in milliseconds for SQL connect, ping, and query operations.
 pub const DEFAULT_BANK_TIMEOUT_MS: u64 = 10_000;
 
+/// Hard upper bound on Data Bank connect, ping, and operation timeouts (24 hours).
+pub const MAX_BANK_TIMEOUT_MS: u64 = 86_400_000;
+
 /// Default maximum row count returned by a single SQL query.
 pub const DEFAULT_SQL_MAX_ROWS: u32 = 1_000;
 
@@ -65,13 +68,28 @@ pub const fn clamp_sql_max_rows(requested: Option<u32>) -> u32 {
     }
 }
 
+/// Clamps requested timeout in milliseconds to `1..=MAX_BANK_TIMEOUT_MS`,
+/// falling back to `default_ms` (clamped to `1..=MAX_BANK_TIMEOUT_MS`) when `requested == 0`.
+#[must_use]
+pub const fn clamp_bank_timeout_ms(requested: u64, default_ms: u64) -> u64 {
+    if requested == 0 {
+        if default_ms < 1 {
+            1
+        } else if default_ms > MAX_BANK_TIMEOUT_MS {
+            MAX_BANK_TIMEOUT_MS
+        } else {
+            default_ms
+        }
+    } else if requested > MAX_BANK_TIMEOUT_MS {
+        MAX_BANK_TIMEOUT_MS
+    } else {
+        requested
+    }
+}
+
 #[must_use]
 const fn effective_timeout_ms(timeout_ms: u64) -> u64 {
-    if timeout_ms == 0 {
-        DEFAULT_BANK_TIMEOUT_MS
-    } else {
-        timeout_ms
-    }
+    clamp_bank_timeout_ms(timeout_ms, DEFAULT_BANK_TIMEOUT_MS)
 }
 
 /// Resolved target path for a SQLite datasource.
