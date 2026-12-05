@@ -671,7 +671,7 @@ impl EphemeralRedisServer {
             .stderr(Stdio::null())
             .spawn();
 
-        let mut child = match spawn_res {
+        let child = match spawn_res {
             Ok(c) => c,
             Err(err) => {
                 eprintln!(
@@ -680,24 +680,25 @@ impl EphemeralRedisServer {
                 return None;
             }
         };
+        let mut server = Self { port, child };
 
         let addr = format!("127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if let Ok(Some(_status)) = child.try_wait() {
+            if let Ok(Some(_status)) = server.child.try_wait() {
                 eprintln!(
                     "[bank_connectors_e2e] skipping optional live redis-server smoke check: process exited early"
                 );
                 return None;
             }
-            if TcpStream::connect(&addr).await.is_ok() {
-                return Some(Self { port, child });
+            if TcpStream::connect(&addr).await.is_ok()
+                && matches!(server.child.try_wait(), Ok(None))
+            {
+                return Some(server);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
         eprintln!(
             "[bank_connectors_e2e] skipping optional live redis-server smoke check: timed out waiting for port {port}"
         );
@@ -825,6 +826,85 @@ async fn sqlite_memory_crud_pool_reuse_isolation_capture_health_and_close() {
     assert!(!select_sql.truncated);
     assert_eq!(select_res.captured_vars.get("order_status"), Some(&json!("paid")));
     assert_eq!(select_res.captured_vars.get("order_amount"), Some(&json!(199.5)));
+
+    // Authorized UPDATE (is_write = true) + re-query verifying mutated status
+    let update_op = sql_op(
+        "update_alice_order",
+        &ds_alpha.key,
+        "UPDATE orders SET status = ${vars.status} WHERE customer = ${vars.customer}",
+        true,
+        None,
+        vec![CaptureRuleSpec {
+            var: "updated_rows".to_owned(),
+            path: "$.affected_rows".to_owned(),
+        }],
+    );
+    let update_res = manager
+        .execute_operation(
+            &ds_alpha,
+            &update_op,
+            &json!({ "vars": { "customer": "alice", "status": "shipped" } }),
+            &[],
+        )
+        .await
+        .expect("authorized UPDATE should succeed");
+    assert_eq!(update_res.sql.as_ref().expect("SQL result").affected_rows, 1);
+    assert_eq!(update_res.captured_vars.get("updated_rows"), Some(&json!(1)));
+
+    let requery_res = manager
+        .execute_operation(
+            &ds_alpha,
+            &select_op,
+            &json!({ "vars": { "customer": "alice" } }),
+            &[],
+        )
+        .await
+        .expect("re-query after UPDATE should succeed");
+    assert_eq!(
+        requery_res.captured_vars.get("order_status"),
+        Some(&json!("shipped"))
+    );
+
+    // Authorized DELETE (is_write = true) + verify remaining row count drops cleanly from 2 to 1
+    let delete_op = sql_op(
+        "delete_bob_order",
+        &ds_alpha.key,
+        "DELETE FROM orders WHERE customer = ${vars.customer}",
+        true,
+        None,
+        vec![CaptureRuleSpec {
+            var: "deleted_rows".to_owned(),
+            path: "$.affected_rows".to_owned(),
+        }],
+    );
+    let delete_res = manager
+        .execute_operation(
+            &ds_alpha,
+            &delete_op,
+            &json!({ "vars": { "customer": "bob" } }),
+            &[],
+        )
+        .await
+        .expect("authorized DELETE should succeed");
+    assert_eq!(delete_res.sql.as_ref().expect("SQL result").affected_rows, 1);
+    assert_eq!(delete_res.captured_vars.get("deleted_rows"), Some(&json!(1)));
+
+    let count_op = sql_op(
+        "count_remaining_orders",
+        &ds_alpha.key,
+        "SELECT COUNT(*) AS cnt FROM orders",
+        false,
+        None,
+        vec![CaptureRuleSpec {
+            var: "remaining_rows".to_owned(),
+            path: "$.rows[0].cnt".to_owned(),
+        }],
+    );
+    let count_res = manager
+        .execute_operation(&ds_alpha, &count_op, &json!({}), &[])
+        .await
+        .expect("COUNT query after DELETE should succeed");
+    assert_eq!(count_res.captured_vars.get("remaining_rows"), Some(&json!(1)));
 
     // Second :memory: datasource MUST be strictly isolated (no `orders` table)
     let beta_query = sql_op(
