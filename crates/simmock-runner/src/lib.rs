@@ -1,8 +1,5 @@
 //! Multi-protocol execution engine, scenario runner, and load-test core for SimMock.
 
-// Reserved for microsecond latency histogram aggregation in the load-test engine.
-use hdrhistogram as _;
-
 pub mod assertion;
 pub mod bank_guard;
 pub mod bank_manager;
@@ -11,6 +8,7 @@ pub mod error;
 pub mod graphql;
 pub mod grpc;
 pub mod http_client;
+pub mod load_engine;
 pub mod mock_server;
 pub mod redis_connector;
 pub mod scenario;
@@ -46,6 +44,14 @@ pub use http_client::{
     default_rustls_client_config, HttpTimingBreakdown, RunnerHttpClient, RunnerHttpRequest,
     RunnerHttpResponse, RunnerHttpTransport, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS,
     DEFAULT_MAX_RESPONSE_BYTES,
+};
+pub use load_engine::{
+    decode_hdr_histogram_b64, encode_hdr_histogram_b64, evaluate_sla_rules,
+    histogram_to_latency_summary, merge_hdr_histograms_b64, new_latency_histogram,
+    record_latency_us, run_load_plan, validate_sla_rules, KeepAliveHttpClient,
+    KeepAliveHttpResponse, LoadControllerConfig, LoadRunOutput, LocalLoadWorker,
+    LocalLoadWorkerConfig, SlaMetricsSnapshot, HISTOGRAM_MAX_US, HISTOGRAM_MIN_US,
+    HISTOGRAM_SIGFIGS,
 };
 pub use mock_server::{
     MockMatchSource, MockServerConfig, MockServerHandle, MockTrafficEvent, RecordedStubEntry,
