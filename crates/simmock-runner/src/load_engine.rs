@@ -1958,15 +1958,6 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                 break;
             }
 
-            let remaining_ms = ctx
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(u128::from(ctx.request_timeout_ms)) as u64;
-            if remaining_ms == 0 {
-                break;
-            }
-
             match step {
                 CompiledMainStep::FastHttpStatic {
                     method,
@@ -1984,7 +1975,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                         url,
                         headers,
                         body.as_deref(),
-                        remaining_ms,
+                        ctx.request_timeout_ms,
                         needs_payload,
                     );
                     let res = race_cancel_or_deadline(req_fut, &mut ctx.cancel_rx, ctx.deadline).await;
@@ -2041,7 +2032,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                                 &rendered.url,
                                 &rendered.headers,
                                 rendered.body.as_deref(),
-                                remaining_ms,
+                                ctx.request_timeout_ms,
                                 needs_payload,
                             );
                             let res =
