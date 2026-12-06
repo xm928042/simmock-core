@@ -729,6 +729,8 @@ impl ScenarioExecutor {
             Vec::new()
         };
 
+        let cancelled_before_teardown = self.is_cancelled();
+
         // Phase 3: teardown_steps (ALWAYS runs even after failure or cancellation)
         let teardown_results = self
             .run_phase_with_tracker(
@@ -771,7 +773,7 @@ impl ScenarioExecutor {
                     error::sanitize_ascii(&scenario.id)
                 ),
             ))
-        } else if self.is_cancelled()
+        } else if cancelled_before_teardown
             && (!all_steps_passed
                 || !scenario.setup_steps.is_empty()
                 || !scenario.main_steps.is_empty())
@@ -3727,5 +3729,58 @@ service Commerce {
         assert!(!pre_report.final_vars.contains_key("never_runs"));
         assert_eq!(pre_report.final_vars.get("teardown_ok"), Some(&json!(true)));
         pre_exec.close().await;
+
+        // Cancel arriving ONLY during teardown (after setup & main both succeeded) does not falsely fail report
+        let (late_tx, late_rx) = watch::channel(false);
+        let late_project = base_project(
+            "http://127.0.0.1:0",
+            Vec::new(),
+            BankSpec::default(),
+            vec![ScenarioSpec {
+                id: "scn-late-cancel".to_owned(),
+                name: "Late Cancel During Teardown".to_owned(),
+                description: String::new(),
+                variables: BTreeMap::new(),
+                setup_steps: vec![ScenarioStepSpec {
+                    var_name: Some("setup_done".to_owned()),
+                    value: Some(json!(true)),
+                    ..make_step("s-1", ScenarioStepKind::SetVar)
+                }],
+                main_steps: vec![ScenarioStepSpec {
+                    var_name: Some("main_done".to_owned()),
+                    value: Some(json!(true)),
+                    ..make_step("m-1", ScenarioStepKind::SetVar)
+                }],
+                teardown_steps: vec![ScenarioStepSpec {
+                    delay_ms: Some(120),
+                    ..make_step("td-delay", ScenarioStepKind::Delay)
+                }],
+            }],
+        );
+        let late_exec = ScenarioExecutor::build(
+            ScenarioRunConfig::new(
+                late_project,
+                Arc::new(DesktopLocalPolicy::default()),
+                Arc::new(MemorySecretProvider::new(&[])),
+            )
+            .with_cancel_rx(late_rx),
+        )
+        .await
+        .expect("build late-cancel executor");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = late_tx.send(true);
+        });
+        let late_report = late_exec
+            .run_scenario("scn-late-cancel")
+            .await
+            .expect("run late-cancel");
+        assert!(
+            late_report.passed,
+            "cancel arriving only during teardown must not falsely fail report: {:?}",
+            late_report.error
+        );
+        assert!(late_report.error.is_none());
+        late_exec.close().await;
     }
 }

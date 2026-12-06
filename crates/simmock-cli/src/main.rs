@@ -3,7 +3,7 @@
 mod worker_ipc;
 mod workspace;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -20,9 +20,9 @@ use simmock_protocol::{
     import_curl, import_har, import_native_json, import_openapi, import_postman_collection,
     import_postman_environment, import_proto, project_canonical_sha256,
     validate_project_json_secrets, validate_project_secrets, ApiSpec, AssetKind, BankSpec,
-    EnvironmentScope, ImportFormat as ProtocolImportFormat, ImportOptions, ImportReport,
-    LoadReportSource, ProjectMeta, ProtocolKind, ScenarioStepSpec, SimMockProjectEnvelope,
-    SyncAction, SyncEntityKind, SyncPlan, PROJECT_FORMAT,
+    BankVariableScope, EnvironmentScope, ImportFormat as ProtocolImportFormat, ImportOptions,
+    ImportReport, LoadReportSource, ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepKind,
+    ScenarioStepSpec, SimMockProjectEnvelope, SyncAction, SyncEntityKind, SyncPlan, PROJECT_FORMAT,
 };
 use simmock_runner::error::sanitize_ascii;
 use simmock_runner::{
@@ -30,8 +30,11 @@ use simmock_runner::{
     LoadControllerConfig, MockServerConfig, MockServerHandle, RunnerHttpClient, RunnerHttpRequest,
     ScenarioExecutor, ScenarioRunConfig, MAX_BANK_POOL_CONNECTIONS,
 };
-use simmock_template::{BilingualError, DesktopLocalPolicy, OutboundCaller, TemplateEngine};
-use url::Url;
+use simmock_template::{
+    BilingualError, DesktopLocalPolicy, OutboundBlockedError, OutboundCaller, OutboundContext,
+    OutboundPolicy, TemplateEngine,
+};
+use url::{Host, Url};
 
 use crate::workspace::{
     is_loopback_target_url, load_validated_project, resolve_env_base_url, scrub_bilingual_error,
@@ -698,20 +701,39 @@ async fn execute_load(args: &LoadArgs) -> Result<CliOutcome, BilingualError> {
         })?;
 
     // Guard non-loopback target hosts unless `--confirm-target` is explicitly supplied.
-    if let Some(base_url) = resolve_env_base_url(&ws.project, Some(&plan.target_env_slug)) {
-        if !is_loopback_target_url(&base_url) && !args.confirm_target {
-            return Err(BilingualError::new(
-                "cli.target_confirmation_required",
-                format!(
-                    "目标环境 `{}` 的 BASE_URL `{base_url}` 非本机回环地址，请显式传入 `--confirm-target` 确认压测目标",
-                    plan.target_env_slug
-                ),
-                format!(
-                    "Target environment `{}` BASE_URL `{}` is non-loopback; pass `--confirm-target` to confirm load execution",
-                    sanitize_ascii(&plan.target_env_slug),
-                    sanitize_ascii(&base_url)
-                ),
-            ));
+    if !args.confirm_target {
+        if let Some(base_url) =
+            resolve_effective_load_base_url(&ws.project, Some(&plan.target_env_slug), scenario)
+        {
+            if !is_loopback_target_url(&base_url) {
+                return Err(BilingualError::new(
+                    "cli.target_confirmation_required",
+                    format!(
+                        "压测目标环境 `{}` 的有效 BASE_URL `{base_url}` 非本机回环地址，请显式传入 `--confirm-target` 确认压测目标",
+                        plan.target_env_slug
+                    ),
+                    format!(
+                        "Target environment `{}` effective BASE_URL `{}` is non-loopback; pass `--confirm-target` to confirm load execution",
+                        sanitize_ascii(&plan.target_env_slug),
+                        sanitize_ascii(&base_url)
+                    ),
+                ));
+            }
+        }
+        for (api_label, full_url) in collect_scenario_full_target_urls(scenario, &ws.project) {
+            if !is_loopback_target_url(&full_url) {
+                return Err(BilingualError::new(
+                    "cli.target_confirmation_required",
+                    format!(
+                        "场景引用的接口 `{api_label}` 指向非本机回环地址 `{full_url}`，请显式传入 `--confirm-target` 确认压测目标"
+                    ),
+                    format!(
+                        "API `{}` referenced by scenario targets non-loopback URL `{}`; pass `--confirm-target` to confirm load execution",
+                        sanitize_ascii(&api_label),
+                        sanitize_ascii(&full_url)
+                    ),
+                ));
+            }
         }
     }
 
@@ -757,11 +779,19 @@ async fn execute_load(args: &LoadArgs) -> Result<CliOutcome, BilingualError> {
         eprintln!("{notice}");
     }
 
+    let outbound_policy: Arc<dyn OutboundPolicy> = if args.confirm_target {
+        Arc::new(DesktopLocalPolicy::default())
+    } else {
+        Arc::new(LoopbackOnlyOutboundPolicy::new(
+            DesktopLocalPolicy::default(),
+        ))
+    };
+
     let mut cfg = LoadControllerConfig::new(
         ws.project.clone(),
         args.plan.clone(),
         LoadReportSource::Cli,
-        Arc::new(DesktopLocalPolicy::default()),
+        outbound_policy,
         Arc::new(EnvSecretProvider),
     )
     .with_asset_root(ws.workspace_dir.clone())
@@ -1227,13 +1257,18 @@ async fn execute_sync_pull(args: &SyncPullArgs) -> Result<CliOutcome, BilingualE
     let mut conflicts = Vec::new();
 
     for item in &plan.items {
+        if item.kind == SyncEntityKind::Environment
+            && !env_item_allowed_for_scope(
+                &item.entity_key,
+                &remote_snap.project,
+                &ws.project,
+                args.env_scope,
+            )
+        {
+            continue;
+        }
         match item.action {
             SyncAction::Pull => {
-                if item.kind == SyncEntityKind::Environment
-                    && !env_item_allowed_for_scope(&item.entity_key, &remote_snap.project, &ws.project, args.env_scope)
-                {
-                    continue;
-                }
                 apply_entity_from_source(
                     &mut merged,
                     &remote_snap.project,
@@ -1314,6 +1349,15 @@ async fn execute_sync_push(args: &SyncPushArgs) -> Result<CliOutcome, BilingualE
         .items
         .iter()
         .filter(|item| item.action == SyncAction::ResolveConflict)
+        .filter(|item| {
+            item.kind != SyncEntityKind::Environment
+                || env_item_allowed_for_scope(
+                    &item.entity_key,
+                    &ws.project,
+                    &remote_snap.project,
+                    args.env_scope,
+                )
+        })
         .map(|item| item.entity_key.clone())
         .collect();
 
@@ -1556,13 +1600,16 @@ async fn fetch_remote_sync_snapshot(
             .transpose()
             .map_err(|err| {
                 let detail = err.to_string();
-                BilingualError::new(
-                    "cli.invalid_json",
-                    format!("远端同步基线哈希解析失败: {detail}"),
-                    format!(
-                        "Failed to parse remote sync base_hashes: {}",
-                        sanitize_ascii(&detail)
+                scrub_bilingual_error(
+                    BilingualError::new(
+                        "cli.invalid_json",
+                        format!("远端同步基线哈希解析失败: {detail}"),
+                        format!(
+                            "Failed to parse remote sync base_hashes: {}",
+                            sanitize_ascii(&detail)
+                        ),
                     ),
+                    token,
                 )
             })?
             .unwrap_or_default();
@@ -1575,19 +1622,23 @@ async fn fetch_remote_sync_snapshot(
         ));
     };
 
-    validate_project_json_secrets(&project_val)?;
+    validate_project_json_secrets(&project_val)
+        .map_err(|err| scrub_bilingual_error(err, token))?;
     let project: SimMockProjectEnvelope = serde_json::from_value(project_val).map_err(|err| {
         let detail = err.to_string();
-        BilingualError::new(
-            "cli.invalid_json",
-            format!("远端项目契约反序列化失败: {detail}"),
-            format!(
-                "Failed to deserialize remote project contract: {}",
-                sanitize_ascii(&detail)
+        scrub_bilingual_error(
+            BilingualError::new(
+                "cli.invalid_json",
+                format!("远端项目契约反序列化失败: {detail}"),
+                format!(
+                    "Failed to deserialize remote project contract: {}",
+                    sanitize_ascii(&detail)
+                ),
             ),
+            token,
         )
     })?;
-    validate_project_secrets(&project)?;
+    validate_project_secrets(&project).map_err(|err| scrub_bilingual_error(err, token))?;
 
     Ok(RemoteSyncSnapshot {
         project,
@@ -1740,6 +1791,249 @@ fn sync_plan_summary_json(plan: &SyncPlan) -> Value {
         "conflict_count": plan.conflict_count,
         "skipped_local_envs": plan.skipped_local_envs,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Load target confirmation policy & pre-flight target inspection helpers
+// ---------------------------------------------------------------------------
+
+struct LoopbackOnlyOutboundPolicy {
+    inner: DesktopLocalPolicy,
+}
+
+impl LoopbackOnlyOutboundPolicy {
+    fn new(inner: DesktopLocalPolicy) -> Self {
+        Self { inner }
+    }
+}
+
+fn is_loopback_parsed_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboundPolicy for LoopbackOnlyOutboundPolicy {
+    async fn check_url(
+        &self,
+        url: &Url,
+        ctx: &OutboundContext,
+    ) -> Result<(), OutboundBlockedError> {
+        self.inner.check_url(url, ctx).await?;
+        if !is_loopback_parsed_url(url) {
+            let raw = url.as_str();
+            return Err(OutboundBlockedError::new(
+                raw,
+                "outbound.loopback_only",
+                BilingualError::new(
+                    "cli.target_confirmation_required",
+                    format!(
+                        "出站目标 `{raw}` 非本机回环地址，未启用 `--confirm-target` 时已由 outbound.loopback_only 策略拦截"
+                    ),
+                    format!(
+                        "Outbound target `{}` is non-loopback and blocked by outbound.loopback_only without `--confirm-target`",
+                        sanitize_ascii(raw)
+                    ),
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn resolve_effective_load_base_url(
+    project: &SimMockProjectEnvelope,
+    env_slug: Option<&str>,
+    scenario: &ScenarioSpec,
+) -> Option<String> {
+    let mut base_url: Option<String> = None;
+
+    // 1. Global Data Bank variables (lowest precedence)
+    for bv in &project.bank.variables {
+        if bv.scope != BankVariableScope::Global || bv.is_secret {
+            continue;
+        }
+        let symbol = {
+            let name = bv.name.trim();
+            if name.is_empty() {
+                bv.key.trim()
+            } else {
+                name
+            }
+        };
+        if symbol.eq_ignore_ascii_case("BASE_URL") {
+            if let Some(val) = bv.value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                base_url = Some(val.to_owned());
+            }
+        }
+    }
+
+    // 2. Active environment variables (override global bank defaults)
+    if let Some(env_base) = resolve_env_base_url(project, env_slug) {
+        base_url = Some(env_base);
+    }
+
+    // 3. Scenario-scoped variables (highest initial precedence)
+    if let Some(val) = scenario.variables.get("BASE_URL").or_else(|| {
+        scenario
+            .variables
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("BASE_URL"))
+            .map(|(_, v)| v)
+    }) {
+        let rendered = match val {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        if !rendered.is_empty() {
+            base_url = Some(rendered);
+        }
+    }
+
+    base_url
+}
+
+fn has_url_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+}
+
+fn grpc_api_normalized_path(api: &ApiSpec) -> String {
+    let trimmed = api.path.trim().trim_start_matches('/');
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    if let Some(grpc) = &api.grpc {
+        return format!(
+            "{}/{}",
+            grpc.service.trim().trim_start_matches('/'),
+            grpc.method_name.trim().trim_start_matches('/')
+        );
+    }
+    String::new()
+}
+
+fn canonical_api_key(api: &ApiSpec) -> String {
+    if api.protocol == ProtocolKind::Grpc {
+        return format!("/{}", grpc_api_normalized_path(api));
+    }
+    let method = api.method.trim().to_ascii_uppercase();
+    if method.is_empty() {
+        api.path.clone()
+    } else {
+        format!("{method}:{}", api.path)
+    }
+}
+
+fn resolve_scenario_api<'a>(
+    project: &'a SimMockProjectEnvelope,
+    raw_key: &str,
+) -> Option<&'a ApiSpec> {
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+
+    if let Some(found) = project.apis.iter().find(|api| canonical_api_key(api) == key) {
+        return Some(found);
+    }
+
+    if let Some((req_method, req_path)) = key.split_once(':') {
+        let req_method_upper = req_method.trim().to_ascii_uppercase();
+        let req_path_trimmed = req_path.trim();
+        if let Some(found) = project.apis.iter().find(|api| {
+            if api.protocol == ProtocolKind::Grpc {
+                let norm = grpc_api_normalized_path(api);
+                (req_method_upper == "GRPC" || req_method_upper == "POST")
+                    && req_path_trimmed.trim_start_matches('/') == norm
+            } else {
+                api.method.trim().eq_ignore_ascii_case(&req_method_upper)
+                    && api.path.trim() == req_path_trimmed
+            }
+        }) {
+            return Some(found);
+        }
+    }
+
+    let trimmed_key = key.trim_start_matches('/');
+    if let Some(found) = project.apis.iter().find(|api| {
+        api.protocol == ProtocolKind::Grpc && grpc_api_normalized_path(api) == trimmed_key
+    }) {
+        return Some(found);
+    }
+
+    project
+        .apis
+        .iter()
+        .find(|api| !api.name.is_empty() && api.name == key)
+}
+
+fn collect_scenario_full_target_urls(
+    scenario: &ScenarioSpec,
+    project: &SimMockProjectEnvelope,
+) -> Vec<(String, String)> {
+    let mut visited_apis = HashSet::new();
+    let mut urls = Vec::new();
+    collect_steps_full_target_urls(
+        &scenario.setup_steps,
+        project,
+        &mut visited_apis,
+        &mut urls,
+    );
+    collect_steps_full_target_urls(
+        &scenario.main_steps,
+        project,
+        &mut visited_apis,
+        &mut urls,
+    );
+    collect_steps_full_target_urls(
+        &scenario.teardown_steps,
+        project,
+        &mut visited_apis,
+        &mut urls,
+    );
+    urls
+}
+
+fn collect_steps_full_target_urls(
+    steps: &[ScenarioStepSpec],
+    project: &SimMockProjectEnvelope,
+    visited_apis: &mut HashSet<String>,
+    urls: &mut Vec<(String, String)>,
+) {
+    for step in steps {
+        if step.kind != ScenarioStepKind::ApiCall {
+            continue;
+        }
+        let Some(api_key) = step.api_key.as_deref().map(str::trim) else {
+            continue;
+        };
+        let Some(api) = resolve_scenario_api(project, api_key) else {
+            continue;
+        };
+        let canonical = canonical_api_key(api);
+        if visited_apis.insert(canonical.clone()) {
+            let trimmed_path = api.path.trim();
+            if has_url_scheme(trimmed_path) {
+                let label = if api.name.trim().is_empty() {
+                    canonical
+                } else {
+                    api.name.clone()
+                };
+                urls.push((label, trimmed_path.to_owned()));
+            }
+            collect_steps_full_target_urls(&api.pre_steps, project, visited_apis, urls);
+            collect_steps_full_target_urls(&api.post_steps, project, visited_apis, urls);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1914,5 +2208,35 @@ mod tests {
             outcome.stdout.as_deref(),
             Some("simmock-cli -> (simmock-protocol, simmock-runner)")
         );
+    }
+
+    #[tokio::test]
+    async fn loopback_only_outbound_policy_allows_loopback_and_blocks_remote_hosts() {
+        use simmock_template::{DesktopLocalPolicy, OutboundContext, OutboundPolicy};
+        use url::Url;
+
+        let policy = super::LoopbackOnlyOutboundPolicy::new(DesktopLocalPolicy::default());
+        let ctx = OutboundContext::default();
+
+        for allowed in [
+            "http://127.0.0.1:9001/ping",
+            "http://localhost:9001/ping",
+            "http://[::1]:9001/ping",
+        ] {
+            let parsed = Url::parse(allowed).expect("parse allowed url");
+            assert!(
+                policy.check_url(&parsed, &ctx).await.is_ok(),
+                "expected loopback url `{allowed}` to pass"
+            );
+        }
+
+        let remote = Url::parse("https://prod.example.com/orders").expect("parse remote url");
+        let err = policy
+            .check_url(&remote, &ctx)
+            .await
+            .expect_err("non-loopback url must be blocked");
+        assert_eq!(err.reason, "outbound.loopback_only");
+        assert_eq!(err.error.code, "cli.target_confirmation_required");
+        assert!(err.error.en.is_ascii());
     }
 }

@@ -1195,6 +1195,7 @@ pub struct LocalLoadWorker {
     config: LocalLoadWorkerConfig,
     slice_registry: Arc<Mutex<SliceRegistry>>,
     slice_error_breakdowns: Arc<Mutex<HashMap<String, BTreeMap<String, u64>>>>,
+    slice_sla_aborted: Arc<Mutex<HashSet<String>>>,
 }
 
 impl fmt::Debug for LocalLoadWorker {
@@ -1213,6 +1214,7 @@ impl LocalLoadWorker {
             config,
             slice_registry: Arc::new(Mutex::new(SliceRegistry::default())),
             slice_error_breakdowns: Arc::new(Mutex::new(HashMap::new())),
+            slice_sla_aborted: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1224,6 +1226,15 @@ impl LocalLoadWorker {
             .ok()
             .and_then(|mut map| map.remove(slice_id))
             .unwrap_or_default()
+    }
+
+    /// Returns `true` and clears the marker if `slice_id` was aborted by a live SLA `abort_on_breach` trigger.
+    #[must_use]
+    pub fn take_slice_sla_aborted(&self, slice_id: &str) -> bool {
+        self.slice_sla_aborted
+            .lock()
+            .ok()
+            .is_some_and(|mut set| set.remove(slice_id))
     }
 }
 
@@ -1676,6 +1687,7 @@ impl LoadWorker for LocalLoadWorker {
 
         let sla_aborted = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = watch::channel(false);
+        let (exhausted_tx, exhausted_rx) = watch::channel(false);
 
         // 7. Spawn schedule / pacer task.
         let pacer_handle = spawn_profile_scheduler(
@@ -1727,6 +1739,8 @@ impl LoadWorker for LocalLoadWorker {
                 metrics: Arc::clone(&metrics),
                 deadline,
                 cancel_rx: cancel_rx.clone(),
+                exhausted_tx: exhausted_tx.clone(),
+                exhausted_rx: exhausted_rx.clone(),
                 vu_limit_rx: vu_limit_rx.clone(),
                 rate_limited: Arc::clone(&rate_limited),
                 rate_limited_rx: rate_limited_rx.clone(),
@@ -1790,7 +1804,14 @@ impl LoadWorker for LocalLoadWorker {
             });
         }
 
-        if sla_aborted.load(Ordering::Acquire) {
+        let was_sla_aborted = sla_aborted.load(Ordering::Acquire);
+        if was_sla_aborted {
+            if let Ok(mut set) = self.slice_sla_aborted.lock() {
+                if set.len() >= 64 {
+                    set.clear();
+                }
+                set.insert(slice.slice_id.clone());
+            }
             errors.push(error::load_aborted(
                 "实时 SLA 阈值触发 abort_on_breach，压测已中止",
                 "real-time SLA abort_on_breach triggered; load slice aborted",
@@ -1866,6 +1887,8 @@ struct VuTaskContext {
     metrics: Arc<SliceMetrics>,
     deadline: Instant,
     cancel_rx: watch::Receiver<bool>,
+    exhausted_tx: watch::Sender<bool>,
+    exhausted_rx: watch::Receiver<bool>,
     vu_limit_rx: watch::Receiver<u32>,
     rate_limited: Arc<AtomicBool>,
     rate_limited_rx: watch::Receiver<bool>,
@@ -1898,13 +1921,19 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
     let mut extra_namespaces: BTreeMap<String, Value> = BTreeMap::new();
 
     loop {
-        if *ctx.cancel_rx.borrow() || Instant::now() >= ctx.deadline {
+        if *ctx.cancel_rx.borrow() || *ctx.exhausted_rx.borrow() || Instant::now() >= ctx.deadline {
             break;
         }
 
         // Wait while VU index is above the active VU limit (Ramping / Spike VU scheduling).
-        if !wait_until_vu_active(ctx.vu_idx, &mut ctx.vu_limit_rx, &mut ctx.cancel_rx, ctx.deadline)
-            .await
+        if !wait_until_vu_active(
+            ctx.vu_idx,
+            &mut ctx.vu_limit_rx,
+            &mut ctx.cancel_rx,
+            &mut ctx.exhausted_rx,
+            ctx.deadline,
+        )
+        .await
         {
             break;
         }
@@ -1916,6 +1945,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                 && !acquire_arrival_permit(
                     sem,
                     &mut ctx.cancel_rx,
+                    &mut ctx.exhausted_rx,
                     &mut ctx.rate_limited_rx,
                     ctx.deadline,
                 )
@@ -1925,7 +1955,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
             }
         }
 
-        if *ctx.cancel_rx.borrow() || Instant::now() >= ctx.deadline {
+        if *ctx.cancel_rx.borrow() || *ctx.exhausted_rx.borrow() || Instant::now() >= ctx.deadline {
             break;
         }
 
@@ -1944,6 +1974,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                 }
             }
             if exhausted {
+                let _ = ctx.exhausted_tx.send(true);
                 break;
             }
         }
@@ -2247,10 +2278,11 @@ async fn wait_until_vu_active(
     vu_idx: u32,
     vu_limit_rx: &mut watch::Receiver<u32>,
     cancel_rx: &mut watch::Receiver<bool>,
+    exhausted_rx: &mut watch::Receiver<bool>,
     deadline: Instant,
 ) -> bool {
     loop {
-        if *cancel_rx.borrow() || Instant::now() >= deadline {
+        if *cancel_rx.borrow() || *exhausted_rx.borrow() || Instant::now() >= deadline {
             return false;
         }
         if vu_idx < *vu_limit_rx.borrow() {
@@ -2262,11 +2294,8 @@ async fn wait_until_vu_active(
         }
         tokio::select! {
             biased;
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    return false;
-                }
-            }
+            () = wait_flag_true(cancel_rx) => return false,
+            () = wait_flag_true(exhausted_rx) => return false,
             () = tokio::time::sleep(sleep_dur) => return false,
             res = vu_limit_rx.changed() => {
                 if res.is_err() {
@@ -2280,11 +2309,12 @@ async fn wait_until_vu_active(
 async fn acquire_arrival_permit(
     sem: &Semaphore,
     cancel_rx: &mut watch::Receiver<bool>,
+    exhausted_rx: &mut watch::Receiver<bool>,
     rate_limited_rx: &mut watch::Receiver<bool>,
     deadline: Instant,
 ) -> bool {
     let sleep_dur = deadline.saturating_duration_since(Instant::now());
-    if sleep_dur.is_zero() || *cancel_rx.borrow() {
+    if sleep_dur.is_zero() || *cancel_rx.borrow() || *exhausted_rx.borrow() {
         return false;
     }
     if !*rate_limited_rx.borrow() {
@@ -2293,6 +2323,7 @@ async fn acquire_arrival_permit(
     tokio::select! {
         biased;
         () = wait_flag_true(cancel_rx) => false,
+        () = wait_flag_true(exhausted_rx) => false,
         () = tokio::time::sleep(sleep_dur) => false,
         () = wait_flag_false(rate_limited_rx) => true,
         permit = sem.acquire() => {
@@ -3093,14 +3124,15 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
     let decoded_hist = decode_hdr_histogram_b64(&worker_report.histogram_snapshot_b64)?;
     let latency_ms = histogram_to_latency_summary(&decoded_hist);
 
-    let dur_secs = (worker_report.duration_ms as f64) / 1000.0;
-    let avg_rps = if dur_secs > 0.0 {
+    let avg_rps = if worker_report.requests_total > 0 {
+        let dur_secs = (worker_report.duration_ms.max(1) as f64) / 1000.0;
         sanitize_finite(worker_report.requests_total as f64 / dur_secs)
     } else {
         0.0
     };
     let peak_rps = sanitize_finite(collected_peak_rps.max(avg_rps));
 
+    let was_sla_aborted = worker.take_slice_sla_aborted(&worker_report.slice_id);
     let sla_snapshot = SlaMetricsSnapshot {
         total_requests: worker_report.requests_total,
         failed_requests: worker_report.requests_failed,
@@ -3110,7 +3142,7 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
         latency_ms: latency_ms.clone(),
     };
     let sla_results = evaluate_sla_rules(&plan.sla_rules, &sla_snapshot)?;
-    let sla_passed = sla_results.iter().all(|r| r.passed);
+    let sla_passed = compute_final_sla_passed(was_sla_aborted, &sla_results);
 
     let error_breakdown = worker.take_slice_error_breakdown(&worker_report.slice_id);
     let report = LoadReportEnvelope {
@@ -3154,6 +3186,10 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
 // ---------------------------------------------------------------------------
 // Internal Validation, Dataset, and Step Compilation Helpers
 // ---------------------------------------------------------------------------
+
+fn compute_final_sla_passed(was_sla_aborted: bool, sla_results: &[SlaResultEntry]) -> bool {
+    !was_sla_aborted && sla_results.iter().all(|r| r.passed)
+}
 
 fn validate_load_profile(profile: &LoadProfileSpec) -> Result<u64, BilingualError> {
     if profile.max_vus == 0 {
@@ -5390,6 +5426,291 @@ mod tests {
             out.report.summary.total_requests
         );
         assert_eq!(out.report.summary.failed_requests, 0);
+
+        let _ = stop_srv.send(true);
+    }
+
+    #[tokio::test]
+    async fn sla_abort_on_breach_locks_sla_passed_false_even_when_final_metrics_recover() {
+        // 1. Pure unit guarantee: once abort_on_breach fires, final sla_passed is forced false
+        // even if every post-hoc aggregate SLA rule evaluates to passed == true.
+        let all_passing = vec![SlaResultEntry {
+            metric: "error_rate".to_owned(),
+            operator: SlaOperator::Lt,
+            threshold: 0.30,
+            actual: 0.10,
+            passed: true,
+        }];
+        assert!(compute_final_sla_passed(false, &all_passing));
+        assert!(!compute_final_sla_passed(true, &all_passing));
+
+        // 2. Live worker + controller test: server fails the first request (500) so the 1s
+        // live SLA monitor triggers abort_on_breach while subsequent requests return 200 OK.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let req_seq = Arc::new(AtomicU64::new(0));
+        let req_seq_bg = Arc::clone(&req_seq);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let seq = Arc::clone(&req_seq_bg);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                                let seq_inner = Arc::clone(&seq);
+                                async move {
+                                    let idx = seq_inner.fetch_add(1, Ordering::AcqRel);
+                                    if idx < 6 {
+                                        // First wave across all 6 VUs: sleep > VU_FLUSH_INTERVAL (50ms)
+                                        // and return 500 so all 6 failures flush immediately at ~80ms.
+                                        tokio::time::sleep(Duration::from_millis(80)).await;
+                                        Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                .body(Full::new(Bytes::from_static(b"err")))
+                                                .expect("resp"),
+                                        )
+                                    } else if idx < 12 {
+                                        // Second wave completes near t=965ms with 200 OK, resetting
+                                        // VU last_flush while keeping flushed error_rate = 0.50 > 0.30.
+                                        tokio::time::sleep(Duration::from_millis(885)).await;
+                                        Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::from_static(b"ok")))
+                                                .expect("resp"),
+                                        )
+                                    } else {
+                                        // Third wave buffers 200 OKs in VuLocalMetrics (<50ms window)
+                                        // that flush during shutdown after the 1s tick triggers abort_on_breach.
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                        Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::from_static(b"ok")))
+                                                .expect("resp"),
+                                        )
+                                    }
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .keep_alive(true)
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let plan = LoadPlanSpec {
+            id: "plan-sla-lock".to_owned(),
+            name: "SLA Lock Plan".to_owned(),
+            scenario_id: "scn-ping".to_owned(),
+            target_env_slug: "local".to_owned(),
+            profile: LoadProfileSpec {
+                mode: LoadProfileMode::FixedVu,
+                max_vus: 6,
+                target_rps: None,
+                duration_sec: Some(10),
+                stages: Vec::new(),
+            },
+            datasets: Vec::new(),
+            sla_rules: vec![SlaRuleSpec {
+                metric: "error_rate".to_owned(),
+                operator: SlaOperator::Lt,
+                threshold: 0.30,
+                abort_on_breach: true,
+            }],
+            push_report_to_server: false,
+        };
+        let project = build_http_load_project(
+            format!("http://127.0.0.1:{port}"),
+            plan,
+            Vec::new(),
+            vec![ping_step("s1")],
+            Vec::new(),
+        );
+
+        let started = Instant::now();
+        let out = run_load_plan(LoadControllerConfig::new(
+            project.clone(),
+            "plan-sla-lock",
+            LoadReportSource::Cli,
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(EmptySecrets),
+        ))
+        .await
+        .expect("load run completes on abort_on_breach");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "expected prompt abort_on_breach, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !out.report.sla_passed,
+            "sla_passed must remain locked false after abort_on_breach even if trailing VUs flush 200 OK"
+        );
+
+        // Also verify LocalLoadWorker::take_slice_sla_aborted records and clears the marker cleanly.
+        let (err_port, _hits, _acc, stop_err) =
+            spawn_fast_http_server(StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
+        let mut worker_project = project;
+        worker_project.environments[0].variables[0].default_value =
+            Some(format!("http://127.0.0.1:{err_port}"));
+        let worker = LocalLoadWorker::new(LocalLoadWorkerConfig::new(
+            worker_project,
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(EmptySecrets),
+        ));
+        let (tick_tx, _tick_rx) = mpsc::channel(16);
+        let rep = worker
+            .execute_slice(
+                WorkSlice {
+                    slice_id: "sla-marker-slice".to_owned(),
+                    plan_id: "plan-sla-lock".to_owned(),
+                    scenario_id: "scn-ping".to_owned(),
+                    target_env_slug: "local".to_owned(),
+                    worker_index: 0,
+                    total_workers: 1,
+                    max_vus: 1,
+                    target_rps: None,
+                    duration_sec: 10,
+                    csv_offset: 0,
+                    csv_stride: 1,
+                },
+                tick_tx,
+            )
+            .await
+            .expect("worker slice returns report");
+        assert!(worker.take_slice_sla_aborted(&rep.slice_id));
+        assert!(!worker.take_slice_sla_aborted(&rep.slice_id));
+        assert!(rep
+            .errors
+            .iter()
+            .any(|e| e.code == "runner.load_aborted" && e.en.contains("SLA")));
+
+        let _ = stop_tx.send(true);
+        let _ = stop_err.send(true);
+    }
+
+    #[tokio::test]
+    async fn ramping_unique_once_csv_wakes_parked_vus_immediately_without_waiting_for_deadline() {
+        let (port, hits, _acc, stop_srv) =
+            spawn_fast_http_server(StatusCode::OK, r#"{"ok":true}"#).await;
+
+        let plan = LoadPlanSpec {
+            id: "plan-ramping-unique".to_owned(),
+            name: "Ramping UniqueOnce Plan".to_owned(),
+            scenario_id: "scn-ping".to_owned(),
+            target_env_slug: "local".to_owned(),
+            profile: LoadProfileSpec {
+                mode: LoadProfileMode::Ramping,
+                max_vus: 4,
+                target_rps: None,
+                duration_sec: None,
+                stages: vec![LoadStageSpec {
+                    duration_sec: 10,
+                    target_rps: None,
+                    target_vus: Some(1),
+                }],
+            },
+            datasets: vec![DatasetBindingSpec {
+                name: "csv".to_owned(),
+                asset_key: "rows_csv".to_owned(),
+                sharing_mode: DatasetSharingMode::UniqueOnce,
+                has_header: true,
+            }],
+            sla_rules: Vec::new(),
+            push_report_to_server: false,
+        };
+        let mut project = build_http_load_project(
+            format!("http://127.0.0.1:{port}"),
+            plan,
+            Vec::new(),
+            vec![ScenarioStepSpec {
+                api_key: Some("Ping".to_owned()),
+                ..ping_step("s1")
+            }],
+            Vec::new(),
+        );
+        project.apis[0].path = "/ping?id=${csv.id}".to_owned();
+
+        let mut inline_csvs = BTreeMap::new();
+        inline_csvs.insert(
+            "rows_csv".to_owned(),
+            b"id\nrow-1\nrow-2\nrow-3\n".to_vec(),
+        );
+
+        let worker = LocalLoadWorker::new(
+            LocalLoadWorkerConfig::new(
+                project.clone(),
+                Arc::new(DesktopLocalPolicy::default()),
+                Arc::new(EmptySecrets),
+            )
+            .with_inline_csvs(inline_csvs.clone()),
+        );
+        let (tick_tx, _tick_rx) = mpsc::channel(16);
+        let started = Instant::now();
+        let report = worker
+            .execute_slice(
+                WorkSlice {
+                    slice_id: "ramp-unique-0".to_owned(),
+                    plan_id: "plan-ramping-unique".to_owned(),
+                    scenario_id: "scn-ping".to_owned(),
+                    target_env_slug: "local".to_owned(),
+                    worker_index: 0,
+                    total_workers: 1,
+                    max_vus: 4,
+                    target_rps: None,
+                    duration_sec: 10,
+                    csv_offset: 0,
+                    csv_stride: 1,
+                },
+                tick_tx,
+            )
+            .await
+            .expect("ramping UniqueOnce slice succeeds");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "parked VUs should wake immediately on UniqueOnce exhaustion, took {elapsed:?}"
+        );
+        assert!(
+            report.errors.is_empty(),
+            "normal UniqueOnce exhaustion must not record errors: {:?}",
+            report.errors
+        );
+        assert_eq!(report.requests_total, 3);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        // Also verify run_load_plan computes non-zero avg_rps even on sub-millisecond UniqueOnce runs.
+        let started_plan = Instant::now();
+        let out = run_load_plan(
+            LoadControllerConfig::new(
+                project,
+                "plan-ramping-unique",
+                LoadReportSource::Cli,
+                Arc::new(DesktopLocalPolicy::default()),
+                Arc::new(EmptySecrets),
+            )
+            .with_inline_csvs(inline_csvs),
+        )
+        .await
+        .expect("run_load_plan ramping UniqueOnce succeeds");
+        assert!(started_plan.elapsed() < Duration::from_millis(1500));
+        assert_eq!(out.report.summary.total_requests, 3);
+        assert!(
+            out.report.summary.avg_rps > 0.0,
+            "avg_rps should stay positive when total_requests > 0 even for <1ms runs"
+        );
 
         let _ = stop_srv.send(true);
     }

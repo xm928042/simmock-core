@@ -1538,3 +1538,365 @@ fn info_flag_remains_compatible() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("simmock-cli -> (simmock-protocol, simmock-runner)"));
 }
+
+#[tokio::test]
+async fn load_confirm_target_blocks_scenario_base_url_and_full_api_path_without_flag() {
+    // (a) scenario.variables["BASE_URL"] overrides loopback env BASE_URL -> rejected pre-flight
+    let ws_scn = TempPathGuard::new("load_scn_base_url");
+    fs::create_dir_all(ws_scn.path()).expect("create ws");
+    let mut project_a = runtime_fixture_envelope("http://127.0.0.1:9001");
+    project_a.scenarios[0]
+        .variables
+        .insert("BASE_URL".to_owned(), json!("https://prod.example.com"));
+    fs::write(
+        ws_scn.path().join("simmock.project.json"),
+        serde_json::to_string_pretty(&project_a).expect("serialize project_a"),
+    )
+    .expect("write project_a");
+
+    let ws_a_path = ws_scn.path().to_path_buf();
+    let out_a = tokio::task::spawn_blocking(move || {
+        Command::new(cli_bin())
+            .arg("load")
+            .arg(&ws_a_path)
+            .args(["--plan", "plan-fast-pass"])
+            .output()
+            .expect("run load with scenario BASE_URL override")
+    })
+    .await
+    .expect("join out_a");
+    assert!(!out_a.status.success());
+    let stderr_a = String::from_utf8_lossy(&out_a.stderr);
+    assert!(
+        stderr_a.contains("cli.target_confirmation_required"),
+        "expected cli.target_confirmation_required for scenario BASE_URL, got: {stderr_a}"
+    );
+
+    // (b) full URL api.path = "https://prod.example.com/orders" referenced by scenario -> rejected pre-flight
+    let ws_api = TempPathGuard::new("load_full_api_path");
+    fs::create_dir_all(ws_api.path()).expect("create ws");
+    let mut project_b = runtime_fixture_envelope("http://127.0.0.1:9001");
+    project_b.apis[0].path = "https://prod.example.com/orders".to_owned();
+    project_b.scenarios[0].main_steps[0].api_key =
+        Some("GET:https://prod.example.com/orders".to_owned());
+    fs::write(
+        ws_api.path().join("simmock.project.json"),
+        serde_json::to_string_pretty(&project_b).expect("serialize project_b"),
+    )
+    .expect("write project_b");
+
+    let ws_b_path = ws_api.path().to_path_buf();
+    let out_b = tokio::task::spawn_blocking(move || {
+        Command::new(cli_bin())
+            .arg("load")
+            .arg(&ws_b_path)
+            .args(["--plan", "plan-fast-pass"])
+            .output()
+            .expect("run load with full non-loopback api.path")
+    })
+    .await
+    .expect("join out_b");
+    assert!(!out_b.status.success());
+    let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+    assert!(
+        stderr_b.contains("cli.target_confirmation_required"),
+        "expected cli.target_confirmation_required for full api.path, got: {stderr_b}"
+    );
+}
+
+#[tokio::test]
+async fn sync_push_env_scope_local_ignores_out_of_scope_server_env_conflict() {
+    let mut base_project = runtime_fixture_envelope("http://127.0.0.1:9001");
+    base_project.environments.push(
+        serde_json::from_value(json!({
+            "slug": "team-staging",
+            "name": "Team Staging",
+            "scope": "server",
+            "is_default": false,
+            "variables": [
+                { "key": "BASE_URL", "default_value": "https://staging.base.internal", "is_secret": false, "description": "" }
+            ]
+        }))
+        .expect("parse base staging env"),
+    );
+
+    // Local edits BOTH `local-mock` (Local scope) AND `team-staging` (Server scope).
+    let mut local_project = base_project.clone();
+    local_project.environments[0].name = "Local Mock Edited".to_owned();
+    local_project
+        .environments
+        .iter_mut()
+        .find(|e| e.slug == "team-staging")
+        .expect("local staging")
+        .variables[0]
+        .default_value = Some("https://staging.local-edit.internal".to_owned());
+
+    // Remote edits `team-staging` (Server scope) -> causes 3-way conflict on `env:team-staging`,
+    // while `local-mock` matches base_hashes so local edit is a clean Push.
+    let mut remote_project = base_project.clone();
+    remote_project
+        .environments
+        .iter_mut()
+        .find(|e| e.slug == "team-staging")
+        .expect("remote staging")
+        .variables[0]
+        .default_value = Some("https://staging.remote-edit.internal".to_owned());
+
+    let base_local_hash = simmock_protocol::environment_canonical_sha256(
+        base_project
+            .environments
+            .iter()
+            .find(|e| e.slug == "local-mock")
+            .expect("base local-mock"),
+    )
+    .expect("hash base local-mock");
+    let base_staging_hash = simmock_protocol::environment_canonical_sha256(
+        base_project
+            .environments
+            .iter()
+            .find(|e| e.slug == "team-staging")
+            .expect("base team-staging"),
+    )
+    .expect("hash base team-staging");
+
+    let remote_state = Arc::new(Mutex::new(remote_project));
+    let state_clone = Arc::clone(&remote_state);
+    let (sync_addr, sync_task) = start_stub_http_server(move |call| {
+        if call.method == "GET" && call.path_and_query.contains("/sync/pull") {
+            let current = state_clone.lock().expect("lock remote").clone();
+            let envelope = json!({
+                "project": current,
+                "base_hashes": {
+                    "env:local-mock": base_local_hash,
+                    "env:team-staging": base_staging_hash,
+                }
+            });
+            (StatusCode::OK, envelope.to_string())
+        } else if call.method == "POST" && call.path_and_query.contains("/sync/push") {
+            let updated: SimMockProjectEnvelope =
+                serde_json::from_str(&call.body).expect("parse pushed project");
+            *state_clone.lock().expect("lock remote") = updated;
+            (StatusCode::OK, r#"{"status":"ok"}"#.to_owned())
+        } else {
+            (StatusCode::NOT_FOUND, r#"{"error":"not found"}"#.to_owned())
+        }
+    })
+    .await;
+    let sync_url = format!("http://{sync_addr}");
+
+    let ws_guard = TempPathGuard::new("sync_scope_conflict_ws");
+    fs::create_dir_all(ws_guard.path()).expect("create sync ws");
+    fs::write(
+        ws_guard.path().join("simmock.project.json"),
+        serde_json::to_string_pretty(&local_project).expect("serialize local"),
+    )
+    .expect("write local");
+
+    // 1. `sync pull --env-scope local` must not report out-of-scope Server env conflict.
+    let ws_pull = ws_guard.path().to_path_buf();
+    let url_pull = sync_url.clone();
+    let pull_out = tokio::task::spawn_blocking(move || {
+        Command::new(cli_bin())
+            .args(["sync", "pull"])
+            .arg(&ws_pull)
+            .args(["--server", &url_pull, "--env-scope", "local"])
+            .output()
+            .expect("run sync pull --env-scope local")
+    })
+    .await
+    .expect("join sync pull");
+    assert!(
+        pull_out.status.success(),
+        "expected sync pull --env-scope local to succeed, stderr: {}",
+        String::from_utf8_lossy(&pull_out.stderr)
+    );
+    let pull_summary: Value =
+        serde_json::from_slice(&pull_out.stdout).expect("parse pull summary");
+    let pull_conflicts = pull_summary["conflicts"]
+        .as_array()
+        .expect("pull conflicts array");
+    assert!(
+        !pull_conflicts
+            .iter()
+            .any(|v| v.as_str() == Some("env:team-staging")),
+        "out-of-scope Server env conflict must not pollute sync pull --env-scope local: {pull_conflicts:?}"
+    );
+
+    // 2. `sync push --env-scope local --conflict abort` must SUCCEED cleanly without aborting
+    // on the out-of-scope Server environment conflict `env:team-staging`.
+    let ws_push = ws_guard.path().to_path_buf();
+    let url_push = sync_url.clone();
+    let push_out = tokio::task::spawn_blocking(move || {
+        Command::new(cli_bin())
+            .args(["sync", "push"])
+            .arg(&ws_push)
+            .args([
+                "--server",
+                &url_push,
+                "--env-scope",
+                "local",
+                "--conflict",
+                "abort",
+            ])
+            .output()
+            .expect("run sync push --env-scope local")
+    })
+    .await
+    .expect("join sync push");
+    assert!(
+        push_out.status.success(),
+        "expected sync push --env-scope local --conflict abort to succeed, stderr: {}",
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+    let push_summary: Value =
+        serde_json::from_slice(&push_out.stdout).expect("parse push summary");
+    assert_eq!(push_summary["status"], "pushed");
+    let resolved = push_summary["resolved_conflicts"]
+        .as_array()
+        .expect("resolved_conflicts array");
+    assert!(
+        !resolved.iter().any(|v| v.as_str() == Some("env:team-staging")),
+        "out-of-scope Server env conflict must not appear in resolved_conflicts: {resolved:?}"
+    );
+    let pushed_items = push_summary["pushed_items"]
+        .as_array()
+        .expect("pushed_items array");
+    assert!(
+        pushed_items.iter().any(|v| v.as_str() == Some("env:local-mock")),
+        "Local env edit should have been pushed: {pushed_items:?}"
+    );
+
+    // Remote `team-staging` must remain untouched while `local-mock` was updated.
+    let updated_remote = remote_state.lock().expect("lock remote").clone();
+    assert_eq!(
+        updated_remote
+            .environments
+            .iter()
+            .find(|e| e.slug == "local-mock")
+            .expect("remote local-mock")
+            .name,
+        "Local Mock Edited"
+    );
+    assert_eq!(
+        updated_remote
+            .environments
+            .iter()
+            .find(|e| e.slug == "team-staging")
+            .expect("remote team-staging")
+            .variables[0]
+            .default_value
+            .as_deref(),
+        Some("https://staging.remote-edit.internal")
+    );
+
+    sync_task.abort();
+}
+
+#[tokio::test]
+async fn sync_pull_scrubs_token_from_malformed_json_type_mismatch_errors() {
+    let secret_token = "simmock-top-secret-sync-token-99999";
+    let local_project = runtime_fixture_envelope("http://127.0.0.1:9001");
+
+    let ws_guard = TempPathGuard::new("sync_scrub_ws");
+    fs::create_dir_all(ws_guard.path()).expect("create sync scrub ws");
+    fs::write(
+        ws_guard.path().join("simmock.project.json"),
+        serde_json::to_string_pretty(&local_project).expect("serialize local"),
+    )
+    .expect("write local");
+
+    // Case 1: malformed `base_hashes` echoes the secret token inside a serde type-mismatch error.
+    let tok1 = secret_token.to_owned();
+    let (addr1, task1) = start_stub_http_server(move |_call| {
+        let body = json!({
+            "project": {},
+            "base_hashes": tok1,
+        })
+        .to_string();
+        (StatusCode::OK, body)
+    })
+    .await;
+    let url1 = format!("http://{addr1}");
+    let ws1 = ws_guard.path().to_path_buf();
+    let out1 = tokio::task::spawn_blocking(move || {
+        Command::new(cli_bin())
+            .args(["sync", "pull"])
+            .arg(&ws1)
+            .args(["--server", &url1])
+            .env("SIMMOCK_TOKEN", secret_token)
+            .output()
+            .expect("run sync pull malformed base_hashes")
+    })
+    .await
+    .expect("join out1");
+    assert!(!out1.status.success());
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(stderr1.contains("cli.invalid_json"), "stderr1: {stderr1}");
+    assert!(
+        stderr1.contains("[REDACTED]"),
+        "expected [REDACTED] in scrubbed base_hashes error: {stderr1}"
+    );
+    assert!(
+        !stderr1.contains(secret_token),
+        "raw SIMMOCK_TOKEN must never leak in base_hashes error: {stderr1}"
+    );
+    task1.abort();
+
+    // Case 2: malformed `project` contract echoes the secret token inside a serde type-mismatch field.
+    let tok2 = secret_token.to_owned();
+    let (addr2, task2) = start_stub_http_server(move |_call| {
+        let body = json!({
+            "format": "simmock-project",
+            "exported_at": "2026-12-06T00:00:00Z",
+            "project": {
+                "code": "cli-runtime-demo",
+                "name": "Demo",
+                "description": "",
+                "faker_locale": "zh_CN",
+                "base_path": "",
+                "default_port": tok2,
+                "global_headers": {},
+                "upstream_proxy": {
+                    "enabled": false,
+                    "target_env_slug": "",
+                    "record_on_miss": false
+                }
+            },
+            "directories": [],
+            "environments": [],
+            "apis": [],
+            "bank": { "variables": [], "datasources": [] },
+            "scenarios": [],
+            "load_plans": [],
+            "assets_manifest": []
+        })
+        .to_string();
+        (StatusCode::OK, body)
+    })
+    .await;
+    let url2 = format!("http://{addr2}");
+    let ws2 = ws_guard.path().to_path_buf();
+    let out2 = tokio::task::spawn_blocking(move || {
+        Command::new(cli_bin())
+            .args(["sync", "pull"])
+            .arg(&ws2)
+            .args(["--server", &url2])
+            .env("SIMMOCK_TOKEN", secret_token)
+            .output()
+            .expect("run sync pull malformed project")
+    })
+    .await
+    .expect("join out2");
+    assert!(!out2.status.success());
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(stderr2.contains("cli.invalid_json"), "stderr2: {stderr2}");
+    assert!(
+        stderr2.contains("[REDACTED]"),
+        "expected [REDACTED] in scrubbed project deserialization error: {stderr2}"
+    );
+    assert!(
+        !stderr2.contains(secret_token),
+        "raw SIMMOCK_TOKEN must never leak in project deserialization error: {stderr2}"
+    );
+    task2.abort();
+}
