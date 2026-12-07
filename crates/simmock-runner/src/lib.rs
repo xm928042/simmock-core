@@ -11,6 +11,7 @@ pub mod http_client;
 pub mod load_engine;
 pub mod mock_server;
 pub mod redis_connector;
+pub mod remote_worker;
 pub mod scenario;
 pub mod secrets;
 pub mod sql_compiler;
@@ -55,6 +56,12 @@ pub use load_engine::{
 };
 pub use mock_server::{
     MockMatchSource, MockServerConfig, MockServerHandle, MockTrafficEvent, RecordedStubEntry,
+};
+pub use remote_worker::{
+    run_distributed_load_plan, run_distributed_remote_load_plan, GrpcRemoteWorker,
+    GrpcRemoteWorkerServer, RemoteWorkerConfig, RemoteWorkerEndpoint, RemoteWorkerRuntimeContext,
+    RemoteWorkerServerConfig, RemoteWorkerServerHandle, MAX_GRPC_FRAME_BYTES,
+    WORKER_SERVICE_EXECUTE_PATH, WORKER_SERVICE_HEALTH_PATH, WORKER_SERVICE_STOP_PATH,
 };
 pub use redis_connector::{
     connect_redis, execute_redis_command, parse_redis_db_index, ping_redis, redis_value_to_json,

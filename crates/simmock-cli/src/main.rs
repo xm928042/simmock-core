@@ -26,9 +26,11 @@ use simmock_protocol::{
 };
 use simmock_runner::error::sanitize_ascii;
 use simmock_runner::{
-    detect_main_bank_ops, run_load_plan, scenario_report_to_junit_xml, validate_sla_rules,
-    LoadControllerConfig, MockServerConfig, MockServerHandle, RunnerHttpClient, RunnerHttpRequest,
-    ScenarioExecutor, ScenarioRunConfig, MAX_BANK_POOL_CONNECTIONS,
+    detect_main_bank_ops, run_distributed_remote_load_plan, run_load_plan,
+    scenario_report_to_junit_xml, validate_sla_rules, GrpcRemoteWorkerServer,
+    LoadControllerConfig, MockServerConfig, MockServerHandle, RemoteWorkerEndpoint,
+    RemoteWorkerServerConfig, RunnerHttpClient, RunnerHttpRequest, ScenarioExecutor,
+    ScenarioRunConfig, MAX_BANK_POOL_CONNECTIONS,
 };
 use simmock_template::{
     BilingualError, DesktopLocalPolicy, OutboundBlockedError, OutboundCaller, OutboundContext,
@@ -140,6 +142,12 @@ struct LoadArgs {
     /// Confirm execution against non-loopback target hosts.
     #[arg(long)]
     confirm_target: bool,
+    /// Optional comma-separated list of remote gRPC worker URLs for distributed execution.
+    #[arg(long, value_delimiter = ',')]
+    remote_workers: Vec<String>,
+    /// Environment variable name holding the shared Bearer token for remote workers.
+    #[arg(long)]
+    worker_token_env: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -147,6 +155,12 @@ struct WorkerArgs {
     /// Communicate with the controller over newline-delimited JSON on stdio.
     #[arg(long)]
     stdio_ipc: bool,
+    /// Listen for distributed load control RPCs over HTTP/2 gRPC on this socket address.
+    #[arg(long)]
+    grpc_listen: Option<SocketAddr>,
+    /// Environment variable name holding the Bearer token required by the gRPC worker.
+    #[arg(long)]
+    auth_token_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -270,6 +284,7 @@ struct SyncPushArgs {
     conflict: ConflictStrategyArg,
 }
 
+#[derive(Debug)]
 struct CliOutcome {
     stdout: Option<String>,
     exit_code: ExitCode,
@@ -665,6 +680,7 @@ async fn execute_run(args: &RunArgs) -> Result<CliOutcome, BilingualError> {
 // ---------------------------------------------------------------------------
 
 async fn execute_load(args: &LoadArgs) -> Result<CliOutcome, BilingualError> {
+    let (remote_endpoints, worker_token) = resolve_remote_worker_endpoints(args)?;
     let ws = load_validated_project(&args.dir)?;
 
     let plan = ws
@@ -741,19 +757,7 @@ async fn execute_load(args: &LoadArgs) -> Result<CliOutcome, BilingualError> {
     let push_target = if let Some(server_url) = &args.push_server {
         let normalized_server = validate_http_server_url(server_url, "--push-server")?;
         let token_env = args.token_env.as_deref().unwrap_or("SIMMOCK_TOKEN");
-        let token = std::env::var(token_env)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| {
-                BilingualError::new(
-                    "cli.missing_token",
-                    format!("启用 `--push-server` 时环境变量 `{token_env}` 未设置或为空"),
-                    format!(
-                        "Environment variable `{}` is missing or empty while `--push-server` is set",
-                        sanitize_ascii(token_env)
-                    ),
-                )
-            })?;
+        let token = read_non_empty_env_token(token_env, "--push-server")?;
         Some((normalized_server, token))
     } else {
         None
@@ -802,7 +806,13 @@ async fn execute_load(args: &LoadArgs) -> Result<CliOutcome, BilingualError> {
         cfg = cfg.with_max_bank_connections(MAX_BANK_POOL_CONNECTIONS);
     }
 
-    let output = run_load_plan(cfg).await?;
+    let output = if remote_endpoints.is_empty() {
+        run_load_plan(cfg).await?
+    } else {
+        run_distributed_remote_load_plan(cfg, &remote_endpoints)
+            .await
+            .map_err(|err| scrub_bilingual_error(err, worker_token.as_deref()))?
+    };
 
     if let Some((server_url, token)) = push_target {
         let endpoint = format!(
@@ -883,16 +893,53 @@ async fn execute_load(args: &LoadArgs) -> Result<CliOutcome, BilingualError> {
 // ---------------------------------------------------------------------------
 
 async fn execute_worker(args: &WorkerArgs) -> Result<CliOutcome, BilingualError> {
-    if !args.stdio_ipc {
-        return Err(BilingualError::new(
-            "cli.invalid_arguments",
-            "worker 子命令必须传入 `--stdio-ipc` 以启用 NDJSON 协议模式",
-            "The `worker` subcommand requires `--stdio-ipc` to enable NDJSON IPC mode",
-        ));
-    }
+    match (args.stdio_ipc, args.grpc_listen) {
+        (true, None) => {
+            if args.auth_token_env.is_some() {
+                return Err(BilingualError::new(
+                    "cli.invalid_arguments",
+                    "`--auth-token-env` 仅可与 `--grpc-listen` 搭配使用",
+                    "`--auth-token-env` can only be used with `--grpc-listen`",
+                ));
+            }
+            worker_ipc::run_stdio_ipc().await?;
+            Ok(CliOutcome::silent_ok())
+        }
+        (false, Some(bind_addr)) => {
+            let auth_token = args
+                .auth_token_env
+                .as_deref()
+                .map(|env_name| read_non_empty_env_token(env_name, "--auth-token-env"))
+                .transpose()?;
+            let auth_required = auth_token.is_some();
+            let cfg = RemoteWorkerServerConfig::new(Arc::new(DesktopLocalPolicy::default()))
+                .with_auth_token(auth_token);
+            let handle = GrpcRemoteWorkerServer::bind(bind_addr, cfg).await?;
 
-    worker_ipc::run_stdio_ipc().await?;
-    Ok(CliOutcome::silent_ok())
+            let ready = json!({
+                "status": "listening",
+                "protocol": "grpc",
+                "addr": handle.addr().to_string(),
+                "auth_required": auth_required,
+            });
+            println!("{ready}");
+            let _ = std::io::stdout().flush();
+
+            wait_for_shutdown_signal().await;
+            handle.shutdown().await;
+            Ok(CliOutcome::silent_ok())
+        }
+        (true, Some(_)) => Err(BilingualError::new(
+            "cli.invalid_arguments",
+            "worker 子命令不可同时传入 `--stdio-ipc` 与 `--grpc-listen`",
+            "The `worker` subcommand cannot combine `--stdio-ipc` and `--grpc-listen`",
+        )),
+        (false, None) => Err(BilingualError::new(
+            "cli.invalid_arguments",
+            "worker 子命令必须传入 `--stdio-ipc` 或 `--grpc-listen` 之一",
+            "The `worker` subcommand requires either `--stdio-ipc` or `--grpc-listen`",
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2064,6 +2111,67 @@ fn validate_http_server_url(raw: &str, flag_name: &str) -> Result<String, Biling
     Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
+fn read_non_empty_env_token(
+    env_name: &str,
+    flag_context: &str,
+) -> Result<String, BilingualError> {
+    std::env::var(env_name)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            BilingualError::new(
+                "cli.missing_token",
+                format!("启用 `{flag_context}` 时环境变量 `{env_name}` 未设置或为空"),
+                format!(
+                    "Environment variable `{}` is missing or empty while `{}` is set",
+                    sanitize_ascii(env_name),
+                    sanitize_ascii(flag_context)
+                ),
+            )
+        })
+}
+
+fn resolve_remote_worker_endpoints(
+    args: &LoadArgs,
+) -> Result<(Vec<RemoteWorkerEndpoint>, Option<String>), BilingualError> {
+    if args.remote_workers.is_empty() {
+        if args.worker_token_env.is_some() {
+            return Err(BilingualError::new(
+                "cli.invalid_arguments",
+                "`--worker-token-env` 仅可与 `--remote-workers` 搭配使用",
+                "`--worker-token-env` can only be used with `--remote-workers`",
+            ));
+        }
+        return Ok((Vec::new(), None));
+    }
+
+    let worker_token = args
+        .worker_token_env
+        .as_deref()
+        .map(|env_name| read_non_empty_env_token(env_name, "--worker-token-env"))
+        .transpose()?;
+
+    let mut endpoints = Vec::with_capacity(args.remote_workers.len());
+    for raw in &args.remote_workers {
+        let normalized = validate_http_server_url(raw, "--remote-workers")?;
+        if !args.confirm_target && !is_loopback_target_url(&normalized) {
+            return Err(BilingualError::new(
+                "cli.target_confirmation_required",
+                format!(
+                    "远程 Worker `{normalized}` 非本机回环地址，请显式传入 `--confirm-target` 确认执行"
+                ),
+                format!(
+                    "Remote worker `{}` is non-loopback; pass `--confirm-target` to confirm execution",
+                    sanitize_ascii(&normalized)
+                ),
+            ));
+        }
+        endpoints.push(RemoteWorkerEndpoint::new(normalized).with_auth_token(worker_token.clone()));
+    }
+
+    Ok((endpoints, worker_token))
+}
+
 fn percent_encode_path_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
@@ -2167,7 +2275,26 @@ mod tests {
                 "SIMMOCK_TOKEN",
                 "--confirm-target",
             ],
+            &[
+                "simmock-cli",
+                "load",
+                "./mock",
+                "--plan",
+                "peak-10k",
+                "--remote-workers",
+                "http://127.0.0.1:50051,http://127.0.0.1:50052",
+                "--worker-token-env",
+                "SIMMOCK_WORKER_TOKEN",
+            ],
             &["simmock-cli", "worker", "--stdio-ipc"],
+            &[
+                "simmock-cli",
+                "worker",
+                "--grpc-listen",
+                "127.0.0.1:50051",
+                "--auth-token-env",
+                "SIMMOCK_WORKER_TOKEN",
+            ],
             &["simmock-cli", "import", "postman", "./col.json", "-o", "./mock"],
             &["simmock-cli", "export", "./mock", "openapi", "-o", "./spec.json"],
             &[
@@ -2238,5 +2365,274 @@ mod tests {
         assert_eq!(err.reason, "outbound.loopback_only");
         assert_eq!(err.error.code, "cli.target_confirmation_required");
         assert!(err.error.en.is_ascii());
+    }
+
+    #[tokio::test]
+    async fn worker_flag_validation_rejects_ambiguous_or_missing_modes() {
+        let neither = Cli::try_parse_from(["simmock-cli", "worker"]).expect("parse neither");
+        let err_neither = run_cli(neither).await.expect_err("neither mode must fail");
+        assert_eq!(err_neither.code, "cli.invalid_arguments");
+
+        let both = Cli::try_parse_from([
+            "simmock-cli",
+            "worker",
+            "--stdio-ipc",
+            "--grpc-listen",
+            "127.0.0.1:50051",
+        ])
+        .expect("parse both");
+        let err_both = run_cli(both).await.expect_err("both modes must fail");
+        assert_eq!(err_both.code, "cli.invalid_arguments");
+
+        let stdio_with_token = Cli::try_parse_from([
+            "simmock-cli",
+            "worker",
+            "--stdio-ipc",
+            "--auth-token-env",
+            "SIMMOCK_CLI_NONEXISTENT_WORKER_AUTH_TEST",
+        ])
+        .expect("parse stdio with auth-token-env");
+        let err_stdio_token = run_cli(stdio_with_token)
+            .await
+            .expect_err("stdio-ipc with auth-token-env must fail");
+        assert_eq!(err_stdio_token.code, "cli.invalid_arguments");
+
+        let missing_auth_env = Cli::try_parse_from([
+            "simmock-cli",
+            "worker",
+            "--grpc-listen",
+            "127.0.0.1:0",
+            "--auth-token-env",
+            "SIMMOCK_CLI_NONEXISTENT_WORKER_AUTH_TEST",
+        ])
+        .expect("parse grpc-listen missing auth env");
+        let err_missing = run_cli(missing_auth_env)
+            .await
+            .expect_err("missing auth-token-env must fail");
+        assert_eq!(err_missing.code, "cli.missing_token");
+    }
+
+    #[tokio::test]
+    async fn load_remote_workers_flag_validation_rejects_invalid_and_unconfirmed_targets() {
+        let token_without_workers = Cli::try_parse_from([
+            "simmock-cli",
+            "load",
+            ".",
+            "--plan",
+            "p1",
+            "--worker-token-env",
+            "SIMMOCK_CLI_NONEXISTENT_WORKER_AUTH_TEST",
+        ])
+        .expect("parse token without workers");
+        let err_unused_token = run_cli(token_without_workers)
+            .await
+            .expect_err("worker-token-env without remote-workers must fail");
+        assert_eq!(err_unused_token.code, "cli.invalid_arguments");
+
+        let invalid_url = Cli::try_parse_from([
+            "simmock-cli",
+            "load",
+            ".",
+            "--plan",
+            "p1",
+            "--remote-workers",
+            "ftp://127.0.0.1:50051",
+        ])
+        .expect("parse invalid remote-workers scheme");
+        let err_invalid = run_cli(invalid_url)
+            .await
+            .expect_err("invalid scheme must fail");
+        assert_eq!(err_invalid.code, "cli.invalid_arguments");
+
+        let non_loopback = Cli::try_parse_from([
+            "simmock-cli",
+            "load",
+            ".",
+            "--plan",
+            "p1",
+            "--remote-workers",
+            "https://worker.example.internal:50051",
+        ])
+        .expect("parse non-loopback remote worker");
+        let err_remote = run_cli(non_loopback)
+            .await
+            .expect_err("non-loopback worker without --confirm-target must fail");
+        assert_eq!(err_remote.code, "cli.target_confirmation_required");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn load_with_remote_workers_executes_distributed_e2e_via_cli() {
+        use std::collections::BTreeMap;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use http::{Request, Response};
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use simmock_matcher::MatchType;
+        use simmock_protocol::{
+            ApiSpec, BankSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadPlanSpec,
+            LoadProfileMode, LoadProfileSpec, ProjectMeta, ProtocolKind, ScenarioSpec,
+            ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope, PROJECT_FORMAT,
+        };
+        use simmock_runner::{GrpcRemoteWorkerServer, RemoteWorkerServerConfig};
+        use simmock_template::DesktopLocalPolicy;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        static CLI_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_port = listener.local_addr().expect("target addr").port();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(|_req: Request<Incoming>| async {
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(br#"{"ok":true}"#))))
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .keep_alive(true)
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let worker_cfg = RemoteWorkerServerConfig::new(Arc::new(DesktopLocalPolicy::default()));
+        let worker_handle = GrpcRemoteWorkerServer::bind("127.0.0.1:0".parse().unwrap(), worker_cfg)
+            .await
+            .expect("bind remote worker");
+        let worker_addr = worker_handle.addr();
+
+        let seq = CLI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "simmock_cli_dist_e2e_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp project dir");
+
+        let envelope = SimMockProjectEnvelope {
+            format: PROJECT_FORMAT.to_owned(),
+            exported_at: "2026-12-07T00:00:00Z".to_owned(),
+            project: ProjectMeta {
+                code: "cli-dist-e2e".to_owned(),
+                name: "CLI Distributed E2E".to_owned(),
+                description: String::new(),
+                base_path: String::new(),
+                faker_locale: "en_US".to_owned(),
+                default_port: target_port,
+                global_headers: BTreeMap::new(),
+                upstream_proxy: None,
+            },
+            directories: Vec::new(),
+            environments: vec![EnvironmentSpec {
+                slug: "local".to_owned(),
+                name: "Local".to_owned(),
+                scope: EnvironmentScope::Local,
+                is_default: true,
+                variables: vec![EnvVariableSpec {
+                    key: "BASE_URL".to_owned(),
+                    default_value: Some(format!("http://127.0.0.1:{target_port}")),
+                    is_secret: false,
+                    description: String::new(),
+                }],
+            }],
+            apis: vec![ApiSpec {
+                protocol: ProtocolKind::Http,
+                directory_path: String::new(),
+                method: "GET".to_owned(),
+                path: "/ping".to_owned(),
+                match_type: MatchType::Exact,
+                priority: 0,
+                name: "Ping".to_owned(),
+                description: String::new(),
+                sort_order: 0,
+                grpc: None,
+                examples: Vec::new(),
+                pre_steps: Vec::new(),
+                post_steps: Vec::new(),
+                assertions: Vec::new(),
+            }],
+            bank: BankSpec::default(),
+            scenarios: vec![ScenarioSpec {
+                id: "scn-cli-dist".to_owned(),
+                name: "CLI Dist Scenario".to_owned(),
+                description: String::new(),
+                variables: BTreeMap::new(),
+                setup_steps: Vec::new(),
+                main_steps: vec![ScenarioStepSpec {
+                    id: "step-ping".to_owned(),
+                    kind: ScenarioStepKind::ApiCall,
+                    api_key: Some("GET:/ping".to_owned()),
+                    operation_key: None,
+                    override_body: None,
+                    var_name: None,
+                    value: None,
+                    delay_ms: None,
+                    extract: Vec::new(),
+                    assertions: Vec::new(),
+                }],
+                teardown_steps: Vec::new(),
+            }],
+            load_plans: vec![LoadPlanSpec {
+                id: "plan-cli-dist".to_owned(),
+                name: "CLI Dist Plan".to_owned(),
+                scenario_id: "scn-cli-dist".to_owned(),
+                target_env_slug: "local".to_owned(),
+                push_report_to_server: false,
+                profile: LoadProfileSpec {
+                    mode: LoadProfileMode::ConstantRps,
+                    max_vus: 2,
+                    target_rps: Some(20),
+                    duration_sec: Some(1),
+                    stages: Vec::new(),
+                },
+                datasets: Vec::new(),
+                sla_rules: Vec::new(),
+            }],
+            assets_manifest: Vec::new(),
+        };
+
+        let project_json = serde_json::to_string_pretty(&envelope).expect("serialize project");
+        std::fs::write(temp_dir.join("simmock.project.json"), project_json)
+            .expect("write project file");
+
+        let cli = Cli::try_parse_from([
+            "simmock-cli",
+            "load",
+            &temp_dir.to_string_lossy(),
+            "--plan",
+            "plan-cli-dist",
+            "--remote-workers",
+            &format!("http://{worker_addr}"),
+        ])
+        .expect("parse distributed cli args");
+
+        let outcome = run_cli(cli).await.expect("run_cli distributed load");
+        assert_eq!(outcome.exit_code, std::process::ExitCode::SUCCESS);
+        let stdout = outcome.stdout.as_deref().expect("json report stdout");
+        let report: serde_json::Value = serde_json::from_str(stdout).expect("parse report json");
+        let total_requests = report["summary"]["total_requests"].as_u64().unwrap_or(0);
+        let success_requests = report["summary"]["success_requests"].as_u64().unwrap_or(0);
+        assert!(total_requests > 0, "expected summary.total_requests > 0, got {report}");
+        assert_eq!(success_requests, total_requests, "expected all requests to succeed, got {report}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        worker_handle.shutdown().await;
+        let _ = stop_tx.send(());
     }
 }

@@ -198,7 +198,7 @@ pub fn histogram_to_latency_summary(hist: &Histogram<u64>) -> LatencySummaryMs {
     }
 }
 
-fn sanitize_finite(val: f64) -> f64 {
+pub(crate) fn sanitize_finite(val: f64) -> f64 {
     if val.is_finite() {
         val
     } else {
@@ -3187,11 +3187,11 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
 // Internal Validation, Dataset, and Step Compilation Helpers
 // ---------------------------------------------------------------------------
 
-fn compute_final_sla_passed(was_sla_aborted: bool, sla_results: &[SlaResultEntry]) -> bool {
+pub(crate) fn compute_final_sla_passed(was_sla_aborted: bool, sla_results: &[SlaResultEntry]) -> bool {
     !was_sla_aborted && sla_results.iter().all(|r| r.passed)
 }
 
-fn validate_load_profile(profile: &LoadProfileSpec) -> Result<u64, BilingualError> {
+pub(crate) fn validate_load_profile(profile: &LoadProfileSpec) -> Result<u64, BilingualError> {
     if profile.max_vus == 0 {
         return Err(error::load_config_invalid(
             "压测配置 max_vus 必须大于 0",

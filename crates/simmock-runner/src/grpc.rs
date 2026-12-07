@@ -829,7 +829,7 @@ fn build_grpc_http2_request(
     })
 }
 
-async fn send_grpc_over_http2<IO>(
+pub(crate) async fn send_grpc_over_http2<IO>(
     stream: IO,
     req: Request<Full<Bytes>>,
 ) -> Result<http::Response<hyper::body::Incoming>, BilingualError>
@@ -858,7 +858,7 @@ where
     })
 }
 
-async fn collect_grpc_body_and_trailers(
+pub(crate) async fn collect_grpc_body_and_trailers(
     mut incoming: hyper::body::Incoming,
     max_response_bytes: usize,
 ) -> Result<(Vec<u8>, BTreeMap<String, String>), BilingualError> {
@@ -900,7 +900,7 @@ async fn collect_grpc_body_and_trailers(
     Ok((body, trailers_map))
 }
 
-const fn default_grpc_status_from_http(http_status: u16) -> u32 {
+pub(crate) const fn default_grpc_status_from_http(http_status: u16) -> u32 {
     match http_status {
         200 => 0,
         400 => 3,  // INVALID_ARGUMENT
@@ -912,13 +912,13 @@ const fn default_grpc_status_from_http(http_status: u16) -> u32 {
     }
 }
 
-fn unbracket_host(host: &str) -> &str {
+pub(crate) fn unbracket_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
 }
 
-async fn resolve_socket_addrs(
+pub(crate) async fn resolve_socket_addrs(
     url: &Url,
     host_str: &str,
     port: u16,
