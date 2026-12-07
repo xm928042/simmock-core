@@ -6,7 +6,8 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use simmock_protocol::{
-    validate_project_json_secrets, validate_project_secrets, AssetKind, SimMockProjectEnvelope,
+    validate_project_json_secrets, validate_project_secrets, AssetKind, LoadPlanSpec,
+    SimMockProjectEnvelope,
 };
 use simmock_runner::error::{sanitize_ascii, scrub_secret};
 use simmock_runner::{SecretProvider, DEFAULT_MAX_RESPONSE_BYTES};
@@ -153,6 +154,129 @@ pub fn load_validated_project(path: &Path) -> Result<LoadedWorkspace, BilingualE
     })
 }
 
+fn read_safe_workspace_asset_bytes(
+    canonical_root: &Path,
+    relative_path: &str,
+    asset_label: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, BilingualError> {
+    let clean_rel = validate_relative_asset_path(relative_path)?;
+    let candidate = canonical_root.join(&clean_rel);
+
+    match fs::symlink_metadata(&candidate) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            let detail = err.to_string();
+            return Err(BilingualError::new(
+                "cli.io_error",
+                format!("无法检查{asset_label}资源 `{relative_path}`: {detail}"),
+                format!(
+                    "Failed to inspect {asset_label} asset `{}`: {}",
+                    sanitize_ascii(relative_path),
+                    sanitize_ascii(&detail)
+                ),
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.invalid_asset_path",
+            format!(
+                "无法安全解析{asset_label}资源 `{relative_path}`（可能存在悬空或越界符号链接）: {detail}"
+            ),
+            format!(
+                "Failed to safely resolve {asset_label} asset `{}` (broken or escaping symlink): {}",
+                sanitize_ascii(relative_path),
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    if !canonical_target.starts_with(canonical_root) {
+        return Err(BilingualError::new(
+            "cli.invalid_asset_path",
+            format!("检测到{asset_label}资源 `{relative_path}` 符号链接逃逸出工作区，已拒绝加载"),
+            format!(
+                "{asset_label} asset `{}` symlink escape outside workspace root rejected",
+                sanitize_ascii(relative_path)
+            ),
+        ));
+    }
+
+    if !canonical_target.is_file() {
+        return Err(BilingualError::new(
+            "cli.invalid_asset_path",
+            format!("{asset_label}资源 `{relative_path}` 不是普通文件"),
+            format!(
+                "{asset_label} asset `{}` is not a regular file",
+                sanitize_ascii(relative_path)
+            ),
+        ));
+    }
+
+    let file = fs::File::open(&canonical_target).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.io_error",
+            format!("无法打开{asset_label}资源 `{relative_path}`: {detail}"),
+            format!(
+                "Failed to open {asset_label} asset `{}`: {}",
+                sanitize_ascii(relative_path),
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.io_error",
+            format!("无法读取{asset_label}资源 `{relative_path}`: {detail}"),
+            format!(
+                "Failed to read {asset_label} asset `{}`: {}",
+                sanitize_ascii(relative_path),
+                sanitize_ascii(&detail)
+            ),
+        )
+    })?;
+
+    if bytes.len() > max_bytes {
+        return Err(BilingualError::new(
+            "cli.asset_too_large",
+            format!("{asset_label}资源 `{relative_path}` 超过最大允许大小 ({max_bytes} 字节)"),
+            format!(
+                "{asset_label} asset `{}` exceeds maximum allowed size ({max_bytes} bytes)",
+                sanitize_ascii(relative_path)
+            ),
+        ));
+    }
+
+    Ok(Some(bytes))
+}
+
+fn canonicalize_workspace_root(workspace_dir: &Path) -> Result<PathBuf, BilingualError> {
+    fs::canonicalize(workspace_dir).map_err(|err| {
+        let detail = err.to_string();
+        BilingualError::new(
+            "cli.io_error",
+            format!(
+                "无法解析工作区根目录 `{}`: {detail}",
+                workspace_dir.display()
+            ),
+            format!(
+                "Failed to resolve workspace root `{}`: {}",
+                sanitize_ascii(&workspace_dir.display().to_string()),
+                sanitize_ascii(&detail)
+            ),
+        )
+    })
+}
+
 fn load_manifest_proto_sources(
     workspace_dir: &Path,
     project: &SimMockProjectEnvelope,
@@ -167,127 +291,18 @@ fn load_manifest_proto_sources(
         return Ok(proto_sources);
     }
 
-    let canonical_root = fs::canonicalize(workspace_dir).map_err(|err| {
-        let detail = err.to_string();
-        BilingualError::new(
-            "cli.io_error",
-            format!(
-                "无法解析工作区根目录 `{}`: {detail}",
-                workspace_dir.display()
-            ),
-            format!(
-                "Failed to resolve workspace root `{}`: {}",
-                sanitize_ascii(&workspace_dir.display().to_string()),
-                sanitize_ascii(&detail)
-            ),
-        )
-    })?;
+    let canonical_root = canonicalize_workspace_root(workspace_dir)?;
 
     for entry in proto_entries {
-        let clean_rel = validate_relative_asset_path(&entry.relative_path)?;
-        let candidate = canonical_root.join(&clean_rel);
-
-        // Check symlink metadata first so a missing standalone file doesn't block metadata-only
-        // operations, while broken or escaping symlinks are always rejected.
-        match fs::symlink_metadata(&candidate) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                let detail = err.to_string();
-                return Err(BilingualError::new(
-                    "cli.io_error",
-                    format!("无法检查 Proto 资源 `{}`: {detail}", entry.relative_path),
-                    format!(
-                        "Failed to inspect proto asset `{}`: {}",
-                        sanitize_ascii(&entry.relative_path),
-                        sanitize_ascii(&detail)
-                    ),
-                ));
-            }
-            Ok(_) => {}
-        }
-
-        let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
-            let detail = err.to_string();
-            BilingualError::new(
-                "cli.invalid_asset_path",
-                format!(
-                    "无法安全解析 Proto 资源 `{}`（可能存在悬空或越界符号链接）: {detail}",
-                    entry.relative_path
-                ),
-                format!(
-                    "Failed to safely resolve proto asset `{}` (broken or escaping symlink): {}",
-                    sanitize_ascii(&entry.relative_path),
-                    sanitize_ascii(&detail)
-                ),
-            )
-        })?;
-
-        if !canonical_target.starts_with(&canonical_root) {
-            return Err(BilingualError::new(
-                "cli.invalid_asset_path",
-                format!(
-                    "检测到 Proto 资源 `{}` 符号链接逃逸出工作区，已拒绝加载",
-                    entry.relative_path
-                ),
-                format!(
-                    "Proto asset `{}` symlink escape outside workspace root rejected",
-                    sanitize_ascii(&entry.relative_path)
-                ),
-            ));
-        }
-
-        if !canonical_target.is_file() {
-            return Err(BilingualError::new(
-                "cli.invalid_asset_path",
-                format!("Proto 资源 `{}` 不是普通文件", entry.relative_path),
-                format!(
-                    "Proto asset `{}` is not a regular file",
-                    sanitize_ascii(&entry.relative_path)
-                ),
-            ));
-        }
-
-        let file = fs::File::open(&canonical_target).map_err(|err| {
-            let detail = err.to_string();
-            BilingualError::new(
-                "cli.io_error",
-                format!("无法打开 Proto 资源 `{}`: {detail}", entry.relative_path),
-                format!(
-                    "Failed to open proto asset `{}`: {}",
-                    sanitize_ascii(&entry.relative_path),
-                    sanitize_ascii(&detail)
-                ),
-            )
-        })?;
-
-        let mut bytes = Vec::new();
-        let limit = (DEFAULT_MAX_RESPONSE_BYTES as u64).saturating_add(1);
-        file.take(limit).read_to_end(&mut bytes).map_err(|err| {
-            let detail = err.to_string();
-            BilingualError::new(
-                "cli.io_error",
-                format!("无法读取 Proto 资源 `{}`: {detail}", entry.relative_path),
-                format!(
-                    "Failed to read proto asset `{}`: {}",
-                    sanitize_ascii(&entry.relative_path),
-                    sanitize_ascii(&detail)
-                ),
-            )
-        })?;
-
-        if bytes.len() > DEFAULT_MAX_RESPONSE_BYTES {
-            return Err(BilingualError::new(
-                "cli.asset_too_large",
-                format!(
-                    "Proto 资源 `{}` 超过最大允许大小 ({DEFAULT_MAX_RESPONSE_BYTES} 字节)",
-                    entry.relative_path
-                ),
-                format!(
-                    "Proto asset `{}` exceeds maximum allowed size ({DEFAULT_MAX_RESPONSE_BYTES} bytes)",
-                    sanitize_ascii(&entry.relative_path)
-                ),
-            ));
-        }
+        let Some(bytes) = read_safe_workspace_asset_bytes(
+            &canonical_root,
+            &entry.relative_path,
+            "Proto",
+            DEFAULT_MAX_RESPONSE_BYTES,
+        )?
+        else {
+            continue;
+        };
 
         let text = String::from_utf8(bytes).map_err(|err| {
             let detail = err.to_string();
@@ -309,6 +324,53 @@ fn load_manifest_proto_sources(
     }
 
     Ok(proto_sources)
+}
+
+/// Safely loads `AssetKind::DatasetCsv` files referenced by `plan.datasets` into an inline map
+/// for distributed execution across remote workers without direct filesystem access.
+pub fn load_plan_dataset_csvs(
+    workspace_dir: &Path,
+    project: &SimMockProjectEnvelope,
+    plan: &LoadPlanSpec,
+) -> Result<BTreeMap<String, Vec<u8>>, BilingualError> {
+    let mut inline_csvs = BTreeMap::new();
+    if plan.datasets.is_empty() {
+        return Ok(inline_csvs);
+    }
+
+    let canonical_root = canonicalize_workspace_root(workspace_dir)?;
+    for binding in &plan.datasets {
+        if inline_csvs.contains_key(&binding.asset_key) {
+            continue;
+        }
+        let Some(entry) = project
+            .assets_manifest
+            .iter()
+            .find(|a| a.asset_key == binding.asset_key && a.kind == AssetKind::DatasetCsv)
+        else {
+            continue;
+        };
+
+        let Some(bytes) = read_safe_workspace_asset_bytes(
+            &canonical_root,
+            &entry.relative_path,
+            "CSV",
+            DEFAULT_MAX_RESPONSE_BYTES,
+        )?
+        else {
+            return Err(BilingualError::new(
+                "cli.io_error",
+                format!("CSV 数据集文件 `{}` 不存在", entry.relative_path),
+                format!(
+                    "CSV dataset file `{}` does not exist",
+                    sanitize_ascii(&entry.relative_path)
+                ),
+            ));
+        };
+        inline_csvs.insert(binding.asset_key.clone(), bytes);
+    }
+
+    Ok(inline_csvs)
 }
 
 /// Environment-variable backed [`SecretProvider`] for headless CLI and worker execution.

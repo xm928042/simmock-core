@@ -1,14 +1,16 @@
 //! Pure-Rust HTTP/2 gRPC distributed load worker, server, and lossless cluster orchestrator.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::future::join_all;
 use futures_util::Stream;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::Frame;
@@ -21,6 +23,7 @@ use prost::Message as _;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use simmock_protocol::{
     validate_project_secrets, LoadReportEnvelope, LoadReportSummary, LoadTimeseriesPoint,
     SimMockProjectEnvelope, SlaRuleSpec, LOAD_REPORT_FORMAT,
@@ -28,14 +31,14 @@ use simmock_protocol::{
 use simmock_template::{BilingualError, OutboundCaller, OutboundContext, OutboundPolicy};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::error::{self, sanitize_ascii, scrub_secret};
 use crate::grpc::{
     collect_grpc_body_and_trailers, decode_grpc_frames, default_grpc_status_from_http,
-    encode_grpc_frame, resolve_socket_addrs, send_grpc_over_http2, unbracket_host,
+    encode_grpc_frame, resolve_socket_addrs, unbracket_host,
 };
 use crate::http_client::{collect_headers, default_rustls_client_config, DEFAULT_HTTP_TIMEOUT_MS};
 use crate::load_engine::{
@@ -60,6 +63,14 @@ pub const WORKER_SERVICE_HEALTH_PATH: &str = "/simmock.worker.LoadWorkerService/
 
 /// Hard ceiling (16 MiB) for a single length-prefixed gRPC frame exchanged with a worker.
 pub const MAX_GRPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum gRPC wire envelope bytes including the 5-byte length-prefix header.
+const MAX_GRPC_WIRE_BYTES: usize = MAX_GRPC_FRAME_BYTES.saturating_add(5);
+
+const MAX_PENDING_STOPS: usize = 256;
+const REMOTE_WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REMOTE_WORKER_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const GRPC_MESSAGE_ENCODE_SET: &AsciiSet = &CONTROLS.add(b'%').add(b'\r').add(b'\n');
 
@@ -164,7 +175,7 @@ impl RemoteWorkerRuntimeContext {
     /// Returns [`BilingualError`] if `project` violates zero-secret invariants.
     pub fn sanitized(
         project: SimMockProjectEnvelope,
-        initial_vars: BTreeMap<String, Value>,
+        mut initial_vars: BTreeMap<String, Value>,
         sla_rules: Vec<SlaRuleSpec>,
         proto_sources: BTreeMap<String, String>,
         inline_csvs: BTreeMap<String, Vec<u8>>,
@@ -172,6 +183,22 @@ impl RemoteWorkerRuntimeContext {
         max_bank_connections: u32,
     ) -> Result<Self, BilingualError> {
         validate_project_secrets(&project)?;
+        for bank_var in &project.bank.variables {
+            if bank_var.is_secret {
+                initial_vars.remove(bank_var.key.trim());
+                let name = bank_var.name.trim();
+                if !name.is_empty() {
+                    initial_vars.remove(name);
+                }
+            }
+        }
+        for env in &project.environments {
+            for env_var in &env.variables {
+                if env_var.is_secret {
+                    initial_vars.remove(env_var.key.trim());
+                }
+            }
+        }
         Ok(Self {
             project,
             initial_vars,
@@ -293,34 +320,38 @@ impl GrpcRemoteWorker {
         }
     }
 
+    fn scrub(&self, err: BilingualError) -> BilingualError {
+        scrub_bilingual_error(err, self.config.auth_token.as_deref())
+    }
+
     async fn validate_and_connect(
         &self,
         rpc_path: &str,
     ) -> Result<(Url, hyper::client::conn::http2::SendRequest<Full<Bytes>>), BilingualError> {
         let base = Url::parse(self.config.endpoint.trim()).map_err(|e| {
-            error::invalid_url(
+            self.scrub(error::invalid_url(
                 format!("无效的远程 Worker URL `{}`: {e}", self.config.endpoint),
                 format!(
                     "invalid remote worker URL `{}`: {e}",
                     sanitize_ascii(&self.config.endpoint)
                 ),
-            )
+            ))
         })?;
         if !matches!(base.scheme(), "http" | "https") {
-            return Err(error::invalid_url(
+            return Err(self.scrub(error::invalid_url(
                 format!("远程 Worker URL 仅支持 http/https，收到 `{}`", base.scheme()),
                 format!(
                     "remote worker URL only supports http/https, got `{}`",
                     sanitize_ascii(base.scheme())
                 ),
-            ));
+            )));
         }
 
         let target = base.join(rpc_path.trim_start_matches('/')).map_err(|e| {
-            error::invalid_url(
+            self.scrub(error::invalid_url(
                 format!("无法拼接 Worker RPC 路径 `{rpc_path}`: {e}"),
                 format!("failed to join worker RPC path `{}`: {e}", sanitize_ascii(rpc_path)),
-            )
+            ))
         })?;
 
         let ctx = OutboundContext {
@@ -332,68 +363,80 @@ impl GrpcRemoteWorker {
             .outbound_policy
             .check_url(&target, &ctx)
             .await
-            .map_err(BilingualError::from)?;
+            .map_err(|e| self.scrub(BilingualError::from(e)))?;
 
-        let host_str = target.host_str().ok_or_else(|| {
-            error::invalid_url("Worker URL 缺少主机名", "worker URL missing host")
-        })?;
-        let port = target.port_or_known_default().ok_or_else(|| {
-            error::invalid_url("Worker URL 缺少有效端口", "worker URL missing port")
-        })?;
-        let addrs = resolve_socket_addrs(&target, host_str, port).await?;
-        let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
-            let err = error::connect_failed(
-                format!("连接远程 Worker `{host_str}:{port}` 失败: {e}"),
-                format!("failed to connect remote worker `{host_str}:{port}`: {e}"),
-            );
-            scrub_bilingual_error(err, self.config.auth_token.as_deref())
-        })?;
+        let host_str = target
+            .host_str()
+            .ok_or_else(|| self.scrub(error::invalid_url("Worker URL 缺少主机名", "worker URL missing host")))?;
+        let port = target
+            .port_or_known_default()
+            .ok_or_else(|| self.scrub(error::invalid_url("Worker URL 缺少有效端口", "worker URL missing port")))?;
 
-        let sender = if target.scheme() == "https" {
-            let server_name =
-                ServerName::try_from(unbracket_host(host_str).to_owned()).map_err(|e| {
-                    error::invalid_url(
-                        format!("无效的 TLS 服务器名 `{host_str}`: {e}"),
-                        format!("invalid TLS server name `{}`: {e}", sanitize_ascii(host_str)),
-                    )
-                })?;
-            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-            let tls_stream = connector.connect(server_name, tcp_stream).await.map_err(|e| {
+        let connect_fut = async {
+            let addrs = resolve_socket_addrs(&target, host_str, port).await?;
+            let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
                 error::connect_failed(
-                    format!("远程 Worker TLS 握手失败: {e}"),
-                    format!("remote worker TLS handshake failed: {e}"),
+                    format!("连接远程 Worker `{host_str}:{port}` 失败: {e}"),
+                    format!("failed to connect remote worker `{host_str}:{port}`: {e}"),
                 )
             })?;
-            let (sender, conn) =
-                hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-                    .handshake(TokioIo::new(tls_stream))
-                    .await
-                    .map_err(|e| {
-                        error::connect_failed(
-                            format!("远程 Worker HTTP/2 握手失败: {e}"),
-                            format!("remote worker HTTP/2 handshake failed: {e}"),
+
+            if target.scheme() == "https" {
+                let server_name =
+                    ServerName::try_from(unbracket_host(host_str).to_owned()).map_err(|e| {
+                        error::invalid_url(
+                            format!("无效的 TLS 服务器名 `{host_str}`: {e}"),
+                            format!("invalid TLS server name `{}`: {e}", sanitize_ascii(host_str)),
                         )
                     })?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-        } else {
-            let (sender, conn) =
-                hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-                    .handshake(TokioIo::new(tcp_stream))
-                    .await
-                    .map_err(|e| {
-                        error::connect_failed(
-                            format!("远程 Worker HTTP/2 握手失败: {e}"),
-                            format!("remote worker HTTP/2 handshake failed: {e}"),
-                        )
-                    })?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
+                let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+                let tls_stream = connector.connect(server_name, tcp_stream).await.map_err(|e| {
+                    error::connect_failed(
+                        format!("远程 Worker TLS 握手失败: {e}"),
+                        format!("remote worker TLS handshake failed: {e}"),
+                    )
+                })?;
+                let (sender, conn) =
+                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                        .handshake(TokioIo::new(tls_stream))
+                        .await
+                        .map_err(|e| {
+                            error::connect_failed(
+                                format!("远程 Worker HTTP/2 握手失败: {e}"),
+                                format!("remote worker HTTP/2 handshake failed: {e}"),
+                            )
+                        })?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                Ok(sender)
+            } else {
+                let (sender, conn) =
+                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                        .handshake(TokioIo::new(tcp_stream))
+                        .await
+                        .map_err(|e| {
+                            error::connect_failed(
+                                format!("远程 Worker HTTP/2 握手失败: {e}"),
+                                format!("remote worker HTTP/2 handshake failed: {e}"),
+                            )
+                        })?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                Ok(sender)
+            }
         };
+
+        let sender = tokio::time::timeout(REMOTE_WORKER_CONNECT_TIMEOUT, connect_fut)
+            .await
+            .map_err(|_| {
+                self.scrub(error::timeout(
+                    format!("连接远程 Worker `{host_str}:{port}` 超时"),
+                    format!("connecting to remote worker `{host_str}:{port}` timed out"),
+                ))
+            })?
+            .map_err(|e| self.scrub(e))?;
 
         Ok((target, sender))
     }
@@ -406,19 +449,70 @@ impl GrpcRemoteWorker {
             .header("te", "trailers");
         if let Some(tok) = &self.config.auth_token {
             let hv = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|e| {
-                error::protocol_error(
+                self.scrub(error::protocol_error(
                     format!("无效的 Worker 鉴权令牌头: {e}"),
                     format!("invalid worker auth header: {e}"),
-                )
+                ))
             })?;
             builder = builder.header("authorization", hv);
         }
         builder.body(Full::new(Bytes::from(framed_body))).map_err(|e| {
-            error::protocol_error(
+            self.scrub(error::protocol_error(
                 format!("构造远程 Worker gRPC 请求失败: {e}"),
                 format!("failed to build remote worker request: {e}"),
-            )
+            ))
         })
+    }
+
+    async fn send_grpc_unary(
+        &self,
+        rpc_path: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, BilingualError> {
+        if payload.len() > MAX_GRPC_FRAME_BYTES {
+            return Err(self.scrub(error::body_too_large(MAX_GRPC_FRAME_BYTES, payload.len())));
+        }
+        let framed = encode_grpc_frame(payload);
+        let timeout_res = tokio::time::timeout(REMOTE_WORKER_BODY_TIMEOUT, async {
+            let (target, mut sender) = self.validate_and_connect(rpc_path).await?;
+            let req = self.build_request(&target, framed)?;
+            let resp = sender.send_request(req).await.map_err(|e| {
+                self.scrub(error::protocol_error(
+                    format!("发送 gRPC 请求 `{rpc_path}` 失败: {e}"),
+                    format!(
+                        "failed to send gRPC request `{}`: {e}",
+                        sanitize_ascii(rpc_path)
+                    ),
+                ))
+            })?;
+            let http_status = resp.status().as_u16();
+            let resp_headers = collect_headers(resp.headers());
+            validate_grpc_response_preamble(http_status, &resp_headers)
+                .map_err(|e| self.scrub(e))?;
+            let (body, trailers) =
+                collect_grpc_body_and_trailers(resp.into_body(), MAX_GRPC_WIRE_BYTES)
+                    .await
+                    .map_err(|e| self.scrub(e))?;
+            check_grpc_status(http_status, &resp_headers, &trailers)
+                .map_err(|e| self.scrub(e))?;
+            let frames = decode_grpc_frames_bounded(&body, MAX_GRPC_FRAME_BYTES)
+                .map_err(|e| self.scrub(e))?;
+            frames.into_iter().next().ok_or_else(|| {
+                self.scrub(error::grpc_decode_failed(
+                    "gRPC 一元响应缺少帧",
+                    "unary gRPC response missing frame",
+                ))
+            })
+        })
+        .await;
+
+        match timeout_res {
+            Ok(inner) => inner,
+            Err(_) => Err(self.scrub(error::timeout(
+                format!("调用远程 Worker `{rpc_path}` 超时"),
+                format!("remote worker `{}` RPC timed out", sanitize_ascii(rpc_path)),
+            ))),
+        }
     }
 
     /// Probes `/simmock.worker.LoadWorkerService/Health`, returning `(ready, active_slices)`.
@@ -428,64 +522,14 @@ impl GrpcRemoteWorker {
     /// Returns [`BilingualError`] if transport, auth, or protobuf decoding fails.
     pub async fn health(&self) -> Result<(bool, u32), BilingualError> {
         let payload = HealthRequestMsg {}.encode_to_vec();
-        let framed = encode_grpc_frame(&payload);
-        let req_target_base = Url::parse(self.config.endpoint.trim()).map_err(|e| {
-            error::invalid_url(
-                format!("无效的 Worker URL: {e}"),
-                format!("invalid worker URL: {e}"),
-            )
-        })?;
-        let target = req_target_base
-            .join(WORKER_SERVICE_HEALTH_PATH.trim_start_matches('/'))
-            .map_err(|e| error::invalid_url(e.to_string(), e.to_string()))?;
-
-        let ctx = OutboundContext {
-            caller: Some(OutboundCaller::LoadWorker),
-            local_mock_port: None,
-            hop_count: 0,
-        };
-        self.config
-            .outbound_policy
-            .check_url(&target, &ctx)
-            .await
-            .map_err(BilingualError::from)?;
-        let host_str = target.host_str().unwrap_or("127.0.0.1");
-        let port = target.port_or_known_default().unwrap_or(80);
-        let addrs = resolve_socket_addrs(&target, host_str, port).await?;
-        let stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
-            error::connect_failed(
-                format!("连接 Worker 健康接口失败: {e}"),
-                format!("failed to connect worker health endpoint: {e}"),
-            )
-        })?;
-        let req = self.build_request(&target, framed)?;
-        let resp = if target.scheme() == "https" {
-            let server_name =
-                ServerName::try_from(unbracket_host(host_str).to_owned()).map_err(|e| {
-                    error::invalid_url(e.to_string(), sanitize_ascii(&e.to_string()))
-                })?;
-            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-            let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
-                error::connect_failed(e.to_string(), sanitize_ascii(&e.to_string()))
-            })?;
-            send_grpc_over_http2(tls_stream, req).await?
-        } else {
-            send_grpc_over_http2(stream, req).await?
-        };
-        let http_status = resp.status().as_u16();
-        let resp_headers = collect_headers(resp.headers());
-        let (body, trailers) =
-            collect_grpc_body_and_trailers(resp.into_body(), MAX_GRPC_FRAME_BYTES).await?;
-        check_grpc_status(http_status, &resp_headers, &trailers)?;
-        let frames = decode_grpc_frames_bounded(&body, MAX_GRPC_FRAME_BYTES)?;
-        let first = frames.first().ok_or_else(|| {
-            error::grpc_decode_failed("健康检查响应缺少帧", "health response missing frame")
-        })?;
+        let first = self
+            .send_grpc_unary(WORKER_SERVICE_HEALTH_PATH, &payload)
+            .await?;
         let msg = HealthResponseMsg::decode(&first[..]).map_err(|e| {
-            error::grpc_decode_failed(
+            self.scrub(error::grpc_decode_failed(
                 format!("解码健康检查响应失败: {e}"),
                 format!("failed to decode health response: {e}"),
-            )
+            ))
         })?;
         Ok((msg.ready, msg.active_slices))
     }
@@ -562,6 +606,7 @@ impl LoadWorker for GrpcRemoteWorker {
 
         let http_status = resp.status().as_u16();
         let resp_headers = collect_headers(resp.headers());
+        validate_grpc_response_preamble(http_status, &resp_headers).map_err(|e| self.scrub(e))?;
         let mut body = resp.into_body();
         let mut buffer = Vec::new();
         let mut trailers_map = BTreeMap::new();
@@ -569,44 +614,42 @@ impl LoadWorker for GrpcRemoteWorker {
 
         while let Some(frame_res) = body.frame().await {
             let frame = frame_res.map_err(|e| {
-                let err = error::protocol_error(
+                self.scrub(error::protocol_error(
                     format!("读取 Worker 流式帧失败: {e}"),
                     format!("failed to read worker stream frame: {e}"),
-                );
-                scrub_bilingual_error(err, self.config.auth_token.as_deref())
+                ))
             })?;
 
             match frame.into_data() {
                 Ok(data) => {
-                    if buffer.len().saturating_add(data.len()) > MAX_GRPC_FRAME_BYTES * 2 {
-                        return Err(error::body_too_large(
-                            MAX_GRPC_FRAME_BYTES * 2,
+                    if buffer.len().saturating_add(data.len()) > MAX_GRPC_WIRE_BYTES * 2 {
+                        return Err(self.scrub(error::body_too_large(
+                            MAX_GRPC_WIRE_BYTES * 2,
                             buffer.len().saturating_add(data.len()),
-                        ));
+                        )));
                     }
                     buffer.extend_from_slice(&data);
 
-                    while let Some(raw_msg) = try_pop_grpc_frame(&mut buffer, MAX_GRPC_FRAME_BYTES)? {
+                    while let Some(raw_msg) = try_pop_grpc_frame(&mut buffer, MAX_GRPC_FRAME_BYTES)
+                        .map_err(|e| self.scrub(e))?
+                    {
                         let ev = ExecuteSliceEventMsg::decode(&raw_msg[..]).map_err(|e| {
-                            error::grpc_decode_failed(
+                            self.scrub(error::grpc_decode_failed(
                                 format!("解码 Worker 事件失败: {e}"),
                                 format!("failed to decode worker event: {e}"),
-                            )
+                            ))
                         })?;
 
                         if !ev.error_json.is_empty() {
                             if let Ok(parsed_err) =
                                 serde_json::from_str::<BilingualError>(&ev.error_json)
                             {
-                                return Err(scrub_bilingual_error(
-                                    parsed_err,
-                                    self.config.auth_token.as_deref(),
-                                ));
+                                return Err(self.scrub(parsed_err));
                             }
-                            return Err(error::load_aborted(
+                            return Err(self.scrub(error::load_aborted(
                                 ev.error_json.clone(),
                                 sanitize_ascii(&ev.error_json),
-                            ));
+                            )));
                         }
                         if !ev.tick_json.is_empty() {
                             if let Ok(tick) = serde_json::from_str::<MetricsTick>(&ev.tick_json) {
@@ -616,10 +659,10 @@ impl LoadWorker for GrpcRemoteWorker {
                         if !ev.final_report_json.is_empty() {
                             let report: FinalWorkerReport =
                                 serde_json::from_str(&ev.final_report_json).map_err(|e| {
-                                    error::grpc_decode_failed(
+                                    self.scrub(error::grpc_decode_failed(
                                         format!("解析 Worker FinalReport 失败: {e}"),
                                         format!("failed to parse worker final report: {e}"),
-                                    )
+                                    ))
                                 })?;
                             final_report = Some(report);
                         }
@@ -636,22 +679,22 @@ impl LoadWorker for GrpcRemoteWorker {
         }
 
         if !buffer.is_empty() {
-            return Err(error::grpc_decode_failed(
+            return Err(self.scrub(error::grpc_decode_failed(
                 format!("Worker 流结束时残留 {} 字节未完整 gRPC 帧", buffer.len()),
                 format!(
                     "worker stream ended with {} trailing incomplete gRPC bytes",
                     buffer.len()
                 ),
-            ));
+            )));
         }
 
-        check_grpc_status(http_status, &resp_headers, &trailers_map)?;
+        check_grpc_status(http_status, &resp_headers, &trailers_map).map_err(|e| self.scrub(e))?;
 
         final_report.ok_or_else(|| {
-            error::load_aborted(
+            self.scrub(error::load_aborted(
                 "远程 Worker 正常结束但未返回 FinalWorkerReport",
                 "remote worker stream completed without returning FinalWorkerReport",
-            )
+            ))
         })
     }
 
@@ -660,31 +703,15 @@ impl LoadWorker for GrpcRemoteWorker {
             slice_id: slice_id.to_owned(),
         }
         .encode_to_vec();
-        let framed = encode_grpc_frame(&payload);
-        let (target, mut sender) = self
-            .validate_and_connect(WORKER_SERVICE_STOP_PATH)
+        let first = self
+            .send_grpc_unary(WORKER_SERVICE_STOP_PATH, &payload)
             .await?;
-        let req = self.build_request(&target, framed)?;
-        let resp = sender.send_request(req).await.map_err(|e| {
-            error::protocol_error(
-                format!("发送 StopSlice 失败: {e}"),
-                format!("failed to send StopSlice: {e}"),
-            )
+        let _ = StopSliceResponseMsg::decode(&first[..]).map_err(|e| {
+            self.scrub(error::grpc_decode_failed(
+                format!("解码 StopSlice 响应失败: {e}"),
+                format!("failed to decode StopSlice response: {e}"),
+            ))
         })?;
-        let http_status = resp.status().as_u16();
-        let resp_headers = collect_headers(resp.headers());
-        let (body, trailers) =
-            collect_grpc_body_and_trailers(resp.into_body(), MAX_GRPC_FRAME_BYTES).await?;
-        check_grpc_status(http_status, &resp_headers, &trailers)?;
-        let frames = decode_grpc_frames_bounded(&body, MAX_GRPC_FRAME_BYTES)?;
-        if let Some(first) = frames.first() {
-            let _ = StopSliceResponseMsg::decode(&first[..]).map_err(|e| {
-                error::grpc_decode_failed(
-                    format!("解码 StopSlice 响应失败: {e}"),
-                    format!("failed to decode StopSlice response: {e}"),
-                )
-            })?;
-        }
         Ok(())
     }
 }
@@ -773,10 +800,16 @@ impl RemoteWorkerServerHandle {
     }
 }
 
+#[derive(Default)]
+struct WorkerSliceRegistry {
+    active: HashMap<String, Arc<LocalLoadWorker>>,
+    pending_stops: HashSet<String>,
+}
+
 #[derive(Clone)]
 struct WorkerServerState {
     config: RemoteWorkerServerConfig,
-    active_slices: Arc<Mutex<HashMap<String, Arc<LocalLoadWorker>>>>,
+    slices: Arc<Mutex<WorkerSliceRegistry>>,
 }
 
 /// Standalone HTTP/2 gRPC server hosting [`LocalLoadWorker`] execution for distributed load tests.
@@ -807,7 +840,7 @@ impl GrpcRemoteWorkerServer {
 
         let state = Arc::new(WorkerServerState {
             config,
-            active_slices: Arc::new(Mutex::new(HashMap::new())),
+            slices: Arc::new(Mutex::new(WorkerSliceRegistry::default())),
         });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -817,6 +850,22 @@ impl GrpcRemoteWorkerServer {
                 tokio::select! {
                     biased;
                     _ = &mut shutdown_rx => {
+                        let running: Vec<(String, Arc<LocalLoadWorker>)> = {
+                            let guard = state.slices.lock().await;
+                            guard
+                                .active
+                                .iter()
+                                .map(|(sid, w)| (sid.clone(), Arc::clone(w)))
+                                .collect()
+                        };
+                        let stop_futs = running.into_iter().map(|(sid, w)| async move {
+                            let _ = tokio::time::timeout(
+                                REMOTE_WORKER_STOP_TIMEOUT,
+                                w.stop_slice(&sid),
+                            )
+                            .await;
+                        });
+                        join_all(stop_futs).await;
                         let _ = conn_shutdown_tx.send(true);
                         break;
                     }
@@ -871,11 +920,19 @@ async fn handle_worker_grpc_request(
     }
 
     let path = req.uri().path().to_owned();
-    let body_bytes = match read_bounded_incoming(req.into_body(), MAX_GRPC_FRAME_BYTES).await {
-        Ok(b) => b,
-        Err(err) => {
+    let body_bytes = match tokio::time::timeout(
+        REMOTE_WORKER_BODY_TIMEOUT,
+        read_bounded_incoming(req.into_body(), MAX_GRPC_WIRE_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(err)) => {
             let status = if err.code == "runner.body_too_large" { 8 } else { 3 };
             return Ok(grpc_unary_error_response(status, &err.en));
+        }
+        Err(_) => {
+            return Ok(grpc_unary_error_response(4, "request body read timed out"));
         }
     };
 
@@ -892,7 +949,7 @@ async fn handle_worker_grpc_request(
             if HealthRequestMsg::decode(&first_frame[..]).is_err() {
                 grpc_unary_error_response(3, "invalid Health request protobuf")
             } else {
-                let active_slices = u32::try_from(state.active_slices.lock().await.len())
+                let active_slices = u32::try_from(state.slices.lock().await.active.len())
                     .unwrap_or(u32::MAX);
                 let msg = HealthResponseMsg {
                     ready: true,
@@ -905,7 +962,18 @@ async fn handle_worker_grpc_request(
             let Ok(req_msg) = StopSliceRequestMsg::decode(&first_frame[..]) else {
                 return Ok(grpc_unary_error_response(3, "invalid StopSlice request"));
             };
-            let worker = state.active_slices.lock().await.get(&req_msg.slice_id).cloned();
+            let worker = {
+                let mut guard = state.slices.lock().await;
+                if let Some(w) = guard.active.get(&req_msg.slice_id) {
+                    Some(Arc::clone(w))
+                } else {
+                    if guard.pending_stops.len() >= MAX_PENDING_STOPS {
+                        guard.pending_stops.clear();
+                    }
+                    guard.pending_stops.insert(req_msg.slice_id.clone());
+                    None
+                }
+            };
             let stopped = if let Some(w) = worker {
                 let _ = w.stop_slice(&req_msg.slice_id).await;
                 true
@@ -951,6 +1019,24 @@ async fn handle_execute_slice_rpc(
         return grpc_unary_error_response(3, "invalid proto_sources_json");
     };
 
+    if state.config.asset_root.is_none() {
+        if let Some(plan) = project.load_plans.iter().find(|p| p.id == slice.plan_id) {
+            for binding in &plan.datasets {
+                let has_inline = req_msg.inline_csvs.contains_key(&binding.asset_key)
+                    || req_msg.inline_csvs.contains_key(&binding.name);
+                if !has_inline {
+                    return grpc_unary_error_response(
+                        3,
+                        &format!(
+                            "missing inline CSV dataset `{}` when worker asset_root is unset",
+                            sanitize_ascii(&binding.asset_key)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     let worker_cfg = LocalLoadWorkerConfig::new(
         project,
         Arc::clone(&state.config.outbound_policy),
@@ -967,12 +1053,17 @@ async fn handle_execute_slice_rpc(
 
     let worker = Arc::new(LocalLoadWorker::new(worker_cfg));
     let slice_id = slice.slice_id.clone();
-    {
-        let mut guard = state.active_slices.lock().await;
-        if guard.contains_key(&slice_id) {
+    let pre_stopped = {
+        let mut guard = state.slices.lock().await;
+        if guard.active.contains_key(&slice_id) {
             return grpc_unary_error_response(6, "slice_id is already running on this worker");
         }
-        guard.insert(slice_id.clone(), Arc::clone(&worker));
+        let pre_stopped = guard.pending_stops.remove(&slice_id);
+        guard.active.insert(slice_id.clone(), Arc::clone(&worker));
+        pre_stopped
+    };
+    if pre_stopped {
+        let _ = worker.stop_slice(&slice_id).await;
     }
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(128);
@@ -997,10 +1088,20 @@ async fn handle_execute_slice_rpc(
             }
         });
 
+        let disconnect_worker = Arc::clone(&worker);
+        let disconnect_sid = slice_id.clone();
+        let tx_closed = tx.clone();
+        let disconnect_watcher = tokio::spawn(async move {
+            tx_closed.closed().await;
+            let _ = disconnect_worker.stop_slice(&disconnect_sid).await;
+        });
+
         let exec_res = worker.execute_slice(slice, tick_tx).await;
+        disconnect_watcher.abort();
+        let _ = disconnect_watcher.await;
         let _ = tick_forwarder.await;
 
-        state_cleanup.active_slices.lock().await.remove(&slice_id);
+        state_cleanup.slices.lock().await.active.remove(&slice_id);
 
         let mut trailers = HeaderMap::new();
         match exec_res {
@@ -1333,47 +1434,67 @@ where
         (points, peak_rps)
     });
 
+    if config.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        drop(tick_tx);
+        let _ = collector_handle.await;
+        let _ = executor
+            .run_phase(
+                ScenarioPhase::Teardown,
+                &scenario.teardown_steps,
+                &mut vars,
+                &empty_extra,
+                false,
+            )
+            .await;
+        executor.close().await;
+        return Err(error::load_aborted(
+            "压测在启动分布式切片前已取消",
+            "distributed load aborted before starting worker slices",
+        ));
+    }
+
     let cancel_targets: Vec<(Arc<dyn LoadWorker>, String)> = workers
         .iter()
         .cloned()
         .zip(slices.iter().map(|s| s.slice_id.clone()))
         .collect();
+    let cancel_targets_watch = cancel_targets.clone();
     let cancel_forwarder = config.cancel_rx.map(|mut rx| {
         tokio::spawn(async move {
             if *rx.borrow() {
-                for (w, sid) in &cancel_targets {
-                    let _ = w.stop_slice(sid).await;
-                }
+                stop_all_slices_concurrent(&cancel_targets_watch).await;
                 return;
             }
             while rx.changed().await.is_ok() {
                 if *rx.borrow() {
-                    for (w, sid) in &cancel_targets {
-                        let _ = w.stop_slice(sid).await;
-                    }
+                    stop_all_slices_concurrent(&cancel_targets_watch).await;
                     break;
                 }
             }
         })
     });
 
-    let mut handles = Vec::with_capacity(workers.len());
+    let mut join_set = JoinSet::new();
+    let worker_total = workers.len();
     for (worker, slice) in workers.into_iter().zip(slices) {
         let tx_clone = tick_tx.clone();
-        handles.push(tokio::spawn(async move {
-            worker.execute_slice(slice, tx_clone).await
-        }));
+        join_set.spawn(async move { worker.execute_slice(slice, tx_clone).await });
     }
     drop(tick_tx);
 
-    let mut worker_reports = Vec::with_capacity(handles.len());
+    let mut worker_reports = Vec::with_capacity(worker_total);
     let mut first_err: Option<BilingualError> = None;
-    for handle in handles {
-        match handle.await {
+    let mut cancelled_siblings = false;
+    while let Some(res) = join_set.join_next().await {
+        match res {
             Ok(Ok(report)) => worker_reports.push(report),
             Ok(Err(err)) => {
                 if first_err.is_none() {
                     first_err = Some(err);
+                }
+                if !cancelled_siblings {
+                    cancelled_siblings = true;
+                    stop_all_slices_concurrent(&cancel_targets).await;
                 }
             }
             Err(join_err) => {
@@ -1382,6 +1503,10 @@ where
                         format!("分布式 Worker 任务异常退出: {join_err}"),
                         format!("distributed worker task panicked: {join_err}"),
                     ));
+                }
+                if !cancelled_siblings {
+                    cancelled_siblings = true;
+                    stop_all_slices_concurrent(&cancel_targets).await;
                 }
             }
         }
@@ -1516,16 +1641,58 @@ fn authorize_bearer_header(headers: &HeaderMap, expected: Option<&str>) -> bool 
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let max_len = ab.len().max(bb.len());
-    let mut diff: u8 = u8::from(ab.len() != bb.len());
-    for i in 0..max_len {
-        let x = *ab.get(i).unwrap_or(&0);
-        let y = *bb.get(i).unwrap_or(&0);
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    let mut diff: u8 = 0;
+    for (x, y) in da.iter().zip(db.iter()) {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+async fn stop_all_slices_concurrent(targets: &[(Arc<dyn LoadWorker>, String)]) {
+    let futs = targets.iter().map(|(w, sid)| {
+        let w = Arc::clone(w);
+        let sid = sid.clone();
+        async move {
+            let _ = tokio::time::timeout(REMOTE_WORKER_STOP_TIMEOUT, w.stop_slice(&sid)).await;
+        }
+    });
+    join_all(futs).await;
+}
+
+fn is_grpc_content_type(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .get("content-type")
+        .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/grpc"))
+}
+
+fn validate_grpc_response_preamble(
+    http_status: u16,
+    headers: &BTreeMap<String, String>,
+) -> Result<(), BilingualError> {
+    if let Some(status_raw) = headers.get("grpc-status") {
+        if let Ok(code) = status_raw.trim().parse::<u32>() {
+            if code != 0 {
+                return check_grpc_status(http_status, headers, &BTreeMap::new());
+            }
+        }
+    }
+    if http_status != 200 || (headers.contains_key("content-type") && !is_grpc_content_type(headers))
+    {
+        if http_status == 200 {
+            let ct = headers.get("content-type").map(String::as_str).unwrap_or("");
+            return Err(error::protocol_error(
+                format!("远程 Worker 返回非 gRPC Content-Type: `{ct}`"),
+                format!(
+                    "remote worker returned non-gRPC content-type: `{}`",
+                    sanitize_ascii(ct)
+                ),
+            ));
+        }
+        return check_grpc_status(http_status, headers, &BTreeMap::new());
+    }
+    Ok(())
 }
 
 fn decode_grpc_frames_bounded(
@@ -1682,10 +1849,108 @@ mod tests {
         let err = try_pop_grpc_frame(&mut buf, MAX_GRPC_FRAME_BYTES).expect_err("oversized rejected");
         assert_eq!(err.code, "runner.body_too_large");
 
+        // Maximum payload size (16 MiB) + 5-byte gRPC header must fit within MAX_GRPC_WIRE_BYTES.
+        assert_eq!(MAX_GRPC_WIRE_BYTES, MAX_GRPC_FRAME_BYTES + 5);
+
         let mut hdr_map = HeaderMap::new();
         hdr_map.insert("authorization", HeaderValue::from_static("Bearer cluster-tok-123"));
         assert!(authorize_bearer_header(&hdr_map, Some("cluster-tok-123")));
         assert!(!authorize_bearer_header(&hdr_map, Some("cluster-tok-124")));
+        assert!(!authorize_bearer_header(&hdr_map, Some("cluster-tok-12")));
         assert!(!authorize_bearer_header(&HeaderMap::new(), Some("cluster-tok-123")));
+    }
+
+    #[test]
+    fn sanitized_context_strips_secret_variables_from_initial_vars() {
+        use simmock_protocol::{
+            BankSpec, BankVariableScope, BankVariableSpec, EnvVariableSpec, EnvironmentScope,
+            EnvironmentSpec, ProjectMeta, PROJECT_FORMAT,
+        };
+
+        let project = SimMockProjectEnvelope {
+            format: PROJECT_FORMAT.to_owned(),
+            exported_at: "2026-12-07T00:00:00Z".to_owned(),
+            project: ProjectMeta {
+                code: "sec-test".to_owned(),
+                name: "Sec Test".to_owned(),
+                description: String::new(),
+                base_path: String::new(),
+                faker_locale: "en_US".to_owned(),
+                default_port: 8080,
+                global_headers: BTreeMap::new(),
+                upstream_proxy: None,
+            },
+            directories: Vec::new(),
+            environments: vec![EnvironmentSpec {
+                slug: "local".to_owned(),
+                name: "Local".to_owned(),
+                scope: EnvironmentScope::Local,
+                is_default: true,
+                variables: vec![
+                    EnvVariableSpec {
+                        key: "API_SECRET".to_owned(),
+                        default_value: None,
+                        is_secret: true,
+                        description: String::new(),
+                    },
+                    EnvVariableSpec {
+                        key: "PUBLIC_FLAG".to_owned(),
+                        default_value: Some("ok".to_owned()),
+                        is_secret: false,
+                        description: String::new(),
+                    },
+                ],
+            }],
+            apis: Vec::new(),
+            bank: BankSpec {
+                variables: vec![BankVariableSpec {
+                    key: "db_pwd".to_owned(),
+                    name: "DB_PASS".to_owned(),
+                    scope: BankVariableScope::Global,
+                    api_key: None,
+                    value: None,
+                    is_secret: true,
+                    source: String::new(),
+                }],
+                ..BankSpec::default()
+            },
+            scenarios: Vec::new(),
+            load_plans: Vec::new(),
+            assets_manifest: Vec::new(),
+        };
+
+        let mut initial_vars = BTreeMap::new();
+        initial_vars.insert("API_SECRET".to_owned(), Value::String("leaked-1".to_owned()));
+        initial_vars.insert("DB_PASS".to_owned(), Value::String("leaked-2".to_owned()));
+        initial_vars.insert("db_pwd".to_owned(), Value::String("leaked-3".to_owned()));
+        initial_vars.insert("PUBLIC_FLAG".to_owned(), Value::String("ok".to_owned()));
+
+        let ctx = RemoteWorkerRuntimeContext::sanitized(
+            project,
+            initial_vars,
+            Vec::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            0,
+            0,
+        )
+        .expect("sanitized context builds");
+
+        assert!(!ctx.initial_vars.contains_key("API_SECRET"));
+        assert!(!ctx.initial_vars.contains_key("DB_PASS"));
+        assert!(!ctx.initial_vars.contains_key("db_pwd"));
+        assert_eq!(
+            ctx.initial_vars.get("PUBLIC_FLAG"),
+            Some(&Value::String("ok".to_owned()))
+        );
+    }
+
+    #[test]
+    fn non_grpc_http_error_response_preamble_fails_before_frame_decode() {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "text/html; charset=utf-8".to_owned());
+        let err = validate_grpc_response_preamble(404, &headers)
+            .expect_err("404 HTML must fail before frame decoding");
+        assert!(err.en.contains("gRPC error status 12"), "got: {}", err.en);
     }
 }

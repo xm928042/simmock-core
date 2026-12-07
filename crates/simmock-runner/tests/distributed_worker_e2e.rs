@@ -634,3 +634,263 @@ async fn distributed_load_plan_validates_empty_workers_and_runs_teardown_on_work
 
     let _ = stop_mock.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_worker_blocks_missing_inline_csv_and_recovers_on_pre_cancel_and_client_drop() {
+    use simmock_protocol::{AssetKind, AssetManifestEntry};
+
+    let (mock_port, _counters, stop_mock) = spawn_counter_http_server().await;
+    let worker_cfg = RemoteWorkerServerConfig::new(Arc::new(DesktopLocalPolicy::default()));
+    let srv = GrpcRemoteWorkerServer::bind("127.0.0.1:0".parse().unwrap(), worker_cfg)
+        .await
+        .expect("bind worker");
+    let worker_url = format!("http://{}", srv.addr());
+
+    // 1. Worker with asset_root=None must reject on-disk CSV references when inline_csvs is missing.
+    let plan_csv = LoadPlanSpec {
+        id: "plan-csv-guard".to_owned(),
+        name: "CSV Guard Plan".to_owned(),
+        scenario_id: "scn-dist".to_owned(),
+        target_env_slug: "local".to_owned(),
+        push_report_to_server: false,
+        profile: LoadProfileSpec {
+            mode: LoadProfileMode::FixedVu,
+            max_vus: 1,
+            target_rps: None,
+            duration_sec: Some(2),
+            stages: Vec::new(),
+        },
+        datasets: vec![DatasetBindingSpec {
+            name: "csv".to_owned(),
+            asset_key: "escape-key".to_owned(),
+            sharing_mode: DatasetSharingMode::Sequential,
+            has_header: true,
+        }],
+        sla_rules: Vec::new(),
+    };
+    let mut proj_csv = build_distributed_project(mock_port, plan_csv, false);
+    proj_csv.assets_manifest = vec![AssetManifestEntry {
+        asset_key: "escape-key".to_owned(),
+        kind: AssetKind::DatasetCsv,
+        relative_path: "../../etc/passwd".to_owned(),
+        sha256: "00".repeat(32),
+        size_bytes: 10,
+        mime_type: "text/csv".to_owned(),
+    }];
+    let ctx_csv = RemoteWorkerRuntimeContext::sanitized(
+        proj_csv,
+        BTreeMap::new(),
+        Vec::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        5_000,
+        2,
+    )
+    .expect("ctx csv");
+    let worker_csv = GrpcRemoteWorker::new(RemoteWorkerConfig::new(
+        worker_url.clone(),
+        Arc::new(DesktopLocalPolicy::default()),
+        ctx_csv,
+    ));
+    let (tick_tx, _tick_rx) = mpsc::channel(8);
+    let err_csv = worker_csv
+        .execute_slice(
+            WorkSlice {
+                slice_id: "slice-csv-guard".to_owned(),
+                plan_id: "plan-csv-guard".to_owned(),
+                scenario_id: "scn-dist".to_owned(),
+                target_env_slug: "local".to_owned(),
+                worker_index: 0,
+                total_workers: 1,
+                max_vus: 1,
+                target_rps: None,
+                duration_sec: 2,
+                csv_offset: 0,
+                csv_stride: 1,
+            },
+            tick_tx,
+        )
+        .await
+        .expect_err("missing inline csv with asset_root=None must fail");
+    assert!(err_csv.en.contains("missing inline CSV"), "got: {}", err_csv.en);
+
+    // 2. Pre-cancelled StopSlice prevents subsequent ExecuteSlice from running iterations.
+    let plan_long = LoadPlanSpec {
+        id: "plan-long".to_owned(),
+        name: "Long Plan".to_owned(),
+        scenario_id: "scn-dist".to_owned(),
+        target_env_slug: "local".to_owned(),
+        push_report_to_server: false,
+        profile: LoadProfileSpec {
+            mode: LoadProfileMode::FixedVu,
+            max_vus: 1,
+            target_rps: None,
+            duration_sec: Some(20),
+            stages: Vec::new(),
+        },
+        datasets: Vec::new(),
+        sla_rules: Vec::new(),
+    };
+    let proj_long = build_distributed_project(mock_port, plan_long, false);
+    let ctx_long = RemoteWorkerRuntimeContext::sanitized(
+        proj_long,
+        BTreeMap::new(),
+        Vec::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        5_000,
+        2,
+    )
+    .expect("ctx long");
+    let worker_long = GrpcRemoteWorker::new(RemoteWorkerConfig::new(
+        worker_url.clone(),
+        Arc::new(DesktopLocalPolicy::default()),
+        ctx_long,
+    ));
+    worker_long
+        .stop_slice("slice-pre-cancel")
+        .await
+        .expect("pre-cancel rpc");
+    let (tick_tx2, _tick_rx2) = mpsc::channel(8);
+    let pre_report = worker_long
+        .execute_slice(
+            WorkSlice {
+                slice_id: "slice-pre-cancel".to_owned(),
+                plan_id: "plan-long".to_owned(),
+                scenario_id: "scn-dist".to_owned(),
+                target_env_slug: "local".to_owned(),
+                worker_index: 0,
+                total_workers: 1,
+                max_vus: 1,
+                target_rps: None,
+                duration_sec: 20,
+                csv_offset: 0,
+                csv_stride: 1,
+            },
+            tick_tx2,
+        )
+        .await
+        .expect("pre-cancelled slice finishes cleanly");
+    assert_eq!(pre_report.requests_total, 0);
+
+    // 3. Dropping client mid-slice triggers server disconnect cancellation and frees active_slices.
+    let worker_drop = worker_long.clone();
+    let (tick_tx3, _tick_rx3) = mpsc::channel(8);
+    let handle = tokio::spawn(async move {
+        let _ = worker_drop
+            .execute_slice(
+                WorkSlice {
+                    slice_id: "slice-client-drop".to_owned(),
+                    plan_id: "plan-long".to_owned(),
+                    scenario_id: "scn-dist".to_owned(),
+                    target_env_slug: "local".to_owned(),
+                    worker_index: 0,
+                    total_workers: 1,
+                    max_vus: 1,
+                    target_rps: None,
+                    duration_sec: 20,
+                    csv_offset: 0,
+                    csv_stride: 1,
+                },
+                tick_tx3,
+            )
+            .await;
+    });
+
+    let mut observed_active = false;
+    for _ in 0..30 {
+        let (_, active) = worker_long.health().await.expect("health poll");
+        if active == 1 {
+            observed_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(observed_active, "slice should register active before drop");
+
+    handle.abort();
+    let _ = handle.await;
+
+    let mut freed = false;
+    for _ in 0..40 {
+        let (_, active) = worker_long.health().await.expect("health after drop");
+        if active == 0 {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(freed, "dropped client stream must cancel slice and clear active_slices");
+
+    srv.shutdown().await;
+    let _ = stop_mock.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sibling_fail_fast_cancels_surviving_worker_without_waiting_full_duration() {
+    let (mock_port, counters, stop_mock) = spawn_counter_http_server().await;
+    let srv_ok = GrpcRemoteWorkerServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        RemoteWorkerServerConfig::new(Arc::new(DesktopLocalPolicy::default()))
+            .with_auth_token(Some("shared-token".to_owned())),
+    )
+    .await
+    .expect("bind ok worker");
+    let srv_bad = GrpcRemoteWorkerServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        RemoteWorkerServerConfig::new(Arc::new(DesktopLocalPolicy::default()))
+            .with_auth_token(Some("different-token".to_owned())),
+    )
+    .await
+    .expect("bind mismatch worker");
+
+    let plan = LoadPlanSpec {
+        id: "plan-failfast".to_owned(),
+        name: "Fail-fast Plan".to_owned(),
+        scenario_id: "scn-dist".to_owned(),
+        target_env_slug: "local".to_owned(),
+        push_report_to_server: false,
+        profile: LoadProfileSpec {
+            mode: LoadProfileMode::FixedVu,
+            max_vus: 2,
+            target_rps: None,
+            duration_sec: Some(25),
+            stages: Vec::new(),
+        },
+        datasets: Vec::new(),
+        sla_rules: Vec::new(),
+    };
+    let project = build_distributed_project(mock_port, plan, true);
+    let cfg = LoadControllerConfig::new(
+        project,
+        "plan-failfast",
+        LoadReportSource::Cli,
+        Arc::new(DesktopLocalPolicy::default()),
+        Arc::new(EmptySecrets),
+    );
+
+    let endpoints = vec![
+        RemoteWorkerEndpoint::new(format!("http://{}", srv_ok.addr()))
+            .with_auth_token(Some("shared-token".to_owned())),
+        RemoteWorkerEndpoint::new(format!("http://{}", srv_bad.addr()))
+            .with_auth_token(Some("shared-token".to_owned())),
+    ];
+
+    let started = std::time::Instant::now();
+    let err = run_distributed_remote_load_plan(cfg, &endpoints)
+        .await
+        .expect_err("auth mismatch on sibling worker must fail distributed plan");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "sibling fail-fast should abort well under 25s (elapsed={elapsed:?})"
+    );
+    assert!(err.en.contains("16"), "expected UNAUTHENTICATED, got: {}", err.en);
+    assert_eq!(counters.setup_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.teardown_hits.load(Ordering::SeqCst), 1);
+
+    srv_ok.shutdown().await;
+    srv_bad.shutdown().await;
+    let _ = stop_mock.send(());
+}

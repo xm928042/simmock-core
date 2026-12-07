@@ -39,8 +39,8 @@ use simmock_template::{
 use url::{Host, Url};
 
 use crate::workspace::{
-    is_loopback_target_url, load_validated_project, resolve_env_base_url, scrub_bilingual_error,
-    validate_relative_asset_path, write_text_file, EnvSecretProvider,
+    is_loopback_target_url, load_plan_dataset_csvs, load_validated_project, resolve_env_base_url,
+    scrub_bilingual_error, validate_relative_asset_path, write_text_file, EnvSecretProvider,
 };
 
 #[derive(Debug, Parser)]
@@ -809,6 +809,8 @@ async fn execute_load(args: &LoadArgs) -> Result<CliOutcome, BilingualError> {
     let output = if remote_endpoints.is_empty() {
         run_load_plan(cfg).await?
     } else {
+        let inline_csvs = load_plan_dataset_csvs(&ws.workspace_dir, &ws.project, &plan)?;
+        cfg = cfg.with_inline_csvs(inline_csvs);
         run_distributed_remote_load_plan(cfg, &remote_endpoints)
             .await
             .map_err(|err| scrub_bilingual_error(err, worker_token.as_deref()))?
@@ -2475,7 +2477,8 @@ mod tests {
         use hyper_util::rt::TokioIo;
         use simmock_matcher::MatchType;
         use simmock_protocol::{
-            ApiSpec, BankSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadPlanSpec,
+            ApiSpec, AssetKind, AssetManifestEntry, BankSpec, DatasetBindingSpec,
+            DatasetSharingMode, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadPlanSpec,
             LoadProfileMode, LoadProfileSpec, ProjectMeta, ProtocolKind, ScenarioSpec,
             ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope, PROJECT_FORMAT,
         };
@@ -2525,6 +2528,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&temp_dir).expect("create temp project dir");
 
+        std::fs::create_dir_all(temp_dir.join("datasets")).expect("create datasets dir");
+        std::fs::write(
+            temp_dir.join("datasets/users.csv"),
+            "uid\nu1\nu2\nu3\nu4\n",
+        )
+        .expect("write csv dataset");
+
         let envelope = SimMockProjectEnvelope {
             format: PROJECT_FORMAT.to_owned(),
             exported_at: "2026-12-07T00:00:00Z".to_owned(),
@@ -2555,7 +2565,7 @@ mod tests {
                 protocol: ProtocolKind::Http,
                 directory_path: String::new(),
                 method: "GET".to_owned(),
-                path: "/ping".to_owned(),
+                path: "/ping?u=${csv.uid}".to_owned(),
                 match_type: MatchType::Exact,
                 priority: 0,
                 name: "Ping".to_owned(),
@@ -2577,7 +2587,7 @@ mod tests {
                 main_steps: vec![ScenarioStepSpec {
                     id: "step-ping".to_owned(),
                     kind: ScenarioStepKind::ApiCall,
-                    api_key: Some("GET:/ping".to_owned()),
+                    api_key: Some("GET:/ping?u=${csv.uid}".to_owned()),
                     operation_key: None,
                     override_body: None,
                     var_name: None,
@@ -2601,10 +2611,22 @@ mod tests {
                     duration_sec: Some(1),
                     stages: Vec::new(),
                 },
-                datasets: Vec::new(),
+                datasets: vec![DatasetBindingSpec {
+                    name: "csv".to_owned(),
+                    asset_key: "datasets/users.csv".to_owned(),
+                    sharing_mode: DatasetSharingMode::Sequential,
+                    has_header: true,
+                }],
                 sla_rules: Vec::new(),
             }],
-            assets_manifest: Vec::new(),
+            assets_manifest: vec![AssetManifestEntry {
+                asset_key: "datasets/users.csv".to_owned(),
+                kind: AssetKind::DatasetCsv,
+                relative_path: "datasets/users.csv".to_owned(),
+                sha256: "00".repeat(32),
+                size_bytes: 17,
+                mime_type: "text/csv".to_owned(),
+            }],
         };
 
         let project_json = serde_json::to_string_pretty(&envelope).expect("serialize project");
