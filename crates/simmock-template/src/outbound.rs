@@ -337,19 +337,325 @@ fn self_loop_blocked(
     )
 }
 
+/// Target matched by a parsed [`OutboundRuleEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OutboundRuleTarget {
+    /// Exact IPv4 or IPv6 address.
+    Ip(IpAddr),
+    /// Normalized CIDR range (excluding `/0` wildcard ranges).
+    Cidr(IpCidr),
+    /// Normalized lowercase domain name (matches exact domain and subdomains).
+    Domain(String),
+}
+
+/// Parsed allowlist/denylist rule supporting IP, CIDR, or domain with optional `:port`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OutboundRuleEntry {
+    /// Target IP, CIDR, or domain matcher.
+    pub target: OutboundRuleTarget,
+    /// Optional port restriction (`1..=65535`).
+    pub port: Option<u16>,
+    /// Normalized textual representation.
+    pub raw: String,
+}
+
+impl OutboundRuleEntry {
+    /// Returns `true` if `target_port` satisfies this rule's optional port constraint.
+    #[must_use]
+    pub fn matches_port(&self, target_port: u16) -> bool {
+        self.port.is_none_or(|p| p == target_port)
+    }
+
+    /// Returns `true` if `(ip, target_port)` matches this rule (handling IPv4-mapped IPv6).
+    #[must_use]
+    pub fn matches_ip(&self, ip: IpAddr, target_port: u16) -> bool {
+        if !self.matches_port(target_port) {
+            return false;
+        }
+        match &self.target {
+            OutboundRuleTarget::Ip(rule_ip) => ips_equivalent(*rule_ip, ip),
+            OutboundRuleTarget::Cidr(cidr) => cidr.contains(ip),
+            OutboundRuleTarget::Domain(_) => false,
+        }
+    }
+
+    /// Returns `true` if `(normalized_domain, target_port)` matches this rule (exact or subdomain).
+    #[must_use]
+    pub fn matches_domain(&self, normalized_domain: &str, target_port: u16) -> bool {
+        if !self.matches_port(target_port) {
+            return false;
+        }
+        match &self.target {
+            OutboundRuleTarget::Domain(rule_domain) => {
+                host_matches_denied(normalized_domain, rule_domain)
+            }
+            OutboundRuleTarget::Ip(_) | OutboundRuleTarget::Cidr(_) => false,
+        }
+    }
+}
+
+/// Complete server outbound policy rule set synchronized from system settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerOutboundRules {
+    /// Whether internal/loopback/restricted targets may be reached when matched by `allowlist`.
+    pub allow_private: bool,
+    /// Unified internal allowlist entries.
+    pub allowlist: Vec<OutboundRuleEntry>,
+    /// Highest-priority denylist entries (applies to both public and internal targets).
+    pub denylist: Vec<OutboundRuleEntry>,
+}
+
+fn ips_equivalent(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => x == y,
+        (IpAddr::V6(x), IpAddr::V6(y)) => x == y,
+        (IpAddr::V4(x), IpAddr::V6(y)) => {
+            y.to_ipv4_mapped().or_else(|| y.to_ipv4()) == Some(x)
+        }
+        (IpAddr::V6(x), IpAddr::V4(y)) => {
+            x.to_ipv4_mapped().or_else(|| x.to_ipv4()) == Some(y)
+        }
+    }
+}
+
+fn invalid_rule(zh: impl Into<String>, en: impl Into<String>) -> BilingualError {
+    BilingualError::new("outbound.invalid_rule", zh, en)
+}
+
+fn parse_port_str(port_str: &str, raw: &str) -> Result<u16, BilingualError> {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid_rule(
+            format!("出站规则 `{raw}` 的端口格式无效（须为 1-65535 整数）"),
+            format!("Invalid port in outbound rule `{raw}` (must be an integer in 1..=65535)"),
+        ));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        invalid_rule(
+            format!("出站规则 `{raw}` 的端口号超出 1-65535 范围"),
+            format!("Port in outbound rule `{raw}` exceeds 1..=65535"),
+        )
+    })?;
+    if port == 0 {
+        return Err(invalid_rule(
+            format!("出站规则 `{raw}` 的端口号须为 1-65535"),
+            format!("Port in outbound rule `{raw}` must be in 1..=65535"),
+        ));
+    }
+    Ok(port)
+}
+
+fn split_entry_host_port(trimmed: &str) -> Result<(&str, Option<u16>, bool), BilingualError> {
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(invalid_rule(
+                format!("出站规则 `{trimmed}` 缺少闭合 `]`"),
+                format!("Outbound rule `{trimmed}` is missing closing `]`"),
+            ));
+        };
+        let host = &after_open[..close_idx];
+        let rest = &after_open[close_idx + 1..];
+        if rest.is_empty() {
+            return Ok((host, None, true));
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return Err(invalid_rule(
+                format!("出站规则 `{trimmed}` 在 `]` 后仅支持 `:端口`"),
+                format!("Outbound rule `{trimmed}` only permits `:port` after `]`"),
+            ));
+        };
+        let port = parse_port_str(port_str, trimmed)?;
+        return Ok((host, Some(port), true));
+    }
+
+    let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+            let port = parse_port_str(port_str, trimmed)?;
+            return Ok((host, Some(port), false));
+        }
+    }
+    Ok((trimmed, None, false))
+}
+
+fn is_valid_domain_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_domain_host(host: &str) -> bool {
+    !host.is_empty() && host.split('.').all(is_valid_domain_label)
+}
+
+/// Parses and validates a single outbound allowlist/denylist entry.
+///
+/// Supports IPv4, IPv6 (`[::1]:8080` with port), CIDR (`192.168.1.0/24`, `fd00::/8`),
+/// and domains (`ollama.internal:11434`), rejecting `/0` wildcard networks and URL schemes.
+///
+/// # Errors
+///
+/// Returns [`BilingualError`] (`"outbound.invalid_rule"`) on invalid syntax, out-of-range port,
+/// URL scheme prefix, or `/0` wildcard CIDR.
+pub fn parse_outbound_entry(raw: &str) -> Result<OutboundRuleEntry, BilingualError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_rule("出站规则条目不能为空", "Outbound rule entry must not be empty"));
+    }
+    if trimmed.contains("://") {
+        return Err(invalid_rule(
+            format!("出站规则 `{trimmed}` 不应包含协议前缀（://），仅填写主机或网段"),
+            format!("Outbound rule `{trimmed}` must not contain a scheme (://); enter host or CIDR only"),
+        ));
+    }
+
+    let (host_raw, port, bracketed) = split_entry_host_port(trimmed)?;
+    let host = host_raw.trim_end_matches('.');
+    if host.is_empty() {
+        return Err(invalid_rule("出站规则主机名不能为空", "Outbound rule host must not be empty"));
+    }
+    if host.len() > 253 {
+        return Err(invalid_rule(
+            format!("出站规则 `{trimmed}` 主机部分超过 253 个字符"),
+            format!("Host part of outbound rule `{trimmed}` exceeds 253 characters"),
+        ));
+    }
+
+    if host.contains('/') {
+        let cidr = IpCidr::parse(host).map_err(|_| {
+            invalid_rule(
+                format!("出站规则 `{trimmed}` 不是合法的 CIDR 网段"),
+                format!("Outbound rule `{trimmed}` is not a valid CIDR range"),
+            )
+        })?;
+        if cidr.prefix_len() == 0 {
+            return Err(invalid_rule(
+                format!("出站规则 `{trimmed}` 禁止使用 `/0` 全网段通配"),
+                format!("Outbound rule `{trimmed}` forbids `/0` wildcard networks"),
+            ));
+        }
+        if bracketed && !matches!(cidr.network(), IpAddr::V6(_)) {
+            return Err(invalid_rule(
+                format!("出站规则 `{trimmed}` 方括号内仅支持 IPv6 网段"),
+                format!("Outbound rule `{trimmed}` brackets may only wrap IPv6 CIDR"),
+            ));
+        }
+        let formatted_target = cidr.to_string();
+        let canonical = match (cidr.network(), port) {
+            (IpAddr::V6(_), Some(p)) => format!("[{formatted_target}]:{p}"),
+            (_, Some(p)) => format!("{formatted_target}:{p}"),
+            (_, None) => formatted_target,
+        };
+        return Ok(OutboundRuleEntry {
+            target: OutboundRuleTarget::Cidr(cidr),
+            port,
+            raw: canonical,
+        });
+    }
+
+    if host.contains(':') {
+        let v6: Ipv6Addr = host.parse().map_err(|_| {
+            invalid_rule(
+                format!("出站规则 `{trimmed}` 不是合法的 IPv6 地址"),
+                format!("Outbound rule `{trimmed}` is not a valid IPv6 address"),
+            )
+        })?;
+        let canonical = match port {
+            Some(p) => format!("[{v6}]:{p}"),
+            None => v6.to_string(),
+        };
+        return Ok(OutboundRuleEntry {
+            target: OutboundRuleTarget::Ip(IpAddr::V6(v6)),
+            port,
+            raw: canonical,
+        });
+    }
+
+    if bracketed {
+        return Err(invalid_rule(
+            format!("出站规则 `{trimmed}` 方括号内不是合法的 IPv6 地址"),
+            format!("Outbound rule `{trimmed}` brackets must wrap a valid IPv6 address"),
+        ));
+    }
+
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        let canonical = match port {
+            Some(p) => format!("{v4}:{p}"),
+            None => v4.to_string(),
+        };
+        return Ok(OutboundRuleEntry {
+            target: OutboundRuleTarget::Ip(IpAddr::V4(v4)),
+            port,
+            raw: canonical,
+        });
+    }
+
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(invalid_rule(
+            format!("出站规则 `{trimmed}` 不是合法的 IPv4 地址"),
+            format!("Outbound rule `{trimmed}` is not a valid IPv4 address"),
+        ));
+    }
+
+    let normalized_domain = normalize_domain(host);
+    if !is_valid_domain_host(&normalized_domain) {
+        return Err(invalid_rule(
+            format!("出站规则 `{trimmed}` 格式非法（应为 IP、域名或 CIDR，可选 :端口）"),
+            format!("Invalid outbound rule `{trimmed}` (expected IP, domain, or CIDR with optional :port)"),
+        ));
+    }
+
+    let canonical = match port {
+        Some(p) => format!("{normalized_domain}:{p}"),
+        None => normalized_domain.clone(),
+    };
+    Ok(OutboundRuleEntry {
+        target: OutboundRuleTarget::Domain(normalized_domain),
+        port,
+        raw: canonical,
+    })
+}
+
+/// Parses a comma- or whitespace-separated outbound allowlist/denylist string.
+///
+/// Empty segments are skipped cleanly; returns [`BilingualError`] on the first invalid entry.
+pub fn parse_outbound_rules(raw: &str) -> Result<Vec<OutboundRuleEntry>, BilingualError> {
+    let mut entries = Vec::new();
+    for segment in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        entries.push(parse_outbound_entry(trimmed)?);
+    }
+    Ok(entries)
+}
+
 /// Strict SSRF and DNS-rebinding protection policy for `simmock-server`.
 #[derive(Clone)]
 pub struct ServerStrictPolicy {
     dns_resolver: Arc<dyn DnsResolver>,
+    allow_private: bool,
     allow_cidrs: Vec<IpCidr>,
+    allowlist: Vec<OutboundRuleEntry>,
     extra_deny_hosts: Vec<String>,
+    denylist: Vec<OutboundRuleEntry>,
 }
 
 impl fmt::Debug for ServerStrictPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerStrictPolicy")
+            .field("allow_private", &self.allow_private)
             .field("allow_cidrs", &self.allow_cidrs)
+            .field("allowlist", &self.allowlist)
             .field("extra_deny_hosts", &self.extra_deny_hosts)
+            .field("denylist", &self.denylist)
             .finish_non_exhaustive()
     }
 }
@@ -372,15 +678,32 @@ impl ServerStrictPolicy {
     pub fn with_resolver(dns_resolver: Arc<dyn DnsResolver>) -> Self {
         Self {
             dns_resolver,
+            allow_private: false,
             allow_cidrs: Vec::new(),
+            allowlist: Vec::new(),
             extra_deny_hosts: Vec::new(),
+            denylist: Vec::new(),
         }
+    }
+
+    /// Configures whether internal/restricted targets may be accessed via `allowlist`.
+    #[must_use]
+    pub const fn with_allow_private(mut self, allow_private: bool) -> Self {
+        self.allow_private = allow_private;
+        self
     }
 
     /// Configures explicit CIDR ranges allowed to bypass default private-IP blocks.
     #[must_use]
     pub fn with_allow_cidrs(mut self, allow_cidrs: Vec<IpCidr>) -> Self {
         self.allow_cidrs = allow_cidrs;
+        self
+    }
+
+    /// Configures port-aware allowlist entries (effective only when `allow_private` is `true`).
+    #[must_use]
+    pub fn with_allowlist(mut self, allowlist: Vec<OutboundRuleEntry>) -> Self {
+        self.allowlist = allowlist;
         self
     }
 
@@ -398,11 +721,37 @@ impl ServerStrictPolicy {
         self
     }
 
-    fn is_ip_allowed(&self, ip: IpAddr) -> bool {
+    /// Configures highest-priority denylist entries (blocks both public and private targets).
+    #[must_use]
+    pub fn with_denylist(mut self, denylist: Vec<OutboundRuleEntry>) -> Self {
+        self.denylist = denylist;
+        self
+    }
+
+    /// Applies a complete [`ServerOutboundRules`] snapshot.
+    #[must_use]
+    pub fn with_rules(mut self, rules: ServerOutboundRules) -> Self {
+        self.allow_private = rules.allow_private;
+        self.allowlist = rules.allowlist;
+        self.denylist = rules.denylist;
+        self
+    }
+
+    fn is_ip_denied(&self, ip: IpAddr, port: u16) -> bool {
+        self.denylist.iter().any(|rule| rule.matches_ip(ip, port))
+    }
+
+    fn is_ip_allowed(&self, ip: IpAddr, port: u16) -> bool {
+        if self.is_ip_denied(ip, port) {
+            return false;
+        }
+        if !is_restricted_ip(ip) {
+            return true;
+        }
         if self.allow_cidrs.iter().any(|cidr| cidr.contains(ip)) {
             return true;
         }
-        !is_restricted_ip(ip)
+        self.allow_private && self.allowlist.iter().any(|rule| rule.matches_ip(ip, port))
     }
 }
 
@@ -433,11 +782,20 @@ impl OutboundPolicy for ServerStrictPolicy {
                 "Target URL is missing a valid host",
             ));
         };
+        let port = url.port_or_known_default().unwrap_or(80);
 
         match host {
             Host::Ipv4(v4) => {
                 let ip = IpAddr::V4(v4);
-                if !self.is_ip_allowed(ip) {
+                if self.is_ip_denied(ip, port) {
+                    return Err(ssrf_blocked(
+                        url,
+                        "ssrf_denied_ip",
+                        format!("出站禁止名单已拦截 IP 地址 `{ip}:{port}`"),
+                        format!("Server outbound denylist blocks IP address `{ip}:{port}`"),
+                    ));
+                }
+                if !self.is_ip_allowed(ip, port) {
                     return Err(ssrf_blocked(
                         url,
                         "ssrf_restricted_ip",
@@ -449,7 +807,15 @@ impl OutboundPolicy for ServerStrictPolicy {
             }
             Host::Ipv6(v6) => {
                 let ip = IpAddr::V6(v6);
-                if !self.is_ip_allowed(ip) {
+                if self.is_ip_denied(ip, port) {
+                    return Err(ssrf_blocked(
+                        url,
+                        "ssrf_denied_ip",
+                        format!("出站禁止名单已拦截 IPv6 地址 `[{ip}]:{port}`"),
+                        format!("Server outbound denylist blocks IPv6 address `[{ip}]:{port}`"),
+                    ));
+                }
+                if !self.is_ip_allowed(ip, port) {
                     return Err(ssrf_blocked(
                         url,
                         "ssrf_restricted_ip",
@@ -469,12 +835,27 @@ impl OutboundPolicy for ServerStrictPolicy {
                         "Target URL is missing a valid host",
                     ));
                 }
-                if BUILTIN_DENIED_HOSTS
+                if self
+                    .extra_deny_hosts
                     .iter()
-                    .copied()
-                    .chain(self.extra_deny_hosts.iter().map(String::as_str))
                     .any(|denied| host_matches_denied(&normalized, denied))
+                    || self
+                        .denylist
+                        .iter()
+                        .any(|rule| rule.matches_domain(&normalized, port))
                 {
+                    return Err(ssrf_blocked(
+                        url,
+                        "ssrf_denied_host",
+                        format!("出站禁止名单已拦截主机 `{normalized}:{port}`"),
+                        format!("Server outbound denylist blocks host `{normalized}:{port}`"),
+                    ));
+                }
+
+                let is_builtin_denied = BUILTIN_DENIED_HOSTS
+                    .iter()
+                    .any(|denied| host_matches_denied(&normalized, denied));
+                if !self.allow_private && is_builtin_denied {
                     return Err(ssrf_blocked(
                         url,
                         "ssrf_denied_host",
@@ -483,7 +864,6 @@ impl OutboundPolicy for ServerStrictPolicy {
                     ));
                 }
 
-                let port = url.port_or_known_default().unwrap_or(80);
                 let resolved = self
                     .dns_resolver
                     .resolve(&normalized, port)
@@ -506,13 +886,47 @@ impl OutboundPolicy for ServerStrictPolicy {
                     ));
                 }
 
+                let domain_allowed = self.allow_private
+                    && self
+                        .allowlist
+                        .iter()
+                        .any(|rule| rule.matches_domain(&normalized, port));
+
                 for ip in resolved {
-                    if !self.is_ip_allowed(ip) {
+                    if self.is_ip_denied(ip, port) {
                         return Err(ssrf_blocked(
                             url,
-                            "ssrf_dns_rebinding",
-                            format!("主机 `{normalized}` 解析到受限 IP `{ip}`，已拦截潜在 DNS Rebinding"),
-                            format!("Host `{normalized}` resolved to restricted IP `{ip}` (DNS rebinding guard)"),
+                            "ssrf_denied_ip",
+                            format!(
+                                "主机 `{normalized}` 解析到禁止名单中的 IP `{ip}:{port}`，已拦截"
+                            ),
+                            format!(
+                                "Host `{normalized}` resolved to denylisted IP `{ip}:{port}`"
+                            ),
+                        ));
+                    }
+                    if is_restricted_ip(ip) {
+                        let allowed_by_cidr = self.allow_cidrs.iter().any(|cidr| cidr.contains(ip));
+                        let allowed_by_rule = self.allow_private
+                            && (domain_allowed
+                                || self.allowlist.iter().any(|rule| rule.matches_ip(ip, port)));
+                        if !allowed_by_cidr && !allowed_by_rule {
+                            return Err(ssrf_blocked(
+                                url,
+                                "ssrf_dns_rebinding",
+                                format!("主机 `{normalized}` 解析到受限 IP `{ip}`，已拦截潜在 DNS Rebinding"),
+                                format!("Host `{normalized}` resolved to restricted IP `{ip}` (DNS rebinding guard)"),
+                            ));
+                        }
+                    } else if is_builtin_denied
+                        && !domain_allowed
+                        && !self.allowlist.iter().any(|rule| rule.matches_ip(ip, port))
+                    {
+                        return Err(ssrf_blocked(
+                            url,
+                            "ssrf_denied_host",
+                            format!("禁止服务端访问受保护主机 `{normalized}`"),
+                            format!("Server outbound policy blocks protected host `{normalized}`"),
                         ));
                     }
                 }
@@ -1048,5 +1462,165 @@ mod tests {
             .expect_err("http://./ must be blocked as missing host");
         assert_eq!(err.error.code, "outbound.ssrf_blocked");
         assert_eq!(err.reason, "ssrf_missing_host");
+    }
+
+    #[test]
+    fn parse_outbound_rules_handles_ipv4_ipv6_cidr_domain_ports_and_rejects_wildcard() {
+        let rules = parse_outbound_rules(
+            "127.0.0.1:11434, 192.168.1.0/24, [::1]:8080, [fd00::/8]:9000, ollama.internal:11434",
+        )
+        .expect("valid rules");
+        assert_eq!(rules.len(), 5);
+        assert_eq!(rules[0].raw, "127.0.0.1:11434");
+        assert_eq!(rules[1].raw, "192.168.1.0/24");
+        assert_eq!(rules[2].raw, "[::1]:8080");
+        assert_eq!(rules[3].raw, "[fd00::/8]:9000");
+        assert_eq!(rules[4].raw, "ollama.internal:11434");
+
+        let invalid = [
+            "0.0.0.0/0",
+            "::/0",
+            "192.168.1.0/0:80",
+            "http://127.0.0.1",
+            "999.1.1.1",
+            "127.0.0.1:0",
+            "127.0.0.1:70000",
+            "127.0.0.1:080",
+            "[::1",
+            "-bad.local",
+        ];
+        for raw in invalid {
+            let err = parse_outbound_entry(raw).expect_err(&format!("expected `{raw}` to fail"));
+            assert_eq!(err.code, "outbound.invalid_rule");
+        }
+    }
+
+    #[tokio::test]
+    async fn server_strict_policy_enforces_port_aware_allowlist_denylist_and_precedence() {
+        let ctx = OutboundContext::default();
+        let allowlist =
+            parse_outbound_rules("127.0.0.1:11434, ollama.internal:11434, [::1]:8080, 10.20.0.0/16")
+                .unwrap();
+        let denylist =
+            parse_outbound_rules("10.20.99.99, 93.184.216.34:443, blocked.public.example")
+                .unwrap();
+
+        // 1. allow_private = false blocks private IP even when allowlist is populated
+        let closed_policy = ServerStrictPolicy::with_resolver(MockDnsResolver::ok(vec![
+            "127.0.0.1".parse().unwrap(),
+        ]))
+        .with_rules(ServerOutboundRules {
+            allow_private: false,
+            allowlist: allowlist.clone(),
+            denylist: denylist.clone(),
+        });
+        assert!(closed_policy
+            .check_url(&url::Url::parse("http://127.0.0.1:11434/api").unwrap(), &ctx)
+            .await
+            .is_err());
+
+        // 2. allow_private = true + empty allowlist blocks all private IPs
+        let empty_allow_policy = ServerStrictPolicy::with_resolver(MockDnsResolver::ok(vec![
+            "127.0.0.1".parse().unwrap(),
+        ]))
+        .with_allow_private(true);
+        assert!(empty_allow_policy
+            .check_url(&url::Url::parse("http://127.0.0.1:11434/").unwrap(), &ctx)
+            .await
+            .is_err());
+
+        // 3. allow_private = true + allowlist + denylist
+        let open_policy = ServerStrictPolicy::with_resolver(MockDnsResolver::ok(vec![
+            "10.20.1.5".parse().unwrap(),
+        ]))
+        .with_rules(ServerOutboundRules {
+            allow_private: true,
+            allowlist,
+            denylist,
+        });
+
+        // Matching IP + port allowed; wrong port rejected
+        assert!(open_policy
+            .check_url(&url::Url::parse("http://127.0.0.1:11434/api/tags").unwrap(), &ctx)
+            .await
+            .is_ok());
+        assert!(open_policy
+            .check_url(&url::Url::parse("http://127.0.0.1:8080/api/tags").unwrap(), &ctx)
+            .await
+            .is_err());
+
+        // Matching IPv6 + port allowed; wrong port rejected
+        assert!(open_policy
+            .check_url(&url::Url::parse("http://[::1]:8080/health").unwrap(), &ctx)
+            .await
+            .is_ok());
+        assert!(open_policy
+            .check_url(&url::Url::parse("http://[::1]:9090/health").unwrap(), &ctx)
+            .await
+            .is_err());
+
+        // Domain + port allowed via domain allowlist; wrong port rejected when resolved IP is not otherwise allowlisted
+        let domain_only_policy = ServerStrictPolicy::with_resolver(MockDnsResolver::ok(vec![
+            "192.168.50.10".parse().unwrap(),
+        ]))
+        .with_rules(ServerOutboundRules {
+            allow_private: true,
+            allowlist: parse_outbound_rules("ollama.internal:11434").unwrap(),
+            denylist: vec![],
+        });
+        assert!(domain_only_policy
+            .check_url(&url::Url::parse("http://ollama.internal:11434/v1/chat").unwrap(), &ctx)
+            .await
+            .is_ok());
+        assert!(domain_only_policy
+            .check_url(&url::Url::parse("http://ollama.internal:9999/v1/chat").unwrap(), &ctx)
+            .await
+            .is_err());
+
+        // Denylist overrides CIDR allowlist and default public allow
+        assert_eq!(
+            open_policy
+                .check_url(&url::Url::parse("http://10.20.99.99:80/").unwrap(), &ctx)
+                .await
+                .unwrap_err()
+                .reason,
+            "ssrf_denied_ip"
+        );
+        assert!(open_policy
+            .check_url(&url::Url::parse("https://93.184.216.34/").unwrap(), &ctx)
+            .await
+            .is_err());
+        assert!(open_policy
+            .check_url(&url::Url::parse("http://93.184.216.34/").unwrap(), &ctx)
+            .await
+            .is_ok());
+        assert_eq!(
+            open_policy
+                .check_url(&url::Url::parse("https://sub.blocked.public.example/").unwrap(), &ctx)
+                .await
+                .unwrap_err()
+                .reason,
+            "ssrf_denied_host"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_strict_policy_blocks_mixed_dns_rebinding_when_not_allowlisted() {
+        let ctx = OutboundContext::default();
+        let policy = ServerStrictPolicy::with_resolver(MockDnsResolver::ok(vec![
+            "93.184.216.34".parse().unwrap(),
+            "192.168.10.2".parse().unwrap(),
+        ]))
+        .with_rules(ServerOutboundRules {
+            allow_private: true,
+            allowlist: parse_outbound_rules("10.0.0.0/8").unwrap(),
+            denylist: vec![],
+        });
+
+        let err = policy
+            .check_url(&url::Url::parse("https://rebind.example.com/").unwrap(), &ctx)
+            .await
+            .expect_err("mixed DNS with unallowlisted private IP must fail closed");
+        assert_eq!(err.reason, "ssrf_dns_rebinding");
     }
 }

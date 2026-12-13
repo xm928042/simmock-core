@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
 use http_body::Body as HttpBody;
@@ -18,7 +19,7 @@ use simmock_template::{
     BilingualError, HttpRequestSpec, HttpResponsePayload, HttpTransport, OutboundCaller,
     OutboundContext, OutboundPolicy,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::{Host, Url};
@@ -170,6 +171,7 @@ pub struct RunnerHttpClient {
     policy: Arc<dyn OutboundPolicy>,
     caller: OutboundCaller,
     local_mock_port: Option<u16>,
+    proxy_url: Option<String>,
     tls_config: Arc<rustls::ClientConfig>,
 }
 
@@ -178,6 +180,7 @@ impl fmt::Debug for RunnerHttpClient {
         f.debug_struct("RunnerHttpClient")
             .field("caller", &self.caller)
             .field("local_mock_port", &self.local_mock_port)
+            .field("has_proxy_url", &self.proxy_url.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -190,6 +193,7 @@ impl RunnerHttpClient {
             policy,
             caller,
             local_mock_port: None,
+            proxy_url: None,
             tls_config: default_rustls_client_config(),
         }
     }
@@ -198,6 +202,16 @@ impl RunnerHttpClient {
     #[must_use]
     pub fn with_local_mock_port(mut self, port: impl Into<Option<u16>>) -> Self {
         self.local_mock_port = port.into();
+        self
+    }
+
+    /// Configures an optional HTTP/HTTPS proxy URL (empty/whitespace normalized to `None`).
+    #[must_use]
+    pub fn with_proxy_url(mut self, proxy_url: impl Into<Option<String>>) -> Self {
+        self.proxy_url = proxy_url
+            .into()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self
     }
 
@@ -224,6 +238,12 @@ impl RunnerHttpClient {
     #[must_use]
     pub const fn local_mock_port(&self) -> Option<u16> {
         self.local_mock_port
+    }
+
+    /// Returns the configured proxy URL, if any.
+    #[must_use]
+    pub fn proxy_url(&self) -> Option<&str> {
+        self.proxy_url.as_deref()
     }
 
     /// Returns the active `rustls` client configuration.
@@ -310,75 +330,23 @@ impl RunnerHttpClient {
                 local_mock_port: self.local_mock_port,
                 hop_count,
             };
+            if let Some(raw_proxy) = self.proxy_url.as_deref() {
+                let proxy_parsed = parse_and_validate_http_url(raw_proxy)?;
+                self.policy
+                    .check_url(&proxy_parsed, &ctx)
+                    .await
+                    .map_err(|blocked| blocked.error)?;
+            }
             self.policy
                 .check_url(&current_url, &ctx)
                 .await
                 .map_err(|blocked| blocked.error)?;
             ensure_http_scheme(&current_url)?;
 
-            let host_str = current_url.host_str().ok_or_else(|| {
-                error::invalid_url("目标 URL 缺少主机名", "target URL is missing a host")
-            })?;
-            let port = current_url.port_or_known_default().ok_or_else(|| {
-                error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
-            })?;
-
-            let dns_start = Instant::now();
-            let addrs = resolve_socket_addrs(&current_url, host_str, port).await?;
-            timings.dns_ms += dns_start.elapsed().as_secs_f64() * 1000.0;
-
-            let tcp_start = Instant::now();
-            let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
-                error::connect_failed(
-                    format!("TCP 连接 `{host_str}:{port}` 失败: {e}"),
-                    format!("TCP connect to `{host_str}:{port}` failed: {e}"),
-                )
-            })?;
-            timings.tcp_ms += tcp_start.elapsed().as_secs_f64() * 1000.0;
-
-            let response = if current_url.scheme() == "https" {
-                let tls_start = Instant::now();
-                let server_name =
-                    ServerName::try_from(unbracket_host(host_str).to_owned()).map_err(|e| {
-                        error::invalid_url(
-                            format!("无效的 TLS 服务器名称 `{host_str}`: {e}"),
-                            format!("invalid TLS server name `{host_str}`: {e}"),
-                        )
-                    })?;
-                let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-                let tls_stream = connector.connect(server_name, tcp_stream).await.map_err(|e| {
-                    error::connect_failed(
-                        format!("TLS 握手 `{host_str}:{port}` 失败: {e}"),
-                        format!("TLS handshake with `{host_str}:{port}` failed: {e}"),
-                    )
-                })?;
-                timings.tls_ms += tls_start.elapsed().as_secs_f64() * 1000.0;
-
-                let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                if is_h2 {
-                    send_head_over_http2(
-                        tls_stream,
-                        &current_method,
-                        &current_url,
-                        &current_headers,
-                        current_body.as_deref(),
-                        &mut timings,
-                    )
-                    .await?
-                } else {
-                    send_head_over_http1(
-                        tls_stream,
-                        &current_method,
-                        &current_url,
-                        &current_headers,
-                        current_body.as_deref(),
-                        &mut timings,
-                    )
-                    .await?
-                }
-            } else {
-                send_head_over_http1(
-                    tcp_stream,
+            let response = if let Some(raw_proxy) = self.proxy_url.as_deref() {
+                let proxy_parsed = parse_and_validate_http_url(raw_proxy)?;
+                self.send_via_proxy(
+                    &proxy_parsed,
                     &current_method,
                     &current_url,
                     &current_headers,
@@ -386,6 +354,82 @@ impl RunnerHttpClient {
                     &mut timings,
                 )
                 .await?
+            } else {
+                let host_str = current_url.host_str().ok_or_else(|| {
+                    error::invalid_url("目标 URL 缺少主机名", "target URL is missing a host")
+                })?;
+                let port = current_url.port_or_known_default().ok_or_else(|| {
+                    error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
+                })?;
+
+                let dns_start = Instant::now();
+                let addrs = resolve_socket_addrs(&current_url, host_str, port).await?;
+                timings.dns_ms += dns_start.elapsed().as_secs_f64() * 1000.0;
+
+                let tcp_start = Instant::now();
+                let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
+                    error::connect_failed(
+                        format!("TCP 连接 `{host_str}:{port}` 失败: {e}"),
+                        format!("TCP connect to `{host_str}:{port}` failed: {e}"),
+                    )
+                })?;
+                timings.tcp_ms += tcp_start.elapsed().as_secs_f64() * 1000.0;
+
+                if current_url.scheme() == "https" {
+                    let tls_start = Instant::now();
+                    let server_name =
+                        ServerName::try_from(unbracket_host(host_str).to_owned()).map_err(|e| {
+                            error::invalid_url(
+                                format!("无效的 TLS 服务器名称 `{host_str}`: {e}"),
+                                format!("invalid TLS server name `{host_str}`: {e}"),
+                            )
+                        })?;
+                    let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+                    let tls_stream = connector.connect(server_name, tcp_stream).await.map_err(|e| {
+                        error::connect_failed(
+                            format!("TLS 握手 `{host_str}:{port}` 失败: {e}"),
+                            format!("TLS handshake with `{host_str}:{port}` failed: {e}"),
+                        )
+                    })?;
+                    timings.tls_ms += tls_start.elapsed().as_secs_f64() * 1000.0;
+
+                    let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                    if is_h2 {
+                        send_head_over_http2(
+                            tls_stream,
+                            &current_method,
+                            &current_url,
+                            &current_headers,
+                            current_body.as_deref(),
+                            &mut timings,
+                        )
+                        .await?
+                    } else {
+                        send_head_over_http1(
+                            tls_stream,
+                            &current_method,
+                            &current_url,
+                            &current_headers,
+                            current_body.as_deref(),
+                            false,
+                            None,
+                            &mut timings,
+                        )
+                        .await?
+                    }
+                } else {
+                    send_head_over_http1(
+                        tcp_stream,
+                        &current_method,
+                        &current_url,
+                        &current_headers,
+                        current_body.as_deref(),
+                        false,
+                        None,
+                        &mut timings,
+                    )
+                    .await?
+                }
             };
 
             let status = response.status().as_u16();
@@ -432,6 +476,163 @@ impl RunnerHttpClient {
                 timings,
                 start_instant: total_start,
             });
+        }
+    }
+
+    async fn send_via_proxy(
+        &self,
+        proxy_url: &Url,
+        method: &Method,
+        target_url: &Url,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        timings: &mut HttpTimingBreakdown,
+    ) -> Result<http::Response<hyper::body::Incoming>, BilingualError> {
+        let proxy_host = proxy_url.host_str().ok_or_else(|| {
+            error::invalid_url("代理 URL 缺少主机名", "proxy URL is missing a host")
+        })?;
+        let proxy_port = proxy_url.port_or_known_default().ok_or_else(|| {
+            error::invalid_url("代理 URL 缺少有效端口", "proxy URL is missing a valid port")
+        })?;
+
+        let dns_start = Instant::now();
+        let addrs = resolve_socket_addrs(proxy_url, proxy_host, proxy_port).await?;
+        timings.dns_ms += dns_start.elapsed().as_secs_f64() * 1000.0;
+
+        let tcp_start = Instant::now();
+        let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
+            error::connect_failed(
+                format!("代理 TCP 连接 `{proxy_host}:{proxy_port}` 失败: {e}"),
+                format!("Proxy TCP connect to `{proxy_host}:{proxy_port}` failed: {e}"),
+            )
+        })?;
+        timings.tcp_ms += tcp_start.elapsed().as_secs_f64() * 1000.0;
+
+        let proxy_auth = proxy_authorization_header(proxy_url);
+
+        if proxy_url.scheme() == "https" {
+            let tls_start = Instant::now();
+            let server_name =
+                ServerName::try_from(unbracket_host(proxy_host).to_owned()).map_err(|e| {
+                    error::invalid_url(
+                        format!("无效的代理 TLS 服务器名称 `{proxy_host}`: {e}"),
+                        format!("invalid proxy TLS server name `{proxy_host}`: {e}"),
+                    )
+                })?;
+            let connector = TlsConnector::from(http1_only_rustls_client_config());
+            let proxy_tls = connector.connect(server_name, tcp_stream).await.map_err(|e| {
+                error::connect_failed(
+                    format!("代理 TLS 握手 `{proxy_host}:{proxy_port}` 失败: {e}"),
+                    format!("Proxy TLS handshake with `{proxy_host}:{proxy_port}` failed: {e}"),
+                )
+            })?;
+            timings.tls_ms += tls_start.elapsed().as_secs_f64() * 1000.0;
+            self.send_over_proxy_stream(
+                proxy_tls,
+                method,
+                target_url,
+                headers,
+                body,
+                proxy_auth.as_deref(),
+                timings,
+            )
+            .await
+        } else {
+            self.send_over_proxy_stream(
+                tcp_stream,
+                method,
+                target_url,
+                headers,
+                body,
+                proxy_auth.as_deref(),
+                timings,
+            )
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_over_proxy_stream<S>(
+        &self,
+        mut stream: S,
+        method: &Method,
+        target_url: &Url,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        proxy_auth: Option<&str>,
+        timings: &mut HttpTimingBreakdown,
+    ) -> Result<http::Response<hyper::body::Incoming>, BilingualError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if target_url.scheme() == "https" {
+            let target_host = target_url.host_str().ok_or_else(|| {
+                error::invalid_url("目标 URL 缺少主机名", "target URL is missing a host")
+            })?;
+            let target_port = target_url.port_or_known_default().ok_or_else(|| {
+                error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
+            })?;
+            establish_http_connect_tunnel(
+                &mut stream,
+                target_host,
+                target_port,
+                proxy_auth,
+            )
+            .await?;
+
+            let tls_start = Instant::now();
+            let server_name =
+                ServerName::try_from(unbracket_host(target_host).to_owned()).map_err(|e| {
+                    error::invalid_url(
+                        format!("无效的 TLS 服务器名称 `{target_host}`: {e}"),
+                        format!("invalid TLS server name `{target_host}`: {e}"),
+                    )
+                })?;
+            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+            let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
+                error::connect_failed(
+                    format!("经代理 TLS 握手 `{target_host}:{target_port}` 失败: {e}"),
+                    format!("TLS handshake via proxy with `{target_host}:{target_port}` failed: {e}"),
+                )
+            })?;
+            timings.tls_ms += tls_start.elapsed().as_secs_f64() * 1000.0;
+
+            let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            if is_h2 {
+                send_head_over_http2(
+                    tls_stream,
+                    method,
+                    target_url,
+                    headers,
+                    body,
+                    timings,
+                )
+                .await
+            } else {
+                send_head_over_http1(
+                    tls_stream,
+                    method,
+                    target_url,
+                    headers,
+                    body,
+                    false,
+                    None,
+                    timings,
+                )
+                .await
+            }
+        } else {
+            send_head_over_http1(
+                stream,
+                method,
+                target_url,
+                headers,
+                body,
+                true,
+                proxy_auth,
+                timings,
+            )
+            .await
         }
     }
 }
@@ -510,12 +711,15 @@ async fn resolve_socket_addrs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_head_over_http1<IO>(
     stream: IO,
     method: &Method,
     url: &Url,
     headers: &BTreeMap<String, String>,
     body: Option<&[u8]>,
+    use_absolute_uri: bool,
+    proxy_auth: Option<&str>,
     timings: &mut HttpTimingBreakdown,
 ) -> Result<http::Response<hyper::body::Incoming>, BilingualError>
 where
@@ -534,7 +738,7 @@ where
         let _ = conn.await;
     });
 
-    let hyper_req = build_hyper_request(method, url, headers, body, false)?;
+    let hyper_req = build_hyper_request(method, url, headers, body, use_absolute_uri, true, proxy_auth)?;
     let ttfb_start = Instant::now();
     let response = sender.send_request(hyper_req).await.map_err(|e| {
         error::protocol_error(
@@ -571,7 +775,7 @@ where
         let _ = conn.await;
     });
 
-    let hyper_req = build_hyper_request(method, url, headers, body, true)?;
+    let hyper_req = build_hyper_request(method, url, headers, body, true, false, None)?;
     let ttfb_start = Instant::now();
     let response = sender.send_request(hyper_req).await.map_err(|e| {
         error::protocol_error(
@@ -584,15 +788,117 @@ where
     Ok(response)
 }
 
+fn http1_only_rustls_client_config() -> Arc<rustls::ClientConfig> {
+    static HTTP1_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(HTTP1_TLS_CONFIG.get_or_init(|| {
+        let mut cfg = (*default_rustls_client_config()).clone();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    }))
+}
+
+fn proxy_authorization_header(proxy_url: &Url) -> Option<String> {
+    let user_raw = proxy_url.username();
+    let pass_raw = proxy_url.password();
+    if user_raw.is_empty() && pass_raw.is_none() {
+        return None;
+    }
+    let user = percent_encoding::percent_decode_str(user_raw).decode_utf8_lossy();
+    let pass = pass_raw
+        .map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy())
+        .unwrap_or_default();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    Some(format!("Basic {encoded}"))
+}
+
+async fn establish_http_connect_tunnel<S>(
+    stream: &mut S,
+    target_host: &str,
+    target_port: u16,
+    proxy_auth: Option<&str>,
+) -> Result<(), BilingualError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let authority = format!("{target_host}:{target_port}");
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = proxy_auth {
+        req.push_str("Proxy-Authorization: ");
+        req.push_str(auth);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await.map_err(|e| {
+        error::connect_failed(
+            format!("向代理发送 CONNECT 请求失败: {e}"),
+            format!("Failed to write CONNECT request to proxy: {e}"),
+        )
+    })?;
+    stream.flush().await.map_err(|e| {
+        error::connect_failed(
+            format!("刷新代理 CONNECT 请求失败: {e}"),
+            format!("Failed to flush CONNECT request to proxy: {e}"),
+        )
+    })?;
+
+    const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
+    let mut resp_buf = Vec::with_capacity(256);
+    let mut byte = [0_u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await.map_err(|e| {
+            error::connect_failed(
+                format!("读取代理 CONNECT 响应失败: {e}"),
+                format!("Failed to read proxy CONNECT response: {e}"),
+            )
+        })?;
+        if n == 0 {
+            return Err(error::connect_failed(
+                "代理在完成 CONNECT 握手前关闭了连接",
+                "Proxy closed connection before completing CONNECT handshake",
+            ));
+        }
+        resp_buf.push(byte[0]);
+        if resp_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if resp_buf.len() >= MAX_CONNECT_HEADER_BYTES {
+            return Err(error::protocol_error(
+                "代理 CONNECT 响应头过大（超过 16 KiB）",
+                "Proxy CONNECT response header exceeded 16 KiB",
+            ));
+        }
+    }
+
+    let head = String::from_utf8_lossy(&resp_buf);
+    let status_line = head.lines().next().unwrap_or("").trim();
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !status_line.starts_with("HTTP/1.") || status_code != 200 {
+        return Err(error::connect_failed(
+            format!("代理 CONNECT 隧道建立失败：`{status_line}`"),
+            format!("Proxy CONNECT tunnel failed: `{status_line}`"),
+        ));
+    }
+    Ok(())
+}
+
 fn build_hyper_request(
     method: &Method,
     url: &Url,
     headers: &BTreeMap<String, String>,
     body: Option<&[u8]>,
     use_full_uri: bool,
+    include_host_header: bool,
+    proxy_auth: Option<&str>,
 ) -> Result<Request<Full<Bytes>>, BilingualError> {
     let target_uri = if use_full_uri {
-        url.as_str().to_owned()
+        let mut clean = url.clone();
+        clean.set_fragment(None);
+        clean.to_string()
     } else {
         let path = if url.path().is_empty() {
             "/"
@@ -608,9 +914,13 @@ fn build_hyper_request(
     let mut builder = Request::builder().method(method.clone()).uri(target_uri);
 
     let mut has_host = false;
+    let mut has_proxy_auth = false;
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("host") {
             has_host = true;
+        }
+        if name.eq_ignore_ascii_case("proxy-authorization") {
+            has_proxy_auth = true;
         }
         let header_name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|e| {
             error::protocol_error(
@@ -627,7 +937,7 @@ fn build_hyper_request(
         builder = builder.header(header_name, header_val);
     }
 
-    if !use_full_uri && !has_host {
+    if include_host_header && !has_host {
         if let Some(host_str) = url.host_str() {
             let host_header = match url.port() {
                 Some(port) => format!("{host_str}:{port}"),
@@ -640,6 +950,18 @@ fn build_hyper_request(
                 )
             })?;
             builder = builder.header(http::header::HOST, header_val);
+        }
+    }
+
+    if let Some(auth) = proxy_auth {
+        if !has_proxy_auth {
+            let header_val = HeaderValue::from_str(auth).map_err(|e| {
+                error::protocol_error(
+                    format!("无效的 Proxy-Authorization 请求头: {e}"),
+                    format!("invalid Proxy-Authorization header: {e}"),
+                )
+            })?;
+            builder = builder.header(http::header::PROXY_AUTHORIZATION, header_val);
         }
     }
 
@@ -1345,5 +1667,100 @@ mod tests {
             cfg_a.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_http_forwards_absolute_uri_with_basic_auth_and_headers() {
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured);
+        let (proxy_addr, accepts) = spawn_one_shot_http_server(move |raw| {
+            let captured_inner = Arc::clone(&captured_clone);
+            async move {
+                *captured_inner.lock().unwrap() = raw.clone();
+                let lower = raw.to_ascii_lowercase();
+                let first_line = raw.lines().next().unwrap_or("");
+                let ok = first_line.starts_with("POST http://example.test:8080/v1/chat HTTP/1.1")
+                    && lower.contains("proxy-authorization: basic ")
+                    && raw.contains("dXNlcjpwYXNz")
+                    && lower.contains("x-trace: 123");
+                let body = if ok { r#"{"proxied":true}"# } else { r#"{"proxied":false}"# };
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .into_bytes()
+            }
+        })
+        .await;
+
+        let client = RunnerHttpClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        )
+        .with_proxy_url(Some(format!("http://user:pass@{proxy_addr}")));
+        let mut req = RunnerHttpRequest::new("POST", "http://example.test:8080/v1/chat");
+        req.headers.insert("X-Trace".to_owned(), "123".to_owned());
+        req.body = Some(br#"{"hello":"proxy"}"#.to_vec());
+
+        let resp = client.execute(req).await.expect("proxied HTTP request succeeds");
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.json(),
+            Some(json!({"proxied": true})),
+            "captured request was:\n{}",
+            *captured.lock().unwrap()
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert!(captured.lock().unwrap().contains(r#"{"hello":"proxy"}"#));
+    }
+
+    #[tokio::test]
+    async fn proxy_url_is_checked_by_outbound_policy_before_dialing() {
+        let client = RunnerHttpClient::new(
+            Arc::new(simmock_template::ServerStrictPolicy::new()),
+            OutboundCaller::RunnerStep,
+        )
+        .with_proxy_url(Some("http://127.0.0.1:7890".to_owned()));
+
+        let req = RunnerHttpRequest::new("GET", "https://93.184.216.34/");
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("private proxy URL must be blocked by ServerStrictPolicy");
+        assert_eq!(err.code, "outbound.ssrf_blocked");
+    }
+
+    #[tokio::test]
+    async fn proxy_https_connect_rejection_returns_structured_error() {
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured);
+        let (proxy_addr, accepts) = spawn_one_shot_http_server(move |raw| {
+            let captured_inner = Arc::clone(&captured_clone);
+            async move {
+                *captured_inner.lock().unwrap() = raw;
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+
+        let client = RunnerHttpClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        )
+        .with_proxy_url(Some(format!("http://{proxy_addr}")));
+
+        let req = RunnerHttpRequest::new("GET", "https://93.184.216.34/secret");
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("non-200 CONNECT must return structured BilingualError");
+        assert_eq!(err.code, "runner.connect_failed");
+        assert!(err.en.contains("407"));
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert!(captured
+            .lock()
+            .unwrap()
+            .starts_with("CONNECT 93.184.216.34:443 HTTP/1.1"));
     }
 }

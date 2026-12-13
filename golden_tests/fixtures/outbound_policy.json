@@ -1,0 +1,136 @@
+[
+  {
+    "id": "outbound_parse_ipv4_port_ok",
+    "category": "parse_rule",
+    "description": "Validates IPv4 with port and CIDR parsing",
+    "kind": "parse_rules",
+    "raw": "127.0.0.1:11434, 192.168.1.0/24",
+    "expected_valid": true,
+    "expected": ["127.0.0.1:11434", "192.168.1.0/24"]
+  },
+  {
+    "id": "outbound_parse_ipv6_bracket_port_ok",
+    "category": "parse_rule",
+    "description": "Validates bracketed IPv6 and IPv6 CIDR with port",
+    "kind": "parse_rules",
+    "raw": "[::1]:8080, [fd00::/8]:9000, ollama.internal:11434",
+    "expected_valid": true,
+    "expected": ["[::1]:8080", "[fd00::/8]:9000", "ollama.internal:11434"]
+  },
+  {
+    "id": "outbound_parse_reject_ipv4_wildcard_slash0",
+    "category": "parse_rule",
+    "description": "Rejects 0.0.0.0/0 wildcard network",
+    "kind": "parse_rules",
+    "raw": "0.0.0.0/0",
+    "expected_valid": false,
+    "expected_error": "outbound.invalid_rule"
+  },
+  {
+    "id": "outbound_parse_reject_ipv6_wildcard_slash0",
+    "category": "parse_rule",
+    "description": "Rejects ::/0 wildcard network",
+    "kind": "parse_rules",
+    "raw": "::/0",
+    "expected_valid": false,
+    "expected_error": "outbound.invalid_rule"
+  },
+  {
+    "id": "outbound_parse_reject_scheme_and_bad_port",
+    "category": "parse_rule",
+    "description": "Rejects scheme prefix in outbound rule",
+    "kind": "parse_rules",
+    "raw": "http://127.0.0.1:11434",
+    "expected_valid": false,
+    "expected_error": "outbound.invalid_rule"
+  },
+  {
+    "id": "outbound_policy_private_disabled_blocks_allowlisted_ip",
+    "category": "server_policy",
+    "description": "allow_private=false blocks private IP even when present in allowlist",
+    "kind": "server_check",
+    "allow_private": false,
+    "allowlist": "127.0.0.1:11434",
+    "denylist": "",
+    "dns_ips": ["127.0.0.1"],
+    "url": "http://127.0.0.1:11434/api/tags",
+    "expected_valid": false,
+    "expected_error": "outbound.ssrf_blocked"
+  },
+  {
+    "id": "outbound_policy_private_enabled_allows_matching_ip_port",
+    "category": "server_policy",
+    "description": "allow_private=true permits matching loopback IP and port",
+    "kind": "server_check",
+    "allow_private": true,
+    "allowlist": "127.0.0.1:11434",
+    "denylist": "",
+    "dns_ips": [],
+    "url": "http://127.0.0.1:11434/api/tags",
+    "expected_valid": true
+  },
+  {
+    "id": "outbound_policy_private_enabled_blocks_mismatched_port",
+    "category": "server_policy",
+    "description": "allow_private=true rejects non-matching port on allowlisted IP",
+    "kind": "server_check",
+    "allow_private": true,
+    "allowlist": "127.0.0.1:11434",
+    "denylist": "",
+    "dns_ips": [],
+    "url": "http://127.0.0.1:8080/api/tags",
+    "expected_valid": false,
+    "expected_error": "outbound.ssrf_blocked"
+  },
+  {
+    "id": "outbound_policy_ipv6_port_match_and_mismatch",
+    "category": "server_policy",
+    "description": "allow_private=true permits bracketed IPv6 matching port",
+    "kind": "server_check",
+    "allow_private": true,
+    "allowlist": "[::1]:8080",
+    "denylist": "",
+    "dns_ips": [],
+    "url": "http://[::1]:8080/health",
+    "expected_valid": true
+  },
+  {
+    "id": "outbound_policy_denylist_overrides_allowlist_and_public_allow",
+    "category": "server_policy",
+    "description": "denylist blocks matching public IP:port while leaving other ports allowed",
+    "kind": "server_check",
+    "allow_private": true,
+    "allowlist": "10.20.0.0/16",
+    "denylist": "93.184.216.34:443, 10.20.99.99",
+    "dns_ips": [],
+    "url": "https://93.184.216.34/docs",
+    "expected_valid": false,
+    "expected_error": "outbound.ssrf_blocked"
+  },
+  {
+    "id": "outbound_policy_denylist_blocks_domain_before_allowlist",
+    "category": "server_policy",
+    "description": "denylist blocks domain even if allowlist includes it",
+    "kind": "server_check",
+    "allow_private": true,
+    "allowlist": "ollama.internal:11434",
+    "denylist": "ollama.internal:11434",
+    "dns_ips": ["10.20.1.5"],
+    "url": "http://ollama.internal:11434/api/chat",
+    "expected_valid": false,
+    "expected_error": "outbound.ssrf_blocked"
+  },
+  {
+    "id": "outbound_policy_blocks_mixed_dns_rebinding",
+    "category": "server_policy",
+    "description": "mixed public and unallowlisted private DNS resolution fails closed",
+    "kind": "server_check",
+    "allow_private": true,
+    "allowlist": "10.0.0.0/8",
+    "denylist": "",
+    "dns_ips": ["93.184.216.34", "192.168.10.2"],
+    "url": "https://rebind.example.com/hook",
+    "expected_valid": false,
+    "expected_error": "outbound.ssrf_blocked"
+  }
+]

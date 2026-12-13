@@ -224,6 +224,7 @@ impl PoolCacheKey {
 /// Unified Data Bank connector manager with pool caching, policy enforcement, and variable capture.
 pub struct BankConnectorManager {
     config: BankConnectorConfig,
+    sqlite_root: RwLock<Option<PathBuf>>,
     sql_pools: RwLock<HashMap<PoolCacheKey, SqlPoolHandle>>,
     redis_pools: RwLock<HashMap<PoolCacheKey, RedisPoolHandle>>,
 }
@@ -240,10 +241,40 @@ impl BankConnectorManager {
     /// Creates a new [`BankConnectorManager`] with empty connection caches.
     #[must_use]
     pub fn new(config: BankConnectorConfig) -> Self {
+        let initial_sqlite_root = config.sqlite_root.clone();
         Self {
             config,
+            sqlite_root: RwLock::new(initial_sqlite_root),
             sql_pools: RwLock::new(HashMap::new()),
             redis_pools: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Returns the active runtime SQLite root directory, if configured.
+    pub async fn sqlite_root(&self) -> Option<PathBuf> {
+        self.sqlite_root.read().await.clone()
+    }
+
+    /// Updates the runtime SQLite root directory and evicts cached SQLite pools.
+    pub async fn update_sqlite_root(&self, sqlite_root: Option<PathBuf>) {
+        {
+            let mut root_guard = self.sqlite_root.write().await;
+            *root_guard = sqlite_root;
+        }
+        let evicted: Vec<SqlPoolHandle> = {
+            let mut pools = self.sql_pools.write().await;
+            let sqlite_keys: Vec<PoolCacheKey> = pools
+                .keys()
+                .filter(|k| k.db_type == DataSourceType::Sqlite)
+                .cloned()
+                .collect();
+            sqlite_keys
+                .into_iter()
+                .filter_map(|k| pools.remove(&k))
+                .collect()
+        };
+        for pool in evicted {
+            pool.close().await;
         }
     }
 
@@ -310,10 +341,12 @@ impl BankConnectorManager {
             guard.get(&key).cloned()
         };
 
+        let effective_sqlite_root = self.sqlite_root.read().await.clone();
+
         if let Some(pool) = cached {
             if ds.db_type == DataSourceType::Sqlite {
                 // Re-verify sqlite_root containment on every use in case of filesystem symlink changes.
-                let _ = resolve_sqlite_path(ds, self.config.sqlite_root.as_deref())?;
+                let _ = resolve_sqlite_path(ds, effective_sqlite_root.as_deref())?;
             } else {
                 // Always re-check OutboundPolicy even on cache hit so policy changes take effect immediately.
                 self.enforce_outbound_policy(ds).await?;
@@ -327,7 +360,7 @@ impl BankConnectorManager {
             local_mock_port: self.config.local_mock_port,
             max_connections: self.config.max_connections_per_pool,
             timeout_ms,
-            sqlite_root: self.config.sqlite_root.as_deref(),
+            sqlite_root: effective_sqlite_root.as_deref(),
         };
         let created = connect_sql_pool(ds, secret, &ctx).await?;
 
@@ -1488,5 +1521,71 @@ mod tests {
         assert!(health.ok);
 
         manager.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn update_sqlite_root_reloads_and_evicts_cached_sqlite_pools() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "simmock-hot-sqlite-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let disabled_dir = base_dir.join("disabled");
+        let active_dir = base_dir.join("active");
+        std::fs::create_dir_all(&active_dir).expect("create active dir");
+        let db_file = active_dir.join("demo.db");
+        std::fs::write(&db_file, b"").expect("touch sqlite file");
+
+        let mut ds = sqlite_ds("hot_sqlite");
+        ds.database_name = "demo.db".to_owned();
+
+        let secrets = Arc::new(TrackingSecretProvider::new(&[]));
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let cfg = BankConnectorConfig::new(policy, secrets).with_sqlite_root(Some(disabled_dir.clone()));
+        let manager = BankConnectorManager::new(cfg);
+
+        // 1. Initially pointing at disabled_dir -> demo.db does not exist there / fails
+        let err = manager
+            .test_connection(&ds)
+            .await
+            .expect_err("missing sqlite file under disabled_dir must fail");
+        assert!(!err.code.is_empty());
+
+        // 2. Hot-update sqlite_root to active_dir -> succeeds and creates table
+        manager.update_sqlite_root(Some(active_dir.clone())).await;
+        assert_eq!(manager.sqlite_root().await, Some(active_dir));
+        let create_op = sql_op(
+            "create_items",
+            &ds.key,
+            "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)",
+            true,
+            vec![],
+        );
+        manager
+            .execute_operation(&ds, &create_op, &json!({}), &[])
+            .await
+            .expect("sqlite under active_dir succeeds after hot update");
+
+        // 3. Hot-update back to disabled_dir -> cached pool evicted and query rejected
+        manager.update_sqlite_root(Some(disabled_dir)).await;
+        let query_op = sql_op(
+            "select_items",
+            &ds.key,
+            "SELECT id FROM items",
+            false,
+            vec![],
+        );
+        assert!(
+            manager
+                .execute_operation(&ds, &query_op, &json!({}), &[])
+                .await
+                .is_err(),
+            "old cached sqlite pool must be evicted after update_sqlite_root"
+        );
+
+        manager.close_all().await;
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

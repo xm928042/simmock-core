@@ -26,9 +26,10 @@ pub use http::{
     DEFAULT_HTTP_TIMEOUT_MS,
 };
 pub use outbound::{
-    is_restricted_ip, DesktopLocalPolicy, DnsResolver, IpCidr, OutboundBlockedError,
-    OutboundCaller, OutboundContext, OutboundPolicy, ServerStrictPolicy, SystemDnsResolver,
-    DEFAULT_MAX_HOPS,
+    is_restricted_ip, parse_outbound_entry, parse_outbound_rules, DesktopLocalPolicy, DnsResolver,
+    IpCidr, OutboundBlockedError, OutboundCaller, OutboundContext, OutboundPolicy,
+    OutboundRuleEntry, OutboundRuleTarget, ServerOutboundRules, ServerStrictPolicy,
+    SystemDnsResolver, DEFAULT_MAX_HOPS,
 };
 pub use sandbox::{
     jinja_to_json, json_to_jinja, DeferredFakerErrorObject, FakerCallFactory, FakerObject,

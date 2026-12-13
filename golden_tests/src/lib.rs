@@ -20,12 +20,13 @@ use simmock_template::{
 };
 
 /// Canonical fixture filenames and their minimum required case counts.
-pub const FIXTURE_SPECS: [(&str, usize); 5] = [
+pub const FIXTURE_SPECS: [(&str, usize); 6] = [
     ("template_directives.json", 25),
     ("builtin_functions.json", 30),
     ("faker_cn_and_locales.json", 20),
     ("matcher_protocols.json", 20),
     ("protocol_contracts.json", 10),
+    ("outbound_policy.json", 10),
 ];
 
 const EXPECTED_KEYS: [&str; 5] = [
