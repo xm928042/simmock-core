@@ -1723,3 +1723,106 @@ async fn live_hot_reload_updates_http_and_grpc_without_rebinding_and_shuts_down_
         shutdown_start.elapsed()
     );
 }
+
+#[tokio::test]
+async fn http_mock_renders_unified_request_context_fields() {
+    let json_api = base_api(
+        ProtocolKind::Http,
+        "POST",
+        "/ctx/json",
+        MatchType::Exact,
+        vec![empty_stub(
+            "json_ctx",
+            200,
+            r#"{"sku":"${request.body.sku}","raw":"${request.raw_body}","ip":"${request.client_ip}","alias":"${req.body.sku}"}"#,
+        )],
+    );
+
+    let form_api = base_api(
+        ProtocolKind::Http,
+        "POST",
+        "/ctx/form",
+        MatchType::Exact,
+        vec![empty_stub(
+            "form_ctx",
+            200,
+            r#"{"user":"${request.form.username}","role":"${request.form.role}","raw":"${request.raw_body}"}"#,
+        )],
+    );
+
+    let text_api = base_api(
+        ProtocolKind::Http,
+        "POST",
+        "/ctx/text",
+        MatchType::Exact,
+        vec![empty_stub(
+            "text_ctx",
+            200,
+            r#"{"body":"${request.body}","raw":"${request.raw_body}","ip":"${request.client_ip}"}"#,
+        )],
+    );
+
+    let project = base_project("ctx-e2e", vec![], vec![json_api, form_api, text_api], None);
+    let policy: Arc<dyn OutboundPolicy> = Arc::new(DesktopLocalPolicy::new());
+    let server = MockServerHandle::start(MockServerConfig::new(project, Arc::clone(&policy)))
+        .await
+        .expect("start mock server");
+
+    let base = format!("http://127.0.0.1:{}", server.port());
+    let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+        .with_local_mock_port(server.port());
+
+    let mut json_req = RunnerHttpRequest::new("POST", format!("{base}/ctx/json"));
+    json_req
+        .headers
+        .insert("Content-Type".to_owned(), "application/json".to_owned());
+    json_req
+        .headers
+        .insert("X-Forwarded-For".to_owned(), "198.51.100.42, 10.0.0.1".to_owned());
+    json_req.body = Some(br#"{"sku":"SKU-777"}"#.to_vec());
+    let json_resp = client.execute(json_req).await.expect("json ctx request");
+    assert_eq!(json_resp.status, 200);
+    assert_eq!(
+        json_resp.json(),
+        Some(json!({
+            "sku": "SKU-777",
+            "raw": r#"{"sku":"SKU-777"}"#,
+            "ip": "198.51.100.42",
+            "alias": "SKU-777"
+        }))
+    );
+
+    let mut form_req = RunnerHttpRequest::new("POST", format!("{base}/ctx/form"));
+    form_req.headers.insert(
+        "Content-Type".to_owned(),
+        "application/x-www-form-urlencoded".to_owned(),
+    );
+    form_req.body = Some(b"username=alice&role=admin".to_vec());
+    let form_resp = client.execute(form_req).await.expect("form ctx request");
+    assert_eq!(form_resp.status, 200);
+    assert_eq!(
+        form_resp.json(),
+        Some(json!({
+            "user": "alice",
+            "role": "admin",
+            "raw": "username=alice&role=admin"
+        }))
+    );
+
+    let mut text_req = RunnerHttpRequest::new("POST", format!("{base}/ctx/text"));
+    text_req
+        .headers
+        .insert("Content-Type".to_owned(), "text/plain".to_owned());
+    text_req.body = Some(b"plain-hello".to_vec());
+    let text_resp = client.execute(text_req).await.expect("text ctx request");
+    assert_eq!(text_resp.status, 200);
+    let text_json = text_resp.json().expect("json response");
+    assert_eq!(text_json["body"], json!("plain-hello"));
+    assert_eq!(text_json["raw"], json!("plain-hello"));
+    assert!(
+        !text_json["ip"].as_str().unwrap_or("").is_empty(),
+        "peer IP fallback must populate request.client_ip: {text_json}"
+    );
+
+    server.shutdown().await;
+}

@@ -518,7 +518,7 @@ impl KeepAliveHttpClient {
                     hop_count: redirects_followed as u32,
                 };
                 self.outbound_policy
-                    .check_url(&current_url, &hop_ctx)
+                    .resolve_and_check_url(&current_url, &hop_ctx)
                     .await
                     .map_err(|blocked| blocked.error)?;
             }
@@ -712,12 +712,16 @@ impl KeepAliveHttpClient {
             local_mock_port: self.local_mock_port,
             hop_count,
         };
-        self.outbound_policy
-            .check_url(url, &ctx)
+        let checked_addrs = self
+            .outbound_policy
+            .resolve_and_check_url(url, &ctx)
             .await
             .map_err(|blocked| blocked.error)?;
 
-        let addrs = resolve_socket_addrs(url, host_str, port).await?;
+        let addrs = match checked_addrs {
+            Some(addrs) => addrs,
+            None => resolve_socket_addrs(url, host_str, port).await?,
+        };
         let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|err| {
             let detail = err.to_string();
             error::connect_failed(

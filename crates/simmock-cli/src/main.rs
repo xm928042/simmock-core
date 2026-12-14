@@ -1487,7 +1487,18 @@ async fn execute_sync_push(args: &SyncPushArgs) -> Result<CliOutcome, BilingualE
         push_url.push_str(scope.as_str());
     }
 
-    let body_bytes = serde_json::to_vec(&payload).map_err(|err| {
+    let server_conflict_strategy = match args.conflict {
+        ConflictStrategyArg::PreferLocal => "local",
+        ConflictStrategyArg::Abort | ConflictStrategyArg::PreferRemote => "fail",
+    };
+    let push_envelope = serde_json::json!({
+        "project": payload,
+        "base_hashes": remote_snap.base_hashes,
+        "plan": plan,
+        "include_local_envs": include_local_envs,
+        "conflict_strategy": server_conflict_strategy,
+    });
+    let body_bytes = serde_json::to_vec(&push_envelope).map_err(|err| {
         let detail = err.to_string();
         BilingualError::new(
             "cli.serialize_failed",

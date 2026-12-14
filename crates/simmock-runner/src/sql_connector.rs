@@ -597,14 +597,19 @@ pub async fn connect_sql_pool(
                     local_mock_port: ctx.local_mock_port,
                     hop_count: 0,
                 };
-                ctx.outbound_policy
-                    .check_url(&policy_url, &outbound_ctx)
+                let checked_addrs = ctx
+                    .outbound_policy
+                    .resolve_and_check_url(&policy_url, &outbound_ctx)
                     .await
                     .map_err(BilingualError::from)?;
 
-                let host = ds.host.trim();
-                let port = ds.port.unwrap_or(3306);
-                let mut opts = MySqlConnectOptions::new().host(host).port(port);
+                let (host, port) =
+                    if let Some(first_addr) = checked_addrs.as_deref().and_then(|a| a.first()) {
+                        (first_addr.ip().to_string(), first_addr.port())
+                    } else {
+                        (ds.host.trim().to_owned(), ds.port.unwrap_or(3306))
+                    };
+                let mut opts = MySqlConnectOptions::new().host(&host).port(port);
                 let username = ds.username.trim();
                 if !username.is_empty() {
                     opts = opts.username(username);
@@ -633,14 +638,19 @@ pub async fn connect_sql_pool(
                     local_mock_port: ctx.local_mock_port,
                     hop_count: 0,
                 };
-                ctx.outbound_policy
-                    .check_url(&policy_url, &outbound_ctx)
+                let checked_addrs = ctx
+                    .outbound_policy
+                    .resolve_and_check_url(&policy_url, &outbound_ctx)
                     .await
                     .map_err(BilingualError::from)?;
 
-                let host = ds.host.trim();
-                let port = ds.port.unwrap_or(5432);
-                let mut opts = PgConnectOptions::new().host(host).port(port);
+                let (host, port) =
+                    if let Some(first_addr) = checked_addrs.as_deref().and_then(|a| a.first()) {
+                        (first_addr.ip().to_string(), first_addr.port())
+                    } else {
+                        (ds.host.trim().to_owned(), ds.port.unwrap_or(5432))
+                    };
+                let mut opts = PgConnectOptions::new().host(&host).port(port);
                 let username = ds.username.trim();
                 if !username.is_empty() {
                     opts = opts.username(username);
@@ -715,6 +725,203 @@ pub async fn execute_sql_query(
     };
     let fetches_rows = row_mode != ResultRowMode::ExecuteOnly;
     let started = Instant::now();
+
+    if kind == SqlStatementKind::ReadOnly {
+        return match pool {
+            SqlPoolHandle::Sqlite(sqlite_pool) => {
+                let mut conn = tokio::time::timeout(timeout_dur, sqlite_pool.acquire())
+                    .await
+                    .map_err(|_| {
+                        error::timeout(
+                            format!("SQL 查询执行超时（{effective_ms} ms）"),
+                            format!("SQL query execution timed out after {effective_ms} ms"),
+                        )
+                    })?
+                    .map_err(|err| format_scrubbed_query_error(&err.to_string(), secret, "SQLite"))?;
+
+                sqlx::query("PRAGMA query_only = ON")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|err| format_scrubbed_query_error(&err.to_string(), secret, "SQLite"))?;
+
+                let exec_res = tokio::time::timeout(timeout_dur, async {
+                    let query = bind_sqlite_params(sqlx::query(&compiled.sql), &compiled.params);
+                    let mut stream = query.fetch(&mut *conn);
+                    let mut columns: Vec<String> = Vec::new();
+                    let mut rows: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+                    let mut truncated = false;
+
+                    while let Some(row) = stream.try_next().await.map_err(|err| {
+                        format_scrubbed_query_error(&err.to_string(), secret, "SQLite")
+                    })? {
+                        if rows.len() >= limit {
+                            truncated = true;
+                            break;
+                        }
+                        if columns.is_empty() {
+                            columns = row.columns().iter().map(|c| c.name().to_owned()).collect();
+                        }
+                        rows.push(sqlite_row_to_map(&row));
+                    }
+                    drop(stream);
+
+                    let row_count = rows.len();
+                    Ok(SqlExecutionResult {
+                        dialect,
+                        columns,
+                        rows,
+                        row_count,
+                        truncated,
+                        affected_rows: 0,
+                        last_insert_id: None,
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    })
+                })
+                .await;
+
+                if sqlx::query("PRAGMA query_only = OFF")
+                    .execute(&mut *conn)
+                    .await
+                    .is_err()
+                {
+                    let _ = conn.close().await;
+                }
+
+                exec_res.map_err(|_| {
+                    error::timeout(
+                        format!("SQL 查询执行超时（{effective_ms} ms）"),
+                        format!("SQL query execution timed out after {effective_ms} ms"),
+                    )
+                })?
+            }
+            SqlPoolHandle::Mysql(mysql_pool) => {
+                let mut conn = tokio::time::timeout(timeout_dur, mysql_pool.acquire())
+                    .await
+                    .map_err(|_| {
+                        error::timeout(
+                            format!("SQL 查询执行超时（{effective_ms} ms）"),
+                            format!("SQL query execution timed out after {effective_ms} ms"),
+                        )
+                    })?
+                    .map_err(|err| format_scrubbed_query_error(&err.to_string(), secret, "MySQL"))?;
+
+                sqlx::query("START TRANSACTION READ ONLY")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|err| format_scrubbed_query_error(&err.to_string(), secret, "MySQL"))?;
+
+                let exec_res = tokio::time::timeout(timeout_dur, async {
+                    let query = bind_mysql_params(sqlx::query(&compiled.sql), &compiled.params);
+                    let mut stream = query.fetch(&mut *conn);
+                    let mut columns: Vec<String> = Vec::new();
+                    let mut rows: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+                    let mut truncated = false;
+
+                    while let Some(row) = stream.try_next().await.map_err(|err| {
+                        format_scrubbed_query_error(&err.to_string(), secret, "MySQL")
+                    })? {
+                        if rows.len() >= limit {
+                            truncated = true;
+                            break;
+                        }
+                        if columns.is_empty() {
+                            columns = row.columns().iter().map(|c| c.name().to_owned()).collect();
+                        }
+                        rows.push(mysql_row_to_map(&row));
+                    }
+                    drop(stream);
+
+                    let row_count = rows.len();
+                    Ok(SqlExecutionResult {
+                        dialect,
+                        columns,
+                        rows,
+                        row_count,
+                        truncated,
+                        affected_rows: 0,
+                        last_insert_id: None,
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    })
+                })
+                .await;
+
+                if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                    let _ = conn.close().await;
+                }
+
+                exec_res.map_err(|_| {
+                    error::timeout(
+                        format!("SQL 查询执行超时（{effective_ms} ms）"),
+                        format!("SQL query execution timed out after {effective_ms} ms"),
+                    )
+                })?
+            }
+            SqlPoolHandle::Postgres(pg_pool) => {
+                let mut tx = tokio::time::timeout(timeout_dur, pg_pool.begin())
+                    .await
+                    .map_err(|_| {
+                        error::timeout(
+                            format!("SQL 查询执行超时（{effective_ms} ms）"),
+                            format!("SQL query execution timed out after {effective_ms} ms"),
+                        )
+                    })?
+                    .map_err(|err| {
+                        format_scrubbed_query_error(&err.to_string(), secret, "PostgreSQL")
+                    })?;
+
+                sqlx::query("SET TRANSACTION READ ONLY")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| {
+                        format_scrubbed_query_error(&err.to_string(), secret, "PostgreSQL")
+                    })?;
+
+                let exec_res = tokio::time::timeout(timeout_dur, async {
+                    let query = bind_postgres_params(sqlx::query(&compiled.sql), &compiled.params);
+                    let mut stream = query.fetch(&mut *tx);
+                    let mut columns: Vec<String> = Vec::new();
+                    let mut rows: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+                    let mut truncated = false;
+
+                    while let Some(row) = stream.try_next().await.map_err(|err| {
+                        format_scrubbed_query_error(&err.to_string(), secret, "PostgreSQL")
+                    })? {
+                        if rows.len() >= limit {
+                            truncated = true;
+                            break;
+                        }
+                        if columns.is_empty() {
+                            columns = row.columns().iter().map(|c| c.name().to_owned()).collect();
+                        }
+                        rows.push(postgres_row_to_map(&row));
+                    }
+                    drop(stream);
+
+                    let row_count = rows.len();
+                    Ok(SqlExecutionResult {
+                        dialect,
+                        columns,
+                        rows,
+                        row_count,
+                        truncated,
+                        affected_rows: 0,
+                        last_insert_id: None,
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    })
+                })
+                .await;
+
+                let _ = tx.rollback().await;
+
+                exec_res.map_err(|_| {
+                    error::timeout(
+                        format!("SQL 查询执行超时（{effective_ms} ms）"),
+                        format!("SQL query execution timed out after {effective_ms} ms"),
+                    )
+                })?
+            }
+        };
+    }
 
     let exec_fut = async {
         match pool {
@@ -2472,6 +2679,38 @@ mod tests {
         assert_eq!(ret_res.affected_rows, 1);
         assert_eq!(ret_res.rows[0].get("id"), Some(&json!(1)));
         assert_eq!(ret_res.rows[0].get("name"), Some(&json!("alpha")));
+
+        // 5. Read-only execution enforces SQLite PRAGMA query_only=ON without poisoning pooled writes
+        let read_only_err = execute_sql_query(
+            &pool,
+            &CompiledSqlQuery {
+                dialect: SqlDialect::Sqlite,
+                sql: "INSERT INTO items (name) VALUES ('blocked-by-query-only')".to_owned(),
+                params: Vec::new(),
+            },
+            SqlStatementKind::ReadOnly,
+            None,
+            5_000,
+            None,
+        )
+        .await
+        .expect_err("SQLite PRAGMA query_only=ON must reject writes in ReadOnly mode");
+        assert_eq!(read_only_err.code, "runner.db_query_failed");
+
+        execute_sql_query(
+            &pool,
+            &CompiledSqlQuery {
+                dialect: SqlDialect::Sqlite,
+                sql: "INSERT INTO items (name) VALUES ('after-readonly')".to_owned(),
+                params: Vec::new(),
+            },
+            SqlStatementKind::Write,
+            None,
+            5_000,
+            None,
+        )
+        .await
+        .expect("shared pool write must recover PRAGMA query_only=OFF cleanly");
 
         pool.close().await;
     }

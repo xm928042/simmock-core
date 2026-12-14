@@ -264,13 +264,17 @@ pub async fn connect_redis(
             local_mock_port: ctx.local_mock_port,
             hop_count: 0,
         };
-        ctx.outbound_policy
-            .check_url(&policy_url, &outbound_ctx)
+        let checked_addrs = ctx
+            .outbound_policy
+            .resolve_and_check_url(&policy_url, &outbound_ctx)
             .await
             .map_err(BilingualError::from)?;
 
-        let host = ds.host.trim().to_owned();
-        let port = ds.port.unwrap_or(6379);
+        let (host, port) = if let Some(first_addr) = checked_addrs.as_deref().and_then(|a| a.first()) {
+            (first_addr.ip().to_string(), first_addr.port())
+        } else {
+            (ds.host.trim().to_owned(), ds.port.unwrap_or(6379))
+        };
         let username = {
             let trimmed = ds.username.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())

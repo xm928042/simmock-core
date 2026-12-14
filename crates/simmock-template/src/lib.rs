@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod budget;
 pub mod catalog;
+pub mod context;
 pub mod engine;
 pub mod error;
 pub mod functions;
@@ -16,6 +17,10 @@ pub use budget::{
     DEFAULT_TIMEOUT_MS,
 };
 pub use catalog::{builtin_function_catalog, find_builtin_function_doc, BuiltinFunctionDoc};
+pub use context::{
+    build_template_context, extract_client_ip_from_headers, is_form_urlencoded_headers,
+    parse_urlencoded_form, TemplateRequestContext,
+};
 pub use engine::TemplateEngine;
 pub use error::{
     encode_jinja_error, extract_bilingual_error, BilingualError, BILINGUAL_ERR_PREFIX,

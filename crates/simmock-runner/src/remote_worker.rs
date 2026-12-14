@@ -359,9 +359,10 @@ impl GrpcRemoteWorker {
             local_mock_port: None,
             hop_count: 0,
         };
-        self.config
+        let checked_addrs = self
+            .config
             .outbound_policy
-            .check_url(&target, &ctx)
+            .resolve_and_check_url(&target, &ctx)
             .await
             .map_err(|e| self.scrub(BilingualError::from(e)))?;
 
@@ -373,7 +374,10 @@ impl GrpcRemoteWorker {
             .ok_or_else(|| self.scrub(error::invalid_url("Worker URL 缺少有效端口", "worker URL missing port")))?;
 
         let connect_fut = async {
-            let addrs = resolve_socket_addrs(&target, host_str, port).await?;
+            let addrs = match checked_addrs {
+                Some(addrs) => addrs,
+                None => resolve_socket_addrs(&target, host_str, port).await?,
+            };
             let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
                 error::connect_failed(
                     format!("连接远程 Worker `{host_str}:{port}` 失败: {e}"),

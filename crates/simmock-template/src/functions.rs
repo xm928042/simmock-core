@@ -22,7 +22,10 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::budget::RenderBudget;
 use crate::error::{encode_jinja_error, BilingualError};
-use crate::http::{GuardedHttpClient, HttpExecutionError, HttpRequestSpec, HttpResponsePayload};
+use crate::http::{
+    GuardedHttpClient, HttpExecutionError, HttpRequestSpec, HttpResponsePayload,
+    MAX_TEMPLATE_HTTP_TIMEOUT_MS,
+};
 use crate::sandbox::{jinja_to_json, json_to_jinja, DeferredFakerErrorObject, ReadOnlySeq};
 
 const ALPHANUMERIC_CHARSET: &[u8] =
@@ -84,6 +87,7 @@ pub struct TemplateRuntimeState {
     incr_counters: HashMap<String, i64>,
     budget: RenderBudget,
     http_client: Option<GuardedHttpClient>,
+    render_deadline: Option<std::time::Instant>,
 }
 
 impl Default for TemplateRuntimeState {
@@ -102,6 +106,7 @@ impl TemplateRuntimeState {
             incr_counters: HashMap::new(),
             budget,
             http_client: None,
+            render_deadline: None,
         }
     }
 
@@ -114,6 +119,7 @@ impl TemplateRuntimeState {
             incr_counters: HashMap::new(),
             budget,
             http_client: None,
+            render_deadline: None,
         }
     }
 
@@ -144,6 +150,17 @@ impl TemplateRuntimeState {
     /// Updates the active [`RenderBudget`].
     pub fn set_budget(&mut self, budget: RenderBudget) {
         self.budget = budget;
+    }
+
+    /// Returns the active render deadline, if any.
+    #[must_use]
+    pub const fn render_deadline(&self) -> Option<std::time::Instant> {
+        self.render_deadline
+    }
+
+    /// Sets or clears the active render deadline used to bound in-flight `http_*` calls.
+    pub fn set_render_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.render_deadline = deadline;
     }
 
     /// Resets all `incr` sequence counters.
@@ -1289,6 +1306,13 @@ fn extract_http_timeout(func: &str, val: &Value) -> Result<Option<u64>, JinjaErr
             "timeout_ms must be greater than 0",
         ));
     }
+    if ms > MAX_TEMPLATE_HTTP_TIMEOUT_MS as i64 {
+        return Err(invalid_arg(
+            func,
+            format!("timeout_ms 不能超过 {MAX_TEMPLATE_HTTP_TIMEOUT_MS} ms"),
+            format!("timeout_ms must not exceed {MAX_TEMPLATE_HTTP_TIMEOUT_MS} ms"),
+        ));
+    }
     Ok(Some(ms as u64))
 }
 
@@ -1398,19 +1422,45 @@ fn parse_url_and_optional_opts(func: &str, args: &[Value]) -> Result<HttpRequest
     })
 }
 
-fn take_http_client_and_max_bytes(
+fn take_http_client_and_limits(
     state: &Arc<Mutex<TemplateRuntimeState>>,
     func: &str,
-) -> Result<(GuardedHttpClient, usize), JinjaError> {
+) -> Result<(GuardedHttpClient, usize, Option<u64>), JinjaError> {
     let guard = lock_state(state, func)?;
     let max_bytes = guard.budget.max_output_bytes;
+    let remaining_ms = if let Some(deadline) = guard.render_deadline {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(budget_exceeded(
+                format!("模板渲染超时（超过 {} ms 预算）", guard.budget.timeout_ms),
+                format!(
+                    "Template rendering timed out (exceeded {} ms budget)",
+                    guard.budget.timeout_ms
+                ),
+            ));
+        }
+        let rem = deadline.saturating_duration_since(now).as_millis();
+        Some(u64::try_from(rem).unwrap_or(u64::MAX).max(1))
+    } else {
+        None
+    };
     let client = guard.http_client().cloned().ok_or_else(|| {
         encode_jinja_error(
             ErrorKind::InvalidOperation,
             &BilingualError::template_http_disabled(func),
         )
     })?;
-    Ok((client, max_bytes))
+    Ok((client, max_bytes, remaining_ms))
+}
+
+fn clamp_spec_timeout_to_render_budget(spec: &mut HttpRequestSpec, remaining_ms: Option<u64>) {
+    if let Some(rem) = remaining_ms {
+        let capped = match spec.timeout_ms {
+            Some(existing) => existing.min(rem).min(MAX_TEMPLATE_HTTP_TIMEOUT_MS),
+            None => rem.min(MAX_TEMPLATE_HTTP_TIMEOUT_MS),
+        };
+        spec.timeout_ms = Some(capped.max(1));
+    }
 }
 
 fn check_response_body_budget(
@@ -1450,8 +1500,9 @@ fn register_http_functions(
     env.add_function("http_request", move |args: Rest<Value>| -> Result<Value, JinjaError> {
         check_args_defined(&args)?;
         expect_arity("http_request", &args, 1, 1)?;
-        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_request")?;
-        let spec = parse_opts_fields("http_request", &args[0], None, None)?;
+        let (client, max_bytes, remaining_ms) = take_http_client_and_limits(&st, "http_request")?;
+        let mut spec = parse_opts_fields("http_request", &args[0], None, None)?;
+        clamp_spec_timeout_to_render_budget(&mut spec, remaining_ms);
         let resp = client
             .execute_blocking(spec)
             .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
@@ -1463,7 +1514,7 @@ fn register_http_functions(
     env.add_function("http_get", move |args: Rest<Value>| -> Result<Value, JinjaError> {
         check_args_defined(&args)?;
         expect_arity("http_get", &args, 1, 2)?;
-        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_get")?;
+        let (client, max_bytes, remaining_ms) = take_http_client_and_limits(&st, "http_get")?;
         let url = expect_str("http_get", &args[0])?;
         if url.trim().is_empty() {
             return Err(invalid_arg(
@@ -1484,6 +1535,7 @@ fn register_http_functions(
             }
         };
         spec.method = "GET".to_owned();
+        clamp_spec_timeout_to_render_budget(&mut spec, remaining_ms);
         let resp = client
             .execute_blocking(spec)
             .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
@@ -1495,7 +1547,7 @@ fn register_http_functions(
     env.add_function("http_post", move |args: Rest<Value>| -> Result<Value, JinjaError> {
         check_args_defined(&args)?;
         expect_arity("http_post", &args, 1, 3)?;
-        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_post")?;
+        let (client, max_bytes, remaining_ms) = take_http_client_and_limits(&st, "http_post")?;
         let url = expect_str("http_post", &args[0])?;
         if url.trim().is_empty() {
             return Err(invalid_arg(
@@ -1524,6 +1576,7 @@ fn register_http_functions(
         if body_arg.is_some() {
             spec.body = body_arg;
         }
+        clamp_spec_timeout_to_render_budget(&mut spec, remaining_ms);
         let resp = client
             .execute_blocking(spec)
             .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
@@ -1535,8 +1588,9 @@ fn register_http_functions(
     env.add_function("http_require", move |args: Rest<Value>| -> Result<Value, JinjaError> {
         check_args_defined(&args)?;
         expect_arity("http_require", &args, 1, 2)?;
-        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_require")?;
-        let spec = parse_url_and_optional_opts("http_require", &args)?;
+        let (client, max_bytes, remaining_ms) = take_http_client_and_limits(&st, "http_require")?;
+        let mut spec = parse_url_and_optional_opts("http_require", &args)?;
+        clamp_spec_timeout_to_render_budget(&mut spec, remaining_ms);
         let resp = client
             .execute_blocking(spec)
             .map_err(|e| encode_jinja_error(ErrorKind::InvalidOperation, &e))?;
@@ -1556,8 +1610,9 @@ fn register_http_functions(
     env.add_function("http_try", move |args: Rest<Value>| -> Result<Value, JinjaError> {
         check_args_defined(&args)?;
         expect_arity("http_try", &args, 1, 2)?;
-        let (client, max_bytes) = take_http_client_and_max_bytes(&st, "http_try")?;
-        let spec = parse_url_and_optional_opts("http_try", &args)?;
+        let (client, max_bytes, remaining_ms) = take_http_client_and_limits(&st, "http_try")?;
+        let mut spec = parse_url_and_optional_opts("http_try", &args)?;
+        clamp_spec_timeout_to_render_budget(&mut spec, remaining_ms);
         match client.execute_detailed_blocking(spec) {
             Ok(resp) => {
                 check_response_body_budget(&resp, max_bytes)?;

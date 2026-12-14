@@ -12,7 +12,7 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::budget::RenderBudget;
 use crate::error::BilingualError;
-use crate::sandbox::{json_to_jinja, SandboxEvaluator};
+use crate::sandbox::{context_to_jinja, json_to_jinja, SandboxEvaluator};
 
 const JSON_SCHEMA_EXEMPT_KEYS: &[&str] = &[
     "$id",
@@ -53,7 +53,7 @@ impl TemplateScope {
         match context {
             JsonValue::Object(_) => Self {
                 base_is_map: true,
-                base: json_to_jinja(context),
+                base: context_to_jinja(context),
                 top: None,
             },
             JsonValue::Null => Self {
@@ -184,6 +184,12 @@ impl BudgetTracker {
             started_at: Instant::now(),
             used_bytes: 0,
         }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.started_at
+            .checked_add(Duration::from_millis(self.budget.timeout_ms))
+            .unwrap_or_else(Instant::now)
     }
 
     fn check_timeout(&self) -> Result<(), BilingualError> {
@@ -330,7 +336,14 @@ pub fn evaluate_string_with_budget(
 ) -> Result<JsonValue, BilingualError> {
     let tracker = BudgetTracker::new(budget);
     tracker.check_timeout()?;
-    let rendered = evaluator.eval_string_template(template, context)?;
+    let jinja_ctx = crate::sandbox::context_to_jinja(context);
+    let rendered = evaluator.eval_string_template_with_jinja_ctx_budget(
+        template,
+        &jinja_ctx,
+        tracker.deadline(),
+        budget.timeout_ms,
+        budget.max_output_bytes,
+    )?;
     tracker.check_timeout()?;
     measure_json_bytes_within_limit(&rendered, budget.max_output_bytes)?;
     Ok(rendered)
@@ -349,7 +362,14 @@ pub fn evaluate_text_with_budget(
 ) -> Result<String, BilingualError> {
     let tracker = BudgetTracker::new(budget);
     tracker.check_timeout()?;
-    let rendered = evaluator.eval_string_template(template, context)?;
+    let jinja_ctx = crate::sandbox::context_to_jinja(context);
+    let rendered = evaluator.eval_string_template_with_jinja_ctx_budget(
+        template,
+        &jinja_ctx,
+        tracker.deadline(),
+        budget.timeout_ms,
+        budget.max_output_bytes,
+    )?;
     tracker.check_timeout()?;
     let text = match rendered {
         JsonValue::String(s) => s,
@@ -378,7 +398,17 @@ fn eval_node(
         }
         JsonValue::String(s) => {
             let ctx = scope.to_jinja_value();
-            let rendered = evaluator.eval_string_template_with_jinja_ctx(s, &ctx)?;
+            let remaining_bytes = tracker
+                .budget
+                .max_output_bytes
+                .saturating_sub(tracker.used_bytes);
+            let rendered = evaluator.eval_string_template_with_jinja_ctx_budget(
+                s,
+                &ctx,
+                tracker.deadline(),
+                tracker.budget.timeout_ms,
+                remaining_bytes,
+            )?;
             tracker.check_timeout()?;
             tracker.add_bytes(min_json_bytes(&rendered))?;
             Ok(rendered)
@@ -1650,5 +1680,31 @@ mod tests {
             .code,
             "template.invalid_argument"
         );
+    }
+
+    #[test]
+    fn evaluate_text_with_budget_enforces_fuel_and_segment_timeout() {
+        let mut fuel_ev = eval();
+        fuel_ev.env_mut().set_fuel(Some(10));
+        let budget = RenderBudget::default();
+
+        let fuel_exhausted = evaluate_text_with_budget(
+            &fuel_ev,
+            "${x + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12}",
+            &json!({ "x": 1 }),
+            budget,
+        )
+        .expect_err("exhausted minijinja fuel must map to template.budget_exceeded");
+        assert_eq!(fuel_exhausted.code, "template.budget_exceeded");
+
+        let ev = eval();
+        let tiny_timeout = RenderBudget {
+            timeout_ms: 1,
+            ..RenderBudget::default()
+        };
+        let many_segments = "${range(2000) | join(',')}".repeat(100);
+        let seg_err = evaluate_text_with_budget(&ev, &many_segments, &json!({}), tiny_timeout)
+            .expect_err("multi-segment render exceeding timeout or byte budget must fail");
+        assert_eq!(seg_err.code, "template.budget_exceeded");
     }
 }

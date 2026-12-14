@@ -971,4 +971,42 @@ mod tests {
         assert_eq!(scope_err.code, "protocol.env_scope_collision");
         assert!(scope_err.en.contains("local-mock"));
     }
+
+    #[test]
+    fn compute_project_sync_plan_distinguishes_remote_addition_from_local_deletion_with_base_hashes() {
+        let base = base_envelope();
+        let base_hashes: BTreeMap<String, String> = collect_project_snapshots(&base, false, &mut BTreeSet::new())
+            .unwrap()
+            .into_iter()
+            .map(|(k, v)| (k, v.hash))
+            .collect();
+
+        // Remote adds a new API while local stays unchanged -> Pull
+        let mut remote_added = base.clone();
+        remote_added
+            .apis
+            .push(sample_api("POST", "/remote-new", "Remote New"));
+        let remote_plan =
+            compute_project_sync_plan(&base_hashes, &base, &remote_added, false).unwrap();
+        let remote_item = remote_plan
+            .items
+            .iter()
+            .find(|i| i.entity_key == "api:http:POST:/remote-new")
+            .unwrap();
+        assert_eq!(remote_item.status, SyncConflictStatus::RemoteModified);
+        assert_eq!(remote_item.action, SyncAction::Pull);
+
+        // Local deletes an API that existed in base and wasn't modified remotely -> Push
+        let mut local_deleted = base.clone();
+        local_deleted.apis.retain(|a| a.path != "/unchanged");
+        let delete_plan =
+            compute_project_sync_plan(&base_hashes, &local_deleted, &base, false).unwrap();
+        let delete_item = delete_plan
+            .items
+            .iter()
+            .find(|i| i.entity_key == "api:http:GET:/unchanged")
+            .unwrap();
+        assert_eq!(delete_item.status, SyncConflictStatus::LocalModified);
+        assert_eq!(delete_item.action, SyncAction::Push);
+    }
 }

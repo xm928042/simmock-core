@@ -202,7 +202,12 @@ impl WsClient {
             local_mock_port: self.local_mock_port,
             hop_count: 0,
         };
-        match tokio::time::timeout_at(deadline, self.policy.check_url(&policy_url, &ctx)).await {
+        let checked_addrs = match tokio::time::timeout_at(
+            deadline,
+            self.policy.resolve_and_check_url(&policy_url, &ctx),
+        )
+        .await
+        {
             Ok(res) => res.map_err(|blocked| blocked.error)?,
             Err(_) => {
                 return Err(error::timeout(
@@ -210,7 +215,7 @@ impl WsClient {
                     format!("WebSocket outbound policy check timed out after {timeout_ms} ms"),
                 ));
             }
-        }
+        };
 
         let ws_req = build_ws_upgrade_request(ws_url.as_str(), &req.headers, &req.subprotocols)?;
         let outbound_messages = req
@@ -219,23 +224,65 @@ impl WsClient {
             .map(encode_outbound_message)
             .collect::<Result<Vec<_>, _>>()?;
 
-        let (mut ws_stream, response) = match tokio::time::timeout_at(
-            deadline,
-            tokio_tungstenite::connect_async_tls_with_config(
-                ws_req,
-                None,
-                false,
-                Some(Connector::Rustls(Arc::clone(&self.tls_config))),
-            ),
-        )
-        .await
-        {
-            Ok(res) => res.map_err(map_handshake_error)?,
-            Err(_) => {
-                return Err(error::timeout(
-                    format!("WebSocket 握手在 {timeout_ms} ms 后超时"),
-                    format!("WebSocket handshake timed out after {timeout_ms} ms"),
-                ));
+        let (mut ws_stream, response) = if let Some(addrs) = checked_addrs {
+            let tcp_stream = match tokio::time::timeout_at(
+                deadline,
+                tokio::net::TcpStream::connect(&addrs[..]),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    return Err(error::connect_failed(
+                        format!("WebSocket TCP 连接失败: {e}"),
+                        format!("WebSocket TCP connect failed: {e}"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(error::timeout(
+                        format!("WebSocket 握手在 {timeout_ms} ms 后超时"),
+                        format!("WebSocket handshake timed out after {timeout_ms} ms"),
+                    ));
+                }
+            };
+            match tokio::time::timeout_at(
+                deadline,
+                tokio_tungstenite::client_async_tls_with_config(
+                    ws_req,
+                    tcp_stream,
+                    None,
+                    Some(Connector::Rustls(Arc::clone(&self.tls_config))),
+                ),
+            )
+            .await
+            {
+                Ok(res) => res.map_err(map_handshake_error)?,
+                Err(_) => {
+                    return Err(error::timeout(
+                        format!("WebSocket 握手在 {timeout_ms} ms 后超时"),
+                        format!("WebSocket handshake timed out after {timeout_ms} ms"),
+                    ));
+                }
+            }
+        } else {
+            match tokio::time::timeout_at(
+                deadline,
+                tokio_tungstenite::connect_async_tls_with_config(
+                    ws_req,
+                    None,
+                    false,
+                    Some(Connector::Rustls(Arc::clone(&self.tls_config))),
+                ),
+            )
+            .await
+            {
+                Ok(res) => res.map_err(map_handshake_error)?,
+                Err(_) => {
+                    return Err(error::timeout(
+                        format!("WebSocket 握手在 {timeout_ms} ms 后超时"),
+                        format!("WebSocket handshake timed out after {timeout_ms} ms"),
+                    ));
+                }
             }
         };
 

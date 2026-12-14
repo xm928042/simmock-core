@@ -41,7 +41,8 @@ use simmock_protocol::{
     ProtocolKind, SimMockProjectEnvelope, SseEventSpec, WsFrameSpec, WsFrameType, WsRulesSpec,
 };
 use simmock_template::{
-    BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine,
+    build_template_context, extract_client_ip_from_headers, BilingualError, GuardedHttpClient,
+    OutboundCaller, OutboundPolicy, TemplateEngine, TemplateRequestContext,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
@@ -531,13 +532,14 @@ impl MockServerHandle {
                     res = listener.accept() => res,
                 };
 
-                let Ok((stream, _peer_addr)) = accepted else {
+                let Ok((stream, peer_addr)) = accepted else {
                     if *accept_shutdown_rx.borrow() {
                         break;
                     }
                     continue;
                 };
 
+                let peer_ip = peer_addr.ip().to_string();
                 let conn_state = Arc::clone(&accept_state);
                 let mut conn_shutdown_rx = accept_shutdown_rx.clone();
                 let conn_drain_tx = _accept_guard.clone();
@@ -550,9 +552,10 @@ impl MockServerHandle {
                     let service = service_fn(move |req: Request<Incoming>| {
                         let req_state = Arc::clone(&service_state);
                         let req_drain = task_drain_tx.clone();
+                        let req_peer_ip = peer_ip.clone();
                         async move {
                             Ok::<Response<BoxBody>, Infallible>(
-                                handle_request(req_state, req, req_drain).await,
+                                handle_request(req_state, req, req_drain, req_peer_ip).await,
                             )
                         }
                     });
@@ -653,6 +656,7 @@ async fn handle_request(
     state: Arc<MockServerState>,
     req: Request<Incoming>,
     drain_tx: mpsc::Sender<()>,
+    peer_ip: String,
 ) -> Response<BoxBody> {
     let start_instant = Instant::now();
     let snapshot = Arc::clone(&*state.snapshot.read().await);
@@ -662,6 +666,7 @@ async fn handle_request(
     let raw_query = req.uri().query().map(str::to_owned);
     let headers = collect_headers(req.headers());
     let query = parse_query_params(raw_query.as_deref());
+    let client_ip = extract_client_ip_from_headers(&headers, Some(&peer_ip));
 
     // 1. WebSocket Upgrade
     if is_websocket_upgrade(&headers) {
@@ -673,6 +678,7 @@ async fn handle_request(
             raw_path,
             headers,
             query,
+            client_ip,
             start_instant,
             drain_tx,
         )
@@ -688,6 +694,7 @@ async fn handle_request(
             method,
             raw_path,
             headers,
+            client_ip,
             start_instant,
         )
         .await;
@@ -709,6 +716,7 @@ async fn handle_request(
                 effective_path,
                 headers,
                 query,
+                client_ip,
                 matched_route,
                 start_instant,
                 drain_tx,
@@ -730,6 +738,7 @@ async fn handle_request(
             effective_path,
             headers,
             query,
+            client_ip,
             matched_route,
             start_instant,
         )
@@ -747,6 +756,7 @@ async fn handle_request(
         stripped_path,
         headers,
         query,
+        client_ip,
         start_instant,
     )
     .await
@@ -765,6 +775,7 @@ async fn handle_websocket_request(
     raw_path: String,
     headers: BTreeMap<String, String>,
     query: BTreeMap<String, String>,
+    client_ip: Option<String>,
     start_instant: Instant,
     drain_tx: mpsc::Sender<()>,
 ) -> Response<BoxBody> {
@@ -896,16 +907,17 @@ async fn handle_websocket_request(
         resp_headers.insert("sec-websocket-protocol".to_owned(), proto.clone());
     }
 
-    let template_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &route_match.path_params,
-        &headers,
-        None,
-        &snapshot.active_env_vars,
-    );
+    let template_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: route_match.path_params.clone(),
+        metadata: headers.clone(),
+        client_ip,
+        vars: snapshot.active_env_vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     let ws_rules = stub.ws_rules.clone().unwrap_or(WsRulesSpec {
         on_connect: Vec::new(),
         on_message: Vec::new(),
@@ -1309,6 +1321,7 @@ fn select_ws_stub<'a>(
 // 2. gRPC Handler
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_grpc_request(
     state: Arc<MockServerState>,
     snapshot: Arc<CompiledProjectSnapshot>,
@@ -1316,6 +1329,7 @@ async fn handle_grpc_request(
     method: String,
     raw_path: String,
     headers: BTreeMap<String, String>,
+    client_ip: Option<String>,
     start_instant: Instant,
 ) -> Response<BoxBody> {
     let body_bytes = match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
@@ -1509,6 +1523,7 @@ async fn handle_grpc_request(
             &method,
             &raw_path,
             &headers,
+            client_ip.as_deref(),
             &decoded_frames,
             request_body_json.as_ref(),
             &snapshot.active_env_vars,
@@ -1592,6 +1607,7 @@ async fn render_grpc_response_messages(
     method: &str,
     path: &str,
     metadata: &BTreeMap<String, String>,
+    client_ip: Option<&str>,
     decoded_frames: &[Value],
     request_body_json: Option<&Value>,
     vars: &BTreeMap<String, Value>,
@@ -1610,16 +1626,16 @@ async fn render_grpc_response_messages(
     if call_type == GrpcCallType::BidiStreaming && decoded_frames.len() > 1 && !parsed_is_array {
         let mut results = Vec::with_capacity(decoded_frames.len());
         for (idx, frame_val) in decoded_frames.iter().enumerate() {
-            let mut ctx = build_template_context(
-                method,
-                path,
-                metadata,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                metadata,
-                Some(frame_val.clone()),
-                vars,
-            );
+            let mut ctx = build_template_context(&TemplateRequestContext {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                headers: metadata.clone(),
+                metadata: metadata.clone(),
+                body_json: Some(frame_val.clone()),
+                client_ip: client_ip.map(str::to_owned),
+                vars: vars.clone(),
+                ..TemplateRequestContext::default()
+            });
             if let Value::Object(map) = &mut ctx {
                 if let Some(Value::Object(req_obj)) = map.get_mut("request") {
                     req_obj.insert("messages".to_owned(), Value::Array(decoded_frames.to_vec()));
@@ -1643,16 +1659,16 @@ async fn render_grpc_response_messages(
         return Ok(results);
     }
 
-    let mut ctx = build_template_context(
-        method,
-        path,
-        metadata,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        metadata,
-        request_body_json.cloned(),
-        vars,
-    );
+    let mut ctx = build_template_context(&TemplateRequestContext {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        headers: metadata.clone(),
+        metadata: metadata.clone(),
+        body_json: request_body_json.cloned(),
+        client_ip: client_ip.map(str::to_owned),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     if let Value::Object(map) = &mut ctx {
         if let Some(Value::Object(req_obj)) = map.get_mut("request") {
             req_obj.insert("messages".to_owned(), Value::Array(decoded_frames.to_vec()));
@@ -1850,6 +1866,7 @@ async fn handle_sse_request(
     effective_path: String,
     headers: BTreeMap<String, String>,
     query: BTreeMap<String, String>,
+    client_ip: Option<String>,
     route_match: MatchedProtocolRoute,
     start_instant: Instant,
     drain_tx: mpsc::Sender<()>,
@@ -1986,16 +2003,19 @@ async fn handle_sse_request(
     resp_headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
     resp_headers.insert("cache-control".to_owned(), "no-cache".to_owned());
 
-    let template_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &route_match.path_params,
-        &headers,
+    let template_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: route_match.path_params.clone(),
+        metadata: headers.clone(),
         body_json,
-        &snapshot.active_env_vars,
-    );
+        raw_body: Some(request_preview.clone()),
+        client_ip,
+        vars: snapshot.active_env_vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     let faker_locale = non_empty_owned(&snapshot.project.project.faker_locale);
     let outbound_policy = Arc::clone(&state.outbound_policy);
     let port = state.port;
@@ -2133,6 +2153,7 @@ async fn handle_graphql_request(
     effective_path: String,
     headers: BTreeMap<String, String>,
     query: BTreeMap<String, String>,
+    client_ip: Option<String>,
     route_match: MatchedProtocolRoute,
     start_instant: Instant,
 ) -> Response<BoxBody> {
@@ -2234,16 +2255,19 @@ async fn handle_graphql_request(
         let _ = sleep_or_shutdown(Duration::from_millis(delay_ms), &mut shutdown_rx).await;
     }
 
-    let mut ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &route_match.path_params,
-        &headers,
+    let mut ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: route_match.path_params.clone(),
+        metadata: headers.clone(),
         body_json,
-        &snapshot.active_env_vars,
-    );
+        raw_body: Some(request_preview.clone()),
+        client_ip,
+        vars: snapshot.active_env_vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     if let Value::Object(map) = &mut ctx {
         map.insert(
             "graphql".to_owned(),
@@ -2535,6 +2559,7 @@ async fn handle_http_request(
     stripped_path: Option<String>,
     headers: BTreeMap<String, String>,
     query: BTreeMap<String, String>,
+    client_ip: Option<String>,
     start_instant: Instant,
 ) -> Response<BoxBody> {
     let body_bytes = match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
@@ -2601,16 +2626,19 @@ async fn handle_http_request(
             } else {
                 stub.status_code
             };
-            let ctx = build_template_context(
-                &method,
-                &effective_path,
-                &headers,
-                &query,
-                &route_match.path_params,
-                &headers,
+            let ctx = build_template_context(&TemplateRequestContext {
+                method: method.clone(),
+                path: effective_path.clone(),
+                headers: headers.clone(),
+                query: query.clone(),
+                path_params: route_match.path_params.clone(),
+                metadata: headers.clone(),
                 body_json,
-                &snapshot.active_env_vars,
-            );
+                raw_body: Some(request_preview.clone()),
+                client_ip,
+                vars: snapshot.active_env_vars.clone(),
+                ..TemplateRequestContext::default()
+            });
             let faker_locale = non_empty_owned(&snapshot.project.project.faker_locale);
             let mut resp_headers = render_response_headers_async(
                 merge_headers(&snapshot.project.project.global_headers, &stub.response_headers),
@@ -3743,39 +3771,6 @@ fn build_upstream_target_url(
         )
     })?;
     Ok(joined)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_template_context(
-    method: &str,
-    path: &str,
-    headers: &BTreeMap<String, String>,
-    query: &BTreeMap<String, String>,
-    path_params: &BTreeMap<String, String>,
-    metadata: &BTreeMap<String, String>,
-    body: Option<Value>,
-    vars: &BTreeMap<String, Value>,
-) -> Value {
-    let body_val = body.unwrap_or(Value::Null);
-    let req_obj = json!({
-        "method": method,
-        "path": path,
-        "headers": headers,
-        "query": query,
-        "path_params": path_params,
-        "metadata": metadata,
-        "body": body_val,
-    });
-    json!({
-        "request": req_obj,
-        "req": req_obj,
-        "headers": headers,
-        "query": query,
-        "path_params": path_params,
-        "metadata": metadata,
-        "body": body_val,
-        "vars": vars,
-    })
 }
 
 fn extract_string_operator_and_value(spec: &Value) -> (MatchOperator, Option<String>) {

@@ -273,22 +273,57 @@ impl RunnerHttpClient {
         req: RunnerHttpRequest,
         hop_count: u32,
     ) -> Result<RunnerHttpResponse, BilingualError> {
+        let (resp, _truncated) = self
+            .execute_with_hop_internal(req, hop_count, false)
+            .await?;
+        Ok(resp)
+    }
+
+    /// Executes `req` forwarding `hop_count` in [`OutboundContext`], truncating the response body
+    /// at `req.max_response_bytes` instead of failing with `runner.body_too_large` and returning
+    /// `(response, was_truncated)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] if the URL is invalid, blocked by [`OutboundPolicy`],
+    /// times out, or fails network/protocol execution.
+    pub async fn execute_with_hop_truncatable(
+        &self,
+        req: RunnerHttpRequest,
+        hop_count: u32,
+    ) -> Result<(RunnerHttpResponse, bool), BilingualError> {
+        self.execute_with_hop_internal(req, hop_count, true).await
+    }
+
+    async fn execute_with_hop_internal(
+        &self,
+        req: RunnerHttpRequest,
+        hop_count: u32,
+        truncate_on_limit: bool,
+    ) -> Result<(RunnerHttpResponse, bool), BilingualError> {
         let _ = parse_and_validate_http_url(&req.url)?;
         let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_HTTP_TIMEOUT_MS);
         let max_response_bytes = req.max_response_bytes;
         let fut = async move {
             let mut opened = self.open_streaming_response(req, hop_count).await?;
-            let body =
-                read_hyper_response_body(opened.body, max_response_bytes, &mut opened.timings)
-                    .await?;
+            let (body, truncated) = read_hyper_response_body(
+                opened.body,
+                max_response_bytes,
+                truncate_on_limit,
+                &mut opened.timings,
+            )
+            .await?;
             opened.timings.total_ms = opened.start_instant.elapsed().as_secs_f64() * 1000.0;
-            Ok(RunnerHttpResponse {
-                status: opened.status,
-                final_url: opened.final_url,
-                headers: opened.headers,
-                body,
-                timings: opened.timings,
-            })
+            Ok((
+                RunnerHttpResponse {
+                    status: opened.status,
+                    final_url: opened.final_url,
+                    headers: opened.headers,
+                    body,
+                    timings: opened.timings,
+                },
+                truncated,
+            ))
         };
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
@@ -330,15 +365,18 @@ impl RunnerHttpClient {
                 local_mock_port: self.local_mock_port,
                 hop_count,
             };
-            if let Some(raw_proxy) = self.proxy_url.as_deref() {
+            let proxy_addrs = if let Some(raw_proxy) = self.proxy_url.as_deref() {
                 let proxy_parsed = parse_and_validate_http_url(raw_proxy)?;
                 self.policy
-                    .check_url(&proxy_parsed, &ctx)
+                    .resolve_and_check_url(&proxy_parsed, &ctx)
                     .await
-                    .map_err(|blocked| blocked.error)?;
-            }
-            self.policy
-                .check_url(&current_url, &ctx)
+                    .map_err(|blocked| blocked.error)?
+            } else {
+                None
+            };
+            let checked_addrs = self
+                .policy
+                .resolve_and_check_url(&current_url, &ctx)
                 .await
                 .map_err(|blocked| blocked.error)?;
             ensure_http_scheme(&current_url)?;
@@ -347,6 +385,7 @@ impl RunnerHttpClient {
                 let proxy_parsed = parse_and_validate_http_url(raw_proxy)?;
                 self.send_via_proxy(
                     &proxy_parsed,
+                    proxy_addrs,
                     &current_method,
                     &current_url,
                     &current_headers,
@@ -363,7 +402,10 @@ impl RunnerHttpClient {
                 })?;
 
                 let dns_start = Instant::now();
-                let addrs = resolve_socket_addrs(&current_url, host_str, port).await?;
+                let addrs = match checked_addrs {
+                    Some(addrs) => addrs,
+                    None => resolve_socket_addrs(&current_url, host_str, port).await?,
+                };
                 timings.dns_ms += dns_start.elapsed().as_secs_f64() * 1000.0;
 
                 let tcp_start = Instant::now();
@@ -479,9 +521,11 @@ impl RunnerHttpClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_via_proxy(
         &self,
         proxy_url: &Url,
+        checked_proxy_addrs: Option<Vec<SocketAddr>>,
         method: &Method,
         target_url: &Url,
         headers: &BTreeMap<String, String>,
@@ -496,7 +540,10 @@ impl RunnerHttpClient {
         })?;
 
         let dns_start = Instant::now();
-        let addrs = resolve_socket_addrs(proxy_url, proxy_host, proxy_port).await?;
+        let addrs = match checked_proxy_addrs {
+            Some(addrs) => addrs,
+            None => resolve_socket_addrs(proxy_url, proxy_host, proxy_port).await?,
+        };
         timings.dns_ms += dns_start.elapsed().as_secs_f64() * 1000.0;
 
         let tcp_start = Instant::now();
@@ -977,17 +1024,21 @@ fn build_hyper_request(
 async fn read_hyper_response_body(
     mut incoming: hyper::body::Incoming,
     max_response_bytes: usize,
+    truncate_on_limit: bool,
     timings: &mut HttpTimingBreakdown,
-) -> Result<Vec<u8>, BilingualError> {
-    if let Some(exact) = HttpBody::size_hint(&incoming).exact() {
-        if exact > max_response_bytes as u64 {
-            let observed = usize::try_from(exact).unwrap_or(usize::MAX);
-            return Err(error::body_too_large(max_response_bytes, observed));
+) -> Result<(Vec<u8>, bool), BilingualError> {
+    if !truncate_on_limit {
+        if let Some(exact) = HttpBody::size_hint(&incoming).exact() {
+            if exact > max_response_bytes as u64 {
+                let observed = usize::try_from(exact).unwrap_or(usize::MAX);
+                return Err(error::body_too_large(max_response_bytes, observed));
+            }
         }
     }
 
     let download_start = Instant::now();
     let mut body = Vec::new();
+    let mut truncated = false;
     while let Some(frame_res) = incoming.frame().await {
         let frame = frame_res.map_err(|e| {
             error::protocol_error(
@@ -998,6 +1049,12 @@ async fn read_hyper_response_body(
         if let Some(chunk) = frame.data_ref() {
             let observed = body.len().saturating_add(chunk.len());
             if observed > max_response_bytes {
+                if truncate_on_limit {
+                    let remaining = max_response_bytes.saturating_sub(body.len());
+                    body.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
                 return Err(error::body_too_large(max_response_bytes, observed));
             }
             body.extend_from_slice(chunk);
@@ -1005,7 +1062,7 @@ async fn read_hyper_response_body(
     }
     timings.download_ms += download_start.elapsed().as_secs_f64() * 1000.0;
 
-    Ok(body)
+    Ok((body, truncated))
 }
 
 pub(crate) fn collect_headers(map: &HeaderMap) -> BTreeMap<String, String> {
@@ -1762,5 +1819,65 @@ mod tests {
             .lock()
             .unwrap()
             .starts_with("CONNECT 93.184.216.34:443 HTTP/1.1"));
+    }
+
+    struct FlippingDnsResolver {
+        calls: AtomicUsize,
+        first_ip: std::net::IpAddr,
+        second_ip: std::net::IpAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl DnsResolver for FlippingDnsResolver {
+        async fn resolve(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<Vec<std::net::IpAddr>, std::io::Error> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                Ok(vec![self.first_ip])
+            } else {
+                Ok(vec![self.second_ip])
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn server_strict_policy_dials_checked_ip_without_second_dns_lookup_and_truncatable_works() {
+        let (target_addr, accepts) = spawn_one_shot_http_server(|_| async {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789".to_vec()
+        })
+        .await;
+
+        let resolver = Arc::new(FlippingDnsResolver {
+            calls: AtomicUsize::new(0),
+            first_ip: target_addr.ip(),
+            second_ip: "169.254.169.254".parse().unwrap(),
+        });
+        let policy = Arc::new(
+            ServerStrictPolicy::with_resolver(Arc::clone(&resolver) as Arc<dyn DnsResolver>)
+                .with_rules(simmock_template::ServerOutboundRules {
+                    allow_private: true,
+                    allowlist: simmock_template::parse_outbound_rules("127.0.0.1/8").unwrap(),
+                    denylist: vec![],
+                }),
+        );
+        let client = RunnerHttpClient::new(policy, OutboundCaller::MockPassthrough);
+
+        let mut req = RunnerHttpRequest::new(
+            "GET",
+            format!("http://rebind.example.com:{}/payload", target_addr.port()),
+        );
+        req.max_response_bytes = 4;
+
+        let (resp, truncated) = client
+            .execute_with_hop_truncatable(req, 0)
+            .await
+            .expect("truncatable request should return prefix");
+        assert!(truncated);
+        assert_eq!(resp.body, b"0123");
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
     }
 }

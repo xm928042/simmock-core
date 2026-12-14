@@ -88,6 +88,26 @@ impl BilingualError {
         Self::new("template.syntax_error", reason_zh, reason_en)
     }
 
+    /// Creates a `"template.namespace_not_renderable"` error when a `vars` namespace container is rendered directly.
+    #[must_use]
+    pub fn template_namespace_not_renderable(namespace: &str) -> Self {
+        let (zh, en) = match namespace {
+            "vars.global" => (
+                "不能直接渲染变量命名空间 `vars.global`，请指定具体变量名，例如 `${vars.global.变量名}`",
+                "Cannot render variable namespace `vars.global` directly; specify a variable name such as `${vars.global.var_name}`",
+            ),
+            "vars.interface" => (
+                "不能直接渲染变量命名空间 `vars.interface`，请指定具体变量名，例如 `${vars.interface.变量名}`",
+                "Cannot render variable namespace `vars.interface` directly; specify a variable name such as `${vars.interface.var_name}`",
+            ),
+            _ => (
+                "不能直接渲染变量命名空间 `vars`，请指定具体变量名，例如 `${vars.global.变量名}` 或 `${vars.interface.变量名}`",
+                "Cannot render variable namespace `vars` directly; specify a variable name such as `${vars.global.var_name}` or `${vars.interface.var_name}`",
+            ),
+        };
+        Self::new("template.namespace_not_renderable", zh, en)
+    }
+
     /// Creates a `"template.directive_repeat_object_key"` error when `$repeat` is used as an object key.
     #[must_use]
     pub fn template_directive_repeat_object_key() -> Self {
@@ -231,6 +251,10 @@ pub fn extract_bilingual_error(err: &minijinja::Error) -> BilingualError {
                 detail_msg,
             )
         }
+        minijinja::ErrorKind::OutOfFuel => BilingualError::template_budget_exceeded(
+            format!("模板执行燃料耗尽（计算步骤过多）：{detail_msg}"),
+            format!("Template execution out of fuel: {detail_msg}"),
+        ),
         minijinja::ErrorKind::MissingArgument
         | minijinja::ErrorKind::TooManyArguments
         | minijinja::ErrorKind::InvalidOperation

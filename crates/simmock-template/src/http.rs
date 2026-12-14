@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -13,6 +13,24 @@ use crate::outbound::{OutboundBlockedError, OutboundCaller, OutboundContext, Out
 
 /// Default HTTP request timeout in milliseconds when unspecified.
 pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 10_000;
+
+/// Hard upper bound on per-request `timeout_ms` for template `http_*` built-ins (`10 s`).
+pub const MAX_TEMPLATE_HTTP_TIMEOUT_MS: u64 = 10_000;
+
+fn shared_blocking_http_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static BLOCKING_HTTP_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    BLOCKING_HTTP_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("simmock-tpl-http")
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to build shared template HTTP Tokio runtime: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 /// Normalized outbound HTTP request passed from `http_*` built-ins to [`HttpTransport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -120,10 +138,17 @@ impl GuardedHttpClient {
         self
     }
 
-    /// Sets the default request timeout in milliseconds.
+    /// Sets the default request timeout in milliseconds (clamped to `1..=MAX_TEMPLATE_HTTP_TIMEOUT_MS`).
     #[must_use]
     pub const fn with_default_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.default_timeout_ms = timeout_ms;
+        let clamped = if timeout_ms == 0 {
+            1
+        } else if timeout_ms > MAX_TEMPLATE_HTTP_TIMEOUT_MS {
+            MAX_TEMPLATE_HTTP_TIMEOUT_MS
+        } else {
+            timeout_ms
+        };
+        self.default_timeout_ms = clamped;
         self
     }
 
@@ -180,31 +205,30 @@ impl GuardedHttpClient {
         }
 
         let mut effective_spec = spec;
-        if effective_spec.timeout_ms.is_none() {
-            effective_spec.timeout_ms = Some(self.default_timeout_ms);
-        }
-
-        let timeout_ms = effective_spec.timeout_ms.unwrap_or(0);
-        let send_result = if timeout_ms > 0 {
-            match tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
-                self.transport.send(effective_spec),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => {
-                    return Err(HttpExecutionError::Transport(
-                        BilingualError::template_http_failed_bilingual(
-                            0,
-                            format!("HTTP 请求在 {timeout_ms} ms 后超时"),
-                            format!("HTTP request timed out after {timeout_ms} ms"),
-                        ),
-                    ));
-                }
-            }
+        let requested_timeout = effective_spec.timeout_ms.unwrap_or(self.default_timeout_ms);
+        let timeout_ms = if requested_timeout == 0 {
+            self.default_timeout_ms.clamp(1, MAX_TEMPLATE_HTTP_TIMEOUT_MS)
         } else {
-            self.transport.send(effective_spec).await
+            requested_timeout.clamp(1, MAX_TEMPLATE_HTTP_TIMEOUT_MS)
+        };
+        effective_spec.timeout_ms = Some(timeout_ms);
+
+        let send_result = match tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.transport.send(effective_spec),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(HttpExecutionError::Transport(
+                    BilingualError::template_http_failed_bilingual(
+                        0,
+                        format!("HTTP 请求在 {timeout_ms} ms 后超时"),
+                        format!("HTTP request timed out after {timeout_ms} ms"),
+                    ),
+                ));
+            }
         };
 
         let mut response = send_result.map_err(|err| {
@@ -238,8 +262,8 @@ impl GuardedHttpClient {
         self.execute_detailed_blocking(spec).map_err(Into::into)
     }
 
-    /// Executes [`Self::execute_detailed`] synchronously via `std::thread::scope` and a fresh
-    /// `current_thread` Tokio runtime.
+    /// Executes [`Self::execute_detailed`] synchronously via a shared, bounded Tokio runtime
+    /// instead of spawning a new OS thread and runtime per call.
     ///
     /// # Errors
     ///
@@ -248,27 +272,21 @@ impl GuardedHttpClient {
         &self,
         spec: HttpRequestSpec,
     ) -> Result<HttpResponsePayload, HttpExecutionError> {
-        std::thread::scope(|scope| {
-            let handle = scope.spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| {
-                        HttpExecutionError::Transport(BilingualError::template_http_failed(
-                            0,
-                            format!("failed to build Tokio current_thread runtime: {e}"),
-                        ))
-                    })?;
-                rt.block_on(self.execute_detailed(spec))
-            });
-
-            handle.join().unwrap_or_else(|_| {
-                Err(HttpExecutionError::Transport(BilingualError::template_http_failed(
-                    0,
-                    "HTTP execution worker thread panicked",
-                )))
-            })
-        })
+        let rt = shared_blocking_http_runtime().map_err(|msg| {
+            HttpExecutionError::Transport(BilingualError::template_http_failed(0, msg))
+        })?;
+        let client = self.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let res = client.execute_detailed(spec).await;
+            let _ = tx.send(res);
+        });
+        rx.recv().map_err(|_| {
+            HttpExecutionError::Transport(BilingualError::template_http_failed(
+                0,
+                "HTTP execution worker channel closed unexpectedly",
+            ))
+        })?
     }
 }
 

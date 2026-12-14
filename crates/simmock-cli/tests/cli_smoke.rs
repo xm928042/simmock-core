@@ -1395,8 +1395,13 @@ async fn sync_pull_and_sync_push_roundtrip_and_conflict_handling() {
             let body = serde_json::to_string(&current).expect("serialize remote");
             (StatusCode::OK, body)
         } else if call.method == "POST" && call.path_and_query.contains("/sync/push") {
+            let raw: serde_json::Value =
+                serde_json::from_str(&call.body).expect("parse pushed json");
+            assert!(raw.get("base_hashes").is_some(), "push must include base_hashes");
+            assert!(raw.get("plan").is_some(), "push must include plan");
+            let project_val = raw.get("project").cloned().unwrap_or(raw);
             let updated: SimMockProjectEnvelope =
-                serde_json::from_str(&call.body).expect("parse pushed project");
+                serde_json::from_value(project_val).expect("parse pushed project");
             *state_clone.lock().expect("lock remote") = updated;
             (StatusCode::OK, r#"{"status":"ok"}"#.to_owned())
         } else {
@@ -1673,8 +1678,13 @@ async fn sync_push_env_scope_local_ignores_out_of_scope_server_env_conflict() {
             });
             (StatusCode::OK, envelope.to_string())
         } else if call.method == "POST" && call.path_and_query.contains("/sync/push") {
+            let raw: serde_json::Value =
+                serde_json::from_str(&call.body).expect("parse pushed json");
+            assert!(raw.get("base_hashes").is_some(), "push must include base_hashes");
+            assert!(raw.get("plan").is_some(), "push must include plan");
+            let project_val = raw.get("project").cloned().unwrap_or(raw);
             let updated: SimMockProjectEnvelope =
-                serde_json::from_str(&call.body).expect("parse pushed project");
+                serde_json::from_value(project_val).expect("parse pushed project");
             *state_clone.lock().expect("lock remote") = updated;
             (StatusCode::OK, r#"{"status":"ok"}"#.to_owned())
         } else {

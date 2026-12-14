@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use minijinja::value::{Enumerator, Object, ObjectRepr, Value, ValueKind};
 use minijinja::{Environment, Error as JinjaError, ErrorKind, State, UndefinedBehavior};
@@ -18,6 +19,9 @@ use crate::error::{
 };
 use crate::functions::{register_builtin_functions, TemplateRuntimeState};
 use crate::http::GuardedHttpClient;
+
+/// Default `minijinja` fuel limit per evaluated expression to prevent CPU spin.
+pub const DEFAULT_MINIJINJA_FUEL: u64 = 50_000;
 
 const FORBIDDEN_CONTAINER_METHODS: &[&str] = &[
     "pop",
@@ -137,6 +141,84 @@ impl Object for ReadOnlyMap {
                 Ok(Value::from_object(ReadOnlySeq::new(pairs)))
             }
             _ => Err(JinjaError::from(ErrorKind::UnknownMethod)),
+        }
+    }
+}
+
+/// Non-enumerable, non-renderable namespace container for `vars`, `vars.global`, and `vars.interface`.
+#[derive(Debug, Clone)]
+struct NamespaceMap {
+    namespace: &'static str,
+    inner: ReadOnlyMap,
+}
+
+impl NamespaceMap {
+    fn new(namespace: &'static str, inner: ReadOnlyMap) -> Self {
+        Self { namespace, inner }
+    }
+
+    fn from_vars_json(map: &serde_json::Map<String, serde_json::Value>) -> Self {
+        let mut entries = Vec::with_capacity(map.len());
+        let mut index = HashMap::with_capacity(map.len());
+        for (i, (k, v)) in map.iter().enumerate() {
+            index.insert(k.clone(), i);
+            let wrapped = match (k.as_str(), v) {
+                ("global", serde_json::Value::Object(gmap)) => Value::from_object(
+                    NamespaceMap::new("vars.global", ReadOnlyMap::from_json(gmap)),
+                ),
+                ("interface", serde_json::Value::Object(imap)) => Value::from_object(
+                    NamespaceMap::new("vars.interface", ReadOnlyMap::from_json(imap)),
+                ),
+                _ => json_to_jinja(v),
+            };
+            entries.push((k.clone(), wrapped));
+        }
+        Self::new("vars", ReadOnlyMap { entries, index })
+    }
+}
+
+impl Object for NamespaceMap {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.get_value_by_str(key.as_str()?)
+    }
+
+    fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
+        self.inner.get_str(key).cloned()
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::NonEnumerable
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, JinjaError> {
+        if is_forbidden_method(method) {
+            return Err(forbidden_method_error(method));
+        }
+
+        match method {
+            "get" => map_get(args, |key| self.inner.get_str(key).cloned()),
+            "keys" | "values" | "items" => Err(encode_jinja_error(
+                ErrorKind::InvalidOperation,
+                &BilingualError::template_namespace_not_renderable(self.namespace),
+            )),
+            _ => Err(JinjaError::from(ErrorKind::UnknownMethod)),
+        }
+    }
+
+    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let err = BilingualError::template_namespace_not_renderable(self.namespace);
+        match serde_json::to_string(&err) {
+            Ok(json) => write!(f, "{BILINGUAL_ERR_PREFIX}{json}"),
+            Err(_) => write!(f, "{err}"),
         }
     }
 }
@@ -626,6 +708,32 @@ pub fn json_to_jinja(val: &serde_json::Value) -> Value {
     }
 }
 
+/// Converts a root template context [`serde_json::Value`] into a [`minijinja::Value`],
+/// wrapping `vars`, `vars.global`, and `vars.interface` as non-renderable [`NamespaceMap`] containers.
+pub(crate) fn context_to_jinja(val: &serde_json::Value) -> Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut entries = Vec::with_capacity(map.len());
+            let mut index = HashMap::with_capacity(map.len());
+            for (i, (k, v)) in map.iter().enumerate() {
+                index.insert(k.clone(), i);
+                let wrapped = if k == "vars" {
+                    if let serde_json::Value::Object(vars_map) = v {
+                        Value::from_object(NamespaceMap::from_vars_json(vars_map))
+                    } else {
+                        json_to_jinja(v)
+                    }
+                } else {
+                    json_to_jinja(v)
+                };
+                entries.push((k.clone(), wrapped));
+            }
+            Value::from_object(ReadOnlyMap { entries, index })
+        }
+        _ => json_to_jinja(val),
+    }
+}
+
 /// Converts a [`minijinja::Value`] back into a native [`serde_json::Value`].
 ///
 /// # Errors
@@ -635,6 +743,9 @@ pub fn json_to_jinja(val: &serde_json::Value) -> Value {
 pub fn jinja_to_json(val: &Value) -> Result<serde_json::Value, BilingualError> {
     if let Some(deferred) = val.downcast_object_ref::<DeferredFakerErrorObject>() {
         return Err(deferred.error().clone());
+    }
+    if let Some(ns) = val.downcast_object_ref::<NamespaceMap>() {
+        return Err(BilingualError::template_namespace_not_renderable(ns.namespace));
     }
 
     match val.kind() {
@@ -998,6 +1109,7 @@ impl SandboxEvaluator {
     ) -> Environment<'static> {
         let mut env = Environment::empty();
         env.set_undefined_behavior(UndefinedBehavior::Strict);
+        env.set_fuel(Some(DEFAULT_MINIJINJA_FUEL));
         env.set_unknown_method_callback(|_state, value, method, args| {
             let is_container = matches!(
                 value.kind(),
@@ -1155,7 +1267,7 @@ impl SandboxEvaluator {
         expr: &str,
         ctx: &serde_json::Value,
     ) -> Result<serde_json::Value, BilingualError> {
-        let jinja_ctx = json_to_jinja(ctx);
+        let jinja_ctx = context_to_jinja(ctx);
         let val = self.eval_expression_with_jinja_ctx(expr, &jinja_ctx)?;
         jinja_to_json(&val)
     }
@@ -1194,6 +1306,109 @@ impl SandboxEvaluator {
         Ok(serde_json::Value::String(out))
     }
 
+    /// Evaluates a string template under explicit timeout deadline and output byte cap,
+    /// checking budget before and after every interpolation segment and bounding any
+    /// `http_*` built-in calls to the remaining render time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] on syntax/evaluation errors or budget exhaustion.
+    pub fn eval_string_template_with_jinja_ctx_budget(
+        &self,
+        template: &str,
+        ctx: &Value,
+        deadline: Instant,
+        timeout_ms: u64,
+        max_output_bytes: usize,
+    ) -> Result<serde_json::Value, BilingualError> {
+        struct DeadlineGuard {
+            state: Arc<Mutex<TemplateRuntimeState>>,
+            previous: Option<Instant>,
+        }
+        impl Drop for DeadlineGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.set_render_deadline(self.previous);
+                }
+            }
+        }
+
+        let check_deadline = || -> Result<(), BilingualError> {
+            if timeout_ms == 0 || Instant::now() >= deadline {
+                return Err(BilingualError::template_budget_exceeded(
+                    format!("模板渲染超时（超过 {timeout_ms} ms 预算）"),
+                    format!("Template rendering timed out (exceeded {timeout_ms} ms budget)"),
+                ));
+            }
+            Ok(())
+        };
+
+        check_deadline()?;
+        let previous = self
+            .runtime_state
+            .lock()
+            .ok()
+            .and_then(|mut guard| {
+                let prev = guard.render_deadline();
+                guard.set_render_deadline(Some(deadline));
+                prev
+            });
+        let _guard = DeadlineGuard {
+            state: Arc::clone(&self.runtime_state),
+            previous,
+        };
+
+        let segments = scan_template_segments(template)?;
+        if let [TemplateSegment::Expr(expr)] = segments.as_slice() {
+            check_deadline()?;
+            let val = self.eval_expression_with_jinja_ctx(expr, ctx)?;
+            check_deadline()?;
+            return jinja_to_json(&val);
+        }
+
+        let mut out = String::new();
+        for segment in segments {
+            check_deadline()?;
+            match segment {
+                TemplateSegment::Literal(lit) => {
+                    if out.len().saturating_add(lit.len()) > max_output_bytes {
+                        return Err(BilingualError::template_budget_exceeded(
+                            format!(
+                                "模板渲染输出大小超过最大字节预算（{max_output_bytes} 字节）"
+                            ),
+                            format!(
+                                "Template output size exceeds max_output_bytes budget ({max_output_bytes} bytes)"
+                            ),
+                        ));
+                    }
+                    out.push_str(&lit);
+                }
+                TemplateSegment::Expr(expr) => {
+                    let val = self.eval_expression_with_jinja_ctx(&expr, ctx)?;
+                    check_deadline()?;
+                    let json_val = jinja_to_json(&val)?;
+                    let piece = match json_val {
+                        serde_json::Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    if out.len().saturating_add(piece.len()) > max_output_bytes {
+                        return Err(BilingualError::template_budget_exceeded(
+                            format!(
+                                "模板渲染输出大小超过最大字节预算（{max_output_bytes} 字节）"
+                            ),
+                            format!(
+                                "Template output size exceeds max_output_bytes budget ({max_output_bytes} bytes)"
+                            ),
+                        ));
+                    }
+                    out.push_str(&piece);
+                }
+            }
+        }
+        check_deadline()?;
+        Ok(serde_json::Value::String(out))
+    }
+
     /// Evaluates a string template containing `${...}` interpolations and `$${` escapes.
     ///
     /// Pure single-expression strings (`"${expr}"`) preserve native JSON types; mixed strings
@@ -1208,7 +1423,7 @@ impl SandboxEvaluator {
         template: &str,
         ctx: &serde_json::Value,
     ) -> Result<serde_json::Value, BilingualError> {
-        let jinja_ctx = json_to_jinja(ctx);
+        let jinja_ctx = context_to_jinja(ctx);
         self.eval_string_template_with_jinja_ctx(template, &jinja_ctx)
     }
 }
@@ -1653,5 +1868,161 @@ mod tests {
                 .expect_err("mutable method on literal container must fail");
             assert_eq!(err.code, "template.forbidden_method");
         }
+    }
+
+    #[test]
+    fn unicode_chinese_identifiers_render_and_validate_boundaries() {
+        let mut engine = crate::engine::TemplateEngine::new()
+            .with_locale("zh_CN")
+            .with_seed(2026);
+        let ctx = json!({
+            "vars": {
+                "global": {
+                    "阿萨德阿萨德": "全局中文值",
+                    "用户_id1": "u_001",
+                    "非法-名": "bracket_ok"
+                },
+                "interface": {
+                    "接口中文变量": "接口中文值"
+                }
+            }
+        });
+
+        let json_tpl = json!({
+            "g": "${vars.global.阿萨德阿萨德}",
+            "i": "${vars.interface.接口中文变量}",
+            "mixed": "${vars.global.用户_id1}"
+        });
+        assert_eq!(
+            engine.render_json(&json_tpl, &ctx).unwrap(),
+            json!({
+                "g": "全局中文值",
+                "i": "接口中文值",
+                "mixed": "u_001"
+            })
+        );
+
+        assert_eq!(
+            engine
+                .render_text(
+                    "g=${vars.global.阿萨德阿萨德};i=${vars.interface.接口中文变量};m=${vars.global.用户_id1}",
+                    &ctx
+                )
+                .unwrap(),
+            "g=全局中文值;i=接口中文值;m=u_001"
+        );
+
+        let ast_tpl = json!({
+            "$set": {
+                "中文临时": "ok"
+            },
+            "out": "${中文临时}",
+            "items": ["${repeat(2, as='项')}", "${项}"]
+        });
+        assert_eq!(
+            engine.render_json(&ast_tpl, &ctx).unwrap(),
+            json!({
+                "out": "ok",
+                "items": [0, 1]
+            })
+        );
+
+        let undef_err = engine
+            .render_text("${vars.global.不存在变量}", &ctx)
+            .expect_err("undefined Chinese identifier must return undefined_variable");
+        assert_eq!(undef_err.code, "template.undefined_variable");
+
+        let syntax_err = engine
+            .render_text("${vars.global.非法@名}", &ctx)
+            .expect_err("identifier containing `@` must fail syntax check");
+        assert_eq!(syntax_err.code, "template.syntax_error");
+
+        assert_eq!(
+            engine.render_text("${vars.global['非法-名']}", &ctx).unwrap(),
+            "bracket_ok"
+        );
+    }
+
+    #[test]
+    fn vars_namespaces_cannot_be_rendered_directly_but_members_still_resolve() {
+        let mut engine = crate::engine::TemplateEngine::new()
+            .with_locale("zh_CN")
+            .with_seed(2026);
+        let ctx = json!({
+            "vars": {
+                "global": {
+                    "aacs": "123",
+                    "obj_var": { "k": 1 },
+                    "items": "var_named_items"
+                },
+                "interface": {
+                    "iface_v": "iv"
+                },
+                "aacs": "123"
+            }
+        });
+
+        for tpl in [
+            json!({ "ok": "${vars.global}" }),
+            json!({ "ok": "${vars.interface}" }),
+            json!({ "ok": "${vars}" }),
+            json!({ "ok": "${vars['global']}" }),
+            json!({ "$if": "${vars.global}", "$then": 1, "$else": 2 }),
+        ] {
+            let err = engine
+                .render_json(&tpl, &ctx)
+                .expect_err("direct namespace JSON render must fail");
+            assert_eq!(
+                err.code, "template.namespace_not_renderable",
+                "unexpected error for {tpl}: {err:?}"
+            );
+        }
+
+        for expr in [
+            "${vars.global}",
+            "prefix-${vars.global}",
+            "${vars.global | string}",
+            "${vars.global.keys()}",
+            "${vars.global.values()}",
+            "${vars.global.items()}",
+            "${vars.interface}",
+            "${vars}",
+        ] {
+            let err = engine
+                .render_text(expr, &ctx)
+                .expect_err("direct namespace text render must fail");
+            assert_eq!(
+                err.code, "template.namespace_not_renderable",
+                "unexpected error for {expr}: {err:?}"
+            );
+        }
+
+        let forbidden_err = engine
+            .render_text("${vars.global.pop('aacs')}", &ctx)
+            .expect_err("mutable method on NamespaceMap must return forbidden_method");
+        assert_eq!(forbidden_err.code, "template.forbidden_method");
+
+        assert_eq!(engine.render_text("${vars.global.aacs}", &ctx).unwrap(), "123");
+        assert_eq!(engine.render_text("${vars.interface.iface_v}", &ctx).unwrap(), "iv");
+        assert_eq!(
+            engine.render_text("${vars.global.get('aacs', 'fb')}", &ctx).unwrap(),
+            "123"
+        );
+        assert_eq!(
+            engine
+                .render_text("${vars.global.missing | default('fb')}", &ctx)
+                .unwrap(),
+            "fb"
+        );
+        assert_eq!(
+            engine
+                .render_json(&json!({ "obj": "${vars.global.obj_var}" }), &ctx)
+                .unwrap(),
+            json!({ "obj": { "k": 1 } })
+        );
+        assert_eq!(
+            engine.render_text("${vars.global.items}", &ctx).unwrap(),
+            "var_named_items"
+        );
     }
 }

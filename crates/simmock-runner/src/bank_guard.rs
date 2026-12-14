@@ -396,6 +396,62 @@ const SQL_WRITE_KEYWORDS: &[&str] = &[
     "INTO",
 ];
 
+const FORBIDDEN_READ_ONLY_FUNCTIONS: &[&str] = &[
+    "PG_TERMINATE_BACKEND",
+    "PG_CANCEL_BACKEND",
+    "PG_RELOAD_CONF",
+    "PG_ROTATE_LOGFILE",
+    "PG_SLEEP",
+    "PG_SLEEP_FOR",
+    "PG_SLEEP_UNTIL",
+    "PG_READ_FILE",
+    "PG_READ_BINARY_FILE",
+    "PG_LS_DIR",
+    "PG_STAT_FILE",
+    "PG_WRITE_FILE",
+    "LO_IMPORT",
+    "LO_EXPORT",
+    "LO_FROM_BYTEA",
+    "LO_PUT",
+    "LO_UNLINK",
+    "LO_CREATE",
+    "SET_CONFIG",
+    "CURRENT_SETTING",
+    "DBLINK",
+    "DBLINK_EXEC",
+    "DBLINK_CONNECT",
+    "DBLINK_OPEN",
+    "QUERY_TO_XML",
+    "QUERY_TO_XMLSCHEMA",
+    "LOAD_FILE",
+    "SLEEP",
+    "BENCHMARK",
+    "SYS_EXEC",
+    "SYS_EVAL",
+    "READFILE",
+    "WRITEFILE",
+    "LOAD_EXTENSION",
+    "FTS3_TOKENIZER",
+];
+
+const RESTRICTED_SYSTEM_IDENTIFIERS: &[&str] = &[
+    "INFORMATION_SCHEMA",
+    "PG_CATALOG",
+    "PG_STAT_ACTIVITY",
+    "PG_SETTINGS",
+    "PG_ROLES",
+    "PG_SHADOW",
+    "PG_AUTHID",
+    "PG_USER",
+    "PERFORMANCE_SCHEMA",
+    "SQLITE_MASTER",
+    "SQLITE_TEMP_MASTER",
+    "SQLITE_SCHEMA",
+    "SQLITE_TEMP_SCHEMA",
+];
+
+const RESTRICTED_SYSTEM_SCHEMAS_QUALIFIED: &[&str] = &["MYSQL", "SYS"];
+
 const READ_ONLY_REDIS_COMMANDS: &[&str] = &[
     "GET",
     "MGET",
@@ -509,7 +565,7 @@ enum LexError {
 fn analyze_with_profile(sql: &str, profile: LexerProfile) -> ProfileOutcome {
     match tokenize_sql(sql, profile) {
         Ok(tokens) => match extract_single_statement(&tokens) {
-            Ok(stmt_tokens) => ProfileOutcome::Analyzed(classify_statement(stmt_tokens)),
+            Ok(stmt_tokens) => ProfileOutcome::Analyzed(classify_statement(sql, stmt_tokens)),
             Err(err) if err.code == "runner.sql_multi_statement_forbidden" => {
                 ProfileOutcome::MultiStatement(err)
             }
@@ -537,7 +593,7 @@ fn analyze_with_profile(sql: &str, profile: LexerProfile) -> ProfileOutcome {
                     ProfileOutcome::MultiStatement(multi_err)
                 }
                 Ok(stmt_tokens) => {
-                    let analysis = classify_statement(stmt_tokens);
+                    let analysis = classify_statement(sql, stmt_tokens);
                     let partial_write =
                         (analysis.kind == SqlStatementKind::Write).then_some(analysis);
                     ProfileOutcome::UnclosedLiteral { err, partial_write }
@@ -1021,7 +1077,26 @@ fn is_adjacent_qualified_member(stmt_tokens: &[SpannedToken], idx: usize) -> boo
         && dot.end == member.start
 }
 
-fn classify_statement(stmt_tokens: &[SpannedToken]) -> SqlAnalysis {
+fn extract_normalized_ident(sql: &str, spanned: &SpannedToken) -> Option<String> {
+    match &spanned.token {
+        SqlToken::Word(word) => Some(word.clone()),
+        SqlToken::QuotedIdent => {
+            let raw = sql.get(spanned.start..spanned.end)?;
+            let inner = if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                || (raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2)
+                || (raw.starts_with('[') && raw.ends_with(']') && raw.len() >= 2)
+            {
+                &raw[1..raw.len() - 1]
+            } else {
+                raw
+            };
+            Some(inner.trim().to_ascii_uppercase())
+        }
+        _ => None,
+    }
+}
+
+fn classify_statement(sql: &str, stmt_tokens: &[SpannedToken]) -> SqlAnalysis {
     let leading_keyword = match stmt_tokens.first().map(|t| &t.token) {
         Some(SqlToken::Word(word)) => word.clone(),
         _ => String::new(),
@@ -1034,8 +1109,39 @@ fn classify_statement(stmt_tokens: &[SpannedToken]) -> SqlAnalysis {
         };
     }
 
-    // `SHOW` statements (e.g. `SHOW CREATE TABLE`, `SHOW GRANTS`, `SHOW VARIABLES`) never mutate state,
-    // and multi-statement `;` smuggling has already been rejected above.
+    // Scan for side-effect functions and system catalogs across ALL read-only leading keywords
+    // (including `SHOW`, e.g. `SHOW TABLES FROM information_schema`).
+    for (idx, spanned) in stmt_tokens.iter().enumerate() {
+        if let Some(ident) = extract_normalized_ident(sql, spanned) {
+            if matches!(
+                stmt_tokens.get(idx + 1).map(|t| &t.token),
+                Some(SqlToken::LParen)
+            ) && FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&ident.as_str())
+            {
+                return SqlAnalysis {
+                    leading_keyword,
+                    kind: SqlStatementKind::Write,
+                };
+            }
+
+            if RESTRICTED_SYSTEM_IDENTIFIERS.contains(&ident.as_str())
+                || ident.starts_with("PRAGMA_")
+                || (RESTRICTED_SYSTEM_SCHEMAS_QUALIFIED.contains(&ident.as_str())
+                    && matches!(
+                        stmt_tokens.get(idx + 1).map(|t| &t.token),
+                        Some(SqlToken::Dot)
+                    ))
+            {
+                return SqlAnalysis {
+                    leading_keyword,
+                    kind: SqlStatementKind::Write,
+                };
+            }
+        }
+    }
+
+    // `SHOW` statements (e.g. `SHOW CREATE TABLE`, `SHOW GRANTS`, `SHOW VARIABLES`) never mutate state
+    // once system catalogs / functions and `;` smuggling have been ruled out.
     if leading_keyword == "SHOW" {
         return SqlAnalysis {
             leading_keyword,
@@ -1613,5 +1719,32 @@ mod tests {
         let _mysql = sqlx::mysql::MySqlConnectOptions::new();
         let _postgres = sqlx::postgres::PgConnectOptions::new();
         let _redis = redis::Client::open("redis://127.0.0.1:6379/").expect("parse redis url");
+    }
+
+    #[test]
+    fn sql_blocks_side_effect_functions_and_system_catalogs_in_read_only_mode() {
+        let dangerous_cases = [
+            "SELECT pg_terminate_backend(123)",
+            "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_stat_activity",
+            "SELECT lo_import('/etc/passwd')",
+            "SELECT lo_export(1234, '/tmp/out')",
+            "SELECT LOAD_FILE('/etc/passwd')",
+            "SELECT pg_sleep(60)",
+            "SELECT set_config('log_statement', 'all', false)",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT dblink_exec('conn', 'DROP TABLE t')",
+            "SELECT \"pg_terminate_backend\"(1)",
+            "SELECT * FROM information_schema.tables",
+            "SELECT * FROM pg_catalog.pg_tables",
+            "SELECT * FROM sqlite_master",
+            "SELECT * FROM mysql.user",
+            "SHOW TABLES FROM information_schema",
+        ];
+
+        for sql in dangerous_cases {
+            let err = validate_sql_access(sql, false)
+                .expect_err(&format!("must reject dangerous read-only query `{sql}`"));
+            assert_bilingual_code(&err, "runner.write_not_allowed");
+        }
     }
 }

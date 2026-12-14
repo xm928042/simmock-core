@@ -2,7 +2,7 @@
 //! DNS resolver abstraction, and CIDR utilities.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -93,6 +93,18 @@ pub trait OutboundPolicy: Send + Sync {
         url: &url::Url,
         ctx: &OutboundContext,
     ) -> Result<(), OutboundBlockedError>;
+
+    /// Validates whether `url` may be contacted under `ctx`, optionally returning
+    /// the resolved and policy-verified socket addresses so callers can dial them
+    /// directly without a second DNS lookup (eliminating DNS rebinding TOCTOU).
+    async fn resolve_and_check_url(
+        &self,
+        url: &url::Url,
+        ctx: &OutboundContext,
+    ) -> Result<Option<Vec<std::net::SocketAddr>>, OutboundBlockedError> {
+        self.check_url(url, ctx).await?;
+        Ok(None)
+    }
 }
 
 /// Asynchronous DNS resolver abstraction used by [`ServerStrictPolicy`] to guard against DNS rebinding.
@@ -646,6 +658,7 @@ pub struct ServerStrictPolicy {
     allowlist: Vec<OutboundRuleEntry>,
     extra_deny_hosts: Vec<String>,
     denylist: Vec<OutboundRuleEntry>,
+    max_hops: u32,
 }
 
 impl fmt::Debug for ServerStrictPolicy {
@@ -656,6 +669,7 @@ impl fmt::Debug for ServerStrictPolicy {
             .field("allowlist", &self.allowlist)
             .field("extra_deny_hosts", &self.extra_deny_hosts)
             .field("denylist", &self.denylist)
+            .field("max_hops", &self.max_hops)
             .finish_non_exhaustive()
     }
 }
@@ -683,7 +697,15 @@ impl ServerStrictPolicy {
             allowlist: Vec::new(),
             extra_deny_hosts: Vec::new(),
             denylist: Vec::new(),
+            max_hops: DEFAULT_MAX_HOPS,
         }
+    }
+
+    /// Configures the maximum `X-SimMock-Hop` limit for [`OutboundCaller::MockPassthrough`].
+    #[must_use]
+    pub const fn with_max_hops(mut self, max_hops: u32) -> Self {
+        self.max_hops = max_hops;
+        self
     }
 
     /// Configures whether internal/restricted targets may be accessed via `allowlist`.
@@ -753,15 +775,47 @@ impl ServerStrictPolicy {
         }
         self.allow_private && self.allowlist.iter().any(|rule| rule.matches_ip(ip, port))
     }
-}
 
-#[async_trait::async_trait]
-impl OutboundPolicy for ServerStrictPolicy {
-    async fn check_url(
+    fn check_passthrough_ctx(
         &self,
         url: &url::Url,
-        _ctx: &OutboundContext,
+        ctx: &OutboundContext,
     ) -> Result<(), OutboundBlockedError> {
+        if ctx.caller != Some(OutboundCaller::MockPassthrough) {
+            return Ok(());
+        }
+        if ctx.hop_count >= self.max_hops {
+            return Err(self_loop_blocked(
+                url,
+                format!(
+                    "Mock 透传代理跳数 ({}) 已达到上限 ({})，已阻断递归环路",
+                    ctx.hop_count, self.max_hops
+                ),
+                format!(
+                    "Mock passthrough hop count ({}) reached max_hops ({}); recursive loop blocked",
+                    ctx.hop_count, self.max_hops
+                ),
+            ));
+        }
+        if let Some(local_port) = ctx.local_mock_port {
+            if is_loopback_host(url) && url.port_or_known_default() == Some(local_port) {
+                return Err(self_loop_blocked(
+                    url,
+                    format!("禁止 Mock 透传代理请求自身监听端口 {local_port}"),
+                    format!("Mock passthrough proxy cannot target its own listening port {local_port}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_and_resolve(
+        &self,
+        url: &url::Url,
+        ctx: &OutboundContext,
+    ) -> Result<Vec<SocketAddr>, OutboundBlockedError> {
+        self.check_passthrough_ctx(url, ctx)?;
+
         if !matches!(url.scheme(), "http" | "https") {
             return Err(ssrf_blocked(
                 url,
@@ -787,6 +841,16 @@ impl OutboundPolicy for ServerStrictPolicy {
         match host {
             Host::Ipv4(v4) => {
                 let ip = IpAddr::V4(v4);
+                if ctx.caller == Some(OutboundCaller::MockPassthrough)
+                    && ctx.local_mock_port == Some(port)
+                    && (v4.is_loopback() || v4.is_unspecified())
+                {
+                    return Err(self_loop_blocked(
+                        url,
+                        format!("禁止 Mock 透传代理请求自身监听端口 {port}"),
+                        format!("Mock passthrough proxy cannot target its own listening port {port}"),
+                    ));
+                }
                 if self.is_ip_denied(ip, port) {
                     return Err(ssrf_blocked(
                         url,
@@ -803,10 +867,25 @@ impl OutboundPolicy for ServerStrictPolicy {
                         format!("Server outbound policy blocks restricted IP address `{ip}`"),
                     ));
                 }
-                Ok(())
+                Ok(vec![SocketAddr::new(ip, port)])
             }
             Host::Ipv6(v6) => {
                 let ip = IpAddr::V6(v6);
+                if ctx.caller == Some(OutboundCaller::MockPassthrough)
+                    && ctx.local_mock_port == Some(port)
+                    && (v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6
+                            .to_ipv4_mapped()
+                            .or_else(|| v6.to_ipv4())
+                            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()))
+                {
+                    return Err(self_loop_blocked(
+                        url,
+                        format!("禁止 Mock 透传代理请求自身监听端口 {port}"),
+                        format!("Mock passthrough proxy cannot target its own listening port {port}"),
+                    ));
+                }
                 if self.is_ip_denied(ip, port) {
                     return Err(ssrf_blocked(
                         url,
@@ -823,7 +902,7 @@ impl OutboundPolicy for ServerStrictPolicy {
                         format!("Server outbound policy blocks restricted IPv6 address `{ip}`"),
                     ));
                 }
-                Ok(())
+                Ok(vec![SocketAddr::new(ip, port)])
             }
             Host::Domain(domain) => {
                 let normalized = normalize_domain(domain);
@@ -892,7 +971,20 @@ impl OutboundPolicy for ServerStrictPolicy {
                         .iter()
                         .any(|rule| rule.matches_domain(&normalized, port));
 
+                let mut checked_addrs = Vec::with_capacity(resolved.len());
                 for ip in resolved {
+                    if ctx.caller == Some(OutboundCaller::MockPassthrough)
+                        && ctx.local_mock_port == Some(port)
+                        && is_loopback_ip(ip)
+                    {
+                        return Err(self_loop_blocked(
+                            url,
+                            format!("禁止 Mock 透传代理请求自身监听端口 {port}"),
+                            format!(
+                                "Mock passthrough proxy cannot target its own listening port {port}"
+                            ),
+                        ));
+                    }
                     if self.is_ip_denied(ip, port) {
                         return Err(ssrf_blocked(
                             url,
@@ -929,10 +1021,46 @@ impl OutboundPolicy for ServerStrictPolicy {
                             format!("Server outbound policy blocks protected host `{normalized}`"),
                         ));
                     }
+                    checked_addrs.push(SocketAddr::new(ip, port));
                 }
-                Ok(())
+                Ok(checked_addrs)
             }
         }
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboundPolicy for ServerStrictPolicy {
+    async fn check_url(
+        &self,
+        url: &url::Url,
+        ctx: &OutboundContext,
+    ) -> Result<(), OutboundBlockedError> {
+        let _ = self.validate_and_resolve(url, ctx).await?;
+        Ok(())
+    }
+
+    async fn resolve_and_check_url(
+        &self,
+        url: &url::Url,
+        ctx: &OutboundContext,
+    ) -> Result<Option<Vec<SocketAddr>>, OutboundBlockedError> {
+        let addrs = self.validate_and_resolve(url, ctx).await?;
+        Ok(Some(addrs))
     }
 }
 
@@ -1622,5 +1750,65 @@ mod tests {
             .await
             .expect_err("mixed DNS with unallowlisted private IP must fail closed");
         assert_eq!(err.reason, "ssrf_dns_rebinding");
+    }
+
+    #[tokio::test]
+    async fn server_strict_policy_blocks_mock_passthrough_hops_and_self_loop_and_resolves_once() {
+        let policy = ServerStrictPolicy::with_resolver(MockDnsResolver::ok(vec![
+            "93.184.216.34".parse().unwrap(),
+        ]));
+        let public_url = url::Url::parse("https://api.example.com/v1/items").unwrap();
+
+        let resolved = policy
+            .resolve_and_check_url(
+                &public_url,
+                &OutboundContext {
+                    caller: Some(OutboundCaller::MockPassthrough),
+                    local_mock_port: Some(8000),
+                    hop_count: 4,
+                },
+            )
+            .await
+            .expect("hop 4 below default max_hops=5 should pass")
+            .expect("ServerStrictPolicy should return resolved socket addrs");
+        assert_eq!(
+            resolved,
+            vec![SocketAddr::new("93.184.216.34".parse().unwrap(), 443)]
+        );
+
+        let err = policy
+            .resolve_and_check_url(
+                &public_url,
+                &OutboundContext {
+                    caller: Some(OutboundCaller::MockPassthrough),
+                    local_mock_port: Some(8000),
+                    hop_count: 5,
+                },
+            )
+            .await
+            .expect_err("hop >= max_hops must be blocked");
+        assert_eq!(err.error.code, "outbound.self_loop");
+
+        // Self-loop to local_mock_port on loopback must be blocked even when allow_private=true
+        let local_allowed_policy = ServerStrictPolicy::with_resolver(MockDnsResolver::ok(vec![
+            "127.0.0.1".parse().unwrap(),
+        ]))
+        .with_rules(ServerOutboundRules {
+            allow_private: true,
+            allowlist: parse_outbound_rules("127.0.0.1/8,self-mock.local:8000").unwrap(),
+            denylist: vec![],
+        });
+        let loop_err = local_allowed_policy
+            .resolve_and_check_url(
+                &url::Url::parse("http://self-mock.local:8000/mock/demo").unwrap(),
+                &OutboundContext {
+                    caller: Some(OutboundCaller::MockPassthrough),
+                    local_mock_port: Some(8000),
+                    hop_count: 0,
+                },
+            )
+            .await
+            .expect_err("self-loop on resolved loopback IP + local_mock_port must be blocked");
+        assert_eq!(loop_err.error.code, "outbound.self_loop");
     }
 }

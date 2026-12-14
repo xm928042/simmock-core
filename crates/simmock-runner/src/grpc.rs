@@ -596,8 +596,9 @@ impl GrpcClient {
             hop_count: 0,
         };
         let fut = async {
-            self.policy
-                .check_url(&target_url, &ctx)
+            let checked_addrs = self
+                .policy
+                .resolve_and_check_url(&target_url, &ctx)
                 .await
                 .map_err(|blocked| blocked.error)?;
 
@@ -620,7 +621,10 @@ impl GrpcClient {
                 error::invalid_url("目标 URL 缺少有效端口", "target URL is missing a valid port")
             })?;
 
-            let addrs = resolve_socket_addrs(&target_url, host_str, port).await?;
+            let addrs = match checked_addrs {
+                Some(addrs) => addrs,
+                None => resolve_socket_addrs(&target_url, host_str, port).await?,
+            };
             let tcp_stream = TcpStream::connect(&addrs[..]).await.map_err(|e| {
                 error::connect_failed(
                     format!("TCP 连接 `{host_str}:{port}` 失败: {e}"),
