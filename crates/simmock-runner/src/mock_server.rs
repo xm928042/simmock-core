@@ -975,7 +975,11 @@ async fn handle_websocket_request(
                 let period = Duration::from_millis(spec.interval_ms);
                 let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                (ticker, spec.payload.clone())
+                let frame_spec = WsFrameSpec {
+                    frame_type: spec.frame_type,
+                    payload: spec.payload.clone(),
+                };
+                (ticker, frame_spec)
             });
 
         loop {
@@ -1001,17 +1005,16 @@ async fn handle_websocket_request(
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    if let Some((_, payload_tpl)) = interval_state.as_ref() {
-                        let rendered = render_text_async(
-                            payload_tpl.clone(),
-                            template_ctx.clone(),
-                            faker_locale.clone(),
-                            Arc::clone(&outbound_policy),
+                    if let Some((_, frame_spec)) = interval_state.as_ref() {
+                        let msg = render_ws_frame(
+                            frame_spec,
+                            &template_ctx,
+                            faker_locale.as_deref(),
+                            &outbound_policy,
                             port,
                         )
-                        .await
-                        .unwrap_or_else(|_| payload_tpl.clone());
-                        if ws.send(Message::Text(rendered.into())).await.is_err() {
+                        .await;
+                        if ws.send(msg).await.is_err() {
                             break;
                         }
                     }
@@ -2194,23 +2197,13 @@ async fn handle_graphql_request(
     let request_preview = String::from_utf8_lossy(&body_bytes).into_owned();
     let body_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
 
-    let gql_req = GraphQlRequest {
-        method: method.clone(),
-        path: effective_path.clone(),
-        headers: headers.clone(),
-        operation_name: body_json
-            .as_ref()
-            .and_then(|b| b.get("operationName").or_else(|| b.get("operation_name")))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        query: body_json
-            .as_ref()
-            .and_then(|b| b.get("query"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        variables: body_json.as_ref().and_then(|b| b.get("variables")).cloned(),
-        body: body_json.clone(),
-    };
+    let gql_req = GraphQlRequest::from_http_parts(
+        method.clone(),
+        effective_path.clone(),
+        headers.clone(),
+        &query,
+        body_json.clone(),
+    );
 
     let api = &snapshot.project.apis[route_match.api_index];
     let Some((stub, resolved_operation_name)) = select_graphql_stub(
@@ -4608,6 +4601,7 @@ service Greeter {
             interval_push: Some(WsIntervalPushSpec {
                 enabled: true,
                 interval_ms: 35,
+                frame_type: WsFrameType::Text,
                 payload: r#"{"tick":true}"#.to_owned(),
             }),
         });
@@ -5009,6 +5003,7 @@ service Greeter {
             interval_push: Some(WsIntervalPushSpec {
                 enabled: true,
                 interval_ms: 20,
+                frame_type: WsFrameType::Text,
                 payload: r#"{"hb":true}"#.to_owned(),
             }),
         });
@@ -5041,6 +5036,48 @@ service Greeter {
             shutdown_start.elapsed() < Duration::from_secs(1),
             "shutdown should drain active WS interval_push promptly"
         );
+    }
+
+    #[tokio::test]
+    async fn websocket_interval_push_supports_binary_frames() {
+        let mut ws_stub = base_stub("binary-heartbeat", 101, "");
+        ws_stub.ws_rules = Some(WsRulesSpec {
+            on_connect: Vec::new(),
+            on_message: Vec::new(),
+            interval_push: Some(WsIntervalPushSpec {
+                enabled: true,
+                interval_ms: 20,
+                frame_type: WsFrameType::Binary,
+                payload: "base64:AQID".to_owned(),
+            }),
+        });
+        let ws_api = base_api(ProtocolKind::Websocket, "GET", "/ws/bin-hb", vec![ws_stub]);
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let handle = MockServerHandle::start(MockServerConfig::new(
+            base_project(vec![ws_api]),
+            policy,
+        ))
+        .await
+        .expect("start server");
+        let port = handle.port();
+
+        let (mut ws_stream, resp) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws/bin-hb"))
+                .await
+                .expect("connect raw ws");
+        assert_eq!(resp.status().as_u16(), 101);
+
+        let first = tokio::time::timeout(Duration::from_millis(500), ws_stream.next())
+            .await
+            .expect("receive binary heartbeat within 500ms")
+            .expect("stream item")
+            .expect("ws frame");
+        match first {
+            Message::Binary(bytes) => assert_eq!(bytes.as_ref(), &[1, 2, 3]),
+            other => panic!("expected binary heartbeat frame, got {other:?}"),
+        }
+
+        handle.shutdown().await;
     }
 
     #[tokio::test]
@@ -5505,6 +5542,50 @@ service Greeter {
             .await
             .expect("GraphQL MatchMode::Any via $.query");
         assert_eq!(any_doc_res.data, Some(json!({"stub": "any-doc"})));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn graphql_get_query_params_match_and_render_variables() {
+        let mut gql_stub = base_stub(
+            "get-user-via-query",
+            200,
+            r#"{"data":{"user":{"id":"${graphql.variables.id}","op":"${graphql.operationName}"}}}"#,
+        );
+        gql_stub
+            .match_body
+            .insert("operationName".to_owned(), json!("GetUser"));
+        gql_stub
+            .match_body
+            .insert("jsonpath:$.variables.id".to_owned(), json!("99"));
+        let gql_api = base_api(ProtocolKind::Graphql, "GET", "/graphql", vec![gql_stub]);
+
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let handle = MockServerHandle::start(MockServerConfig::new(
+            base_project(vec![gql_api]),
+            policy.clone(),
+        ))
+        .await
+        .expect("start server");
+        let port = handle.port();
+
+        let http_client =
+            RunnerHttpClient::new(policy, OutboundCaller::RunnerStep).with_local_mock_port(port);
+        let res = http_client
+            .execute(RunnerHttpRequest::new(
+                "GET",
+                format!(
+                    "http://127.0.0.1:{port}/graphql?operationName=GetUser&query=query%20GetUser(%24id%3AID!)%7Buser(id%3A%24id)%7Bid%7D%7D&variables=%7B%22id%22%3A%2299%22%7D"
+                ),
+            ))
+            .await
+            .expect("GraphQL GET should succeed");
+        assert_eq!(res.status, 200);
+        assert_eq!(
+            res.json(),
+            Some(json!({"data":{"user":{"id":"99","op":"GetUser"}}})),
+        );
 
         handle.shutdown().await;
     }

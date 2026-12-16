@@ -504,6 +504,7 @@ async fn single_port_five_protocols_bidirectional_e2e_and_telemetry() {
         interval_push: Some(WsIntervalPushSpec {
             enabled: true,
             interval_ms: 150,
+            frame_type: WsFrameType::Text,
             payload: "tick:${vars.GREETING}".to_owned(),
         }),
     });

@@ -1648,6 +1648,14 @@
           "description": "Whether periodic push frames are enabled.",
           "type": "boolean"
         },
+        "frame_type": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/WsFrameType"
+            }
+          ],
+          "description": "Frame encoding type (`\"text\"` or `\"binary\"`). Defaults to `\"text\"`."
+        },
         "interval_ms": {
           "default": 0,
           "description": "Push interval in milliseconds.",

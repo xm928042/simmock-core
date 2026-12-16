@@ -246,6 +246,7 @@ pub fn render_typescript_contracts() -> String {
         &[
             ("enabled", "boolean", false),
             ("interval_ms", "number", false),
+            ("frame_type", "WsFrameType", true),
             ("payload", "string", false),
         ],
     );

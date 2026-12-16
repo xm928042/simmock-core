@@ -183,6 +183,90 @@ impl GraphQlRequest {
                     .filter(|v| !v.is_null())
             })
     }
+
+    /// Builds a [`GraphQlRequest`] from HTTP request components, falling back to URL query
+    /// parameters (`query`, `operationName`/`operation_name`, JSON-encoded `variables`) when the
+    /// JSON body omits them (such as GraphQL over `GET`).
+    #[must_use]
+    pub fn from_http_parts(
+        method: String,
+        path: String,
+        headers: BTreeMap<String, String>,
+        query_params: &BTreeMap<String, String>,
+        body_json: Option<Value>,
+    ) -> Self {
+        let operation_name = body_json
+            .as_ref()
+            .and_then(|b| b.get("operationName").or_else(|| b.get("operation_name")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                query_params
+                    .get("operationName")
+                    .or_else(|| query_params.get("operation_name"))
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+
+        let query = body_json
+            .as_ref()
+            .and_then(|b| b.get("query"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                query_params
+                    .get("query")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            });
+
+        let variables = body_json
+            .as_ref()
+            .and_then(|b| b.get("variables"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or_else(|| {
+                query_params
+                    .get("variables")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .filter(|v| !v.is_null())
+            });
+
+        let body = body_json.or_else(|| {
+            if query.is_none() && operation_name.is_none() && variables.is_none() {
+                return None;
+            }
+            let mut map = serde_json::Map::new();
+            if let Some(ref q) = query {
+                map.insert("query".to_owned(), Value::String(q.clone()));
+            }
+            if let Some(ref op) = operation_name {
+                map.insert("operationName".to_owned(), Value::String(op.clone()));
+            }
+            if let Some(ref vars) = variables {
+                map.insert("variables".to_owned(), vars.clone());
+            }
+            Some(Value::Object(map))
+        });
+
+        Self {
+            method,
+            path,
+            headers,
+            operation_name,
+            query,
+            variables,
+            body,
+        }
+    }
 }
 
 fn skip_graphql_ws_and_comments(mut s: &str) -> &str {
@@ -1482,5 +1566,61 @@ mod tests {
             ..GrpcStubRule::default()
         };
         assert!(match_grpc(&grpc_req, &grpc_rule).matched);
+    }
+
+    #[test]
+    fn graphql_request_from_http_parts_supports_get_query_params_and_post_priority() {
+        let mut get_query = BTreeMap::new();
+        get_query.insert(
+            "query".to_owned(),
+            "query GetOrder($id: ID!) { order(id: $id) { id } }".to_owned(),
+        );
+        get_query.insert("operationName".to_owned(), "GetOrder".to_owned());
+        get_query.insert("variables".to_owned(), r#"{"id":"ord-77"}"#.to_owned());
+
+        let get_req = GraphQlRequest::from_http_parts(
+            "GET".to_owned(),
+            "/graphql".to_owned(),
+            BTreeMap::new(),
+            &get_query,
+            None,
+        );
+        assert_eq!(get_req.operation_name.as_deref(), Some("GetOrder"));
+        assert_eq!(
+            get_req.query.as_deref(),
+            Some("query GetOrder($id: ID!) { order(id: $id) { id } }")
+        );
+        assert_eq!(get_req.variables, Some(json!({"id": "ord-77"})));
+        assert_eq!(
+            get_req.body.as_ref().and_then(|b| b.get("operationName")),
+            Some(&json!("GetOrder"))
+        );
+
+        let rule = GraphQlStubRule {
+            path: "/graphql".to_owned(),
+            operation_name: Some("GetOrder".to_owned()),
+            variable_predicates: vec![PredicateRule {
+                target: "id".to_owned(),
+                operator: MatchOperator::EqualTo,
+                expected: Some(json!("ord-77")),
+            }],
+            ..GraphQlStubRule::default()
+        };
+        assert!(match_graphql(&get_req, &rule).matched);
+
+        // Body fields take precedence when both POST JSON body and query params exist.
+        let post_req = GraphQlRequest::from_http_parts(
+            "POST".to_owned(),
+            "/graphql".to_owned(),
+            BTreeMap::new(),
+            &get_query,
+            Some(json!({
+                "operationName": "FromBody",
+                "query": "query FromBody { ok }",
+                "variables": { "id": "body-1" }
+            })),
+        );
+        assert_eq!(post_req.operation_name.as_deref(), Some("FromBody"));
+        assert_eq!(post_req.variables, Some(json!({"id": "body-1"})));
     }
 }

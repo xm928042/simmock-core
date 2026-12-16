@@ -3,7 +3,7 @@ use simmock_protocol::{
     render_typescript_contracts, validate_load_report, validate_project_json_secrets,
     validate_project_secrets, BankVariableScope, BankVariableSpec, DataSourceSpec, DataSourceType,
     EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadReportEnvelope, ScenarioStepKind,
-    ScenarioStepSpec, SimMockProjectEnvelope,
+    ScenarioStepSpec, SimMockProjectEnvelope, WsFrameType, WsIntervalPushSpec,
 };
 
 const FULL_PROJECT_JSON: &str = r#"{
@@ -995,4 +995,22 @@ fn roundtrip_load_report_with_populated_sla_and_timeseries() {
     let actual_value: serde_json::Value =
         serde_json::to_value(&report).expect("convert populated report to json value");
     assert_eq!(actual_value, expected_value);
+}
+
+#[test]
+fn ws_interval_push_frame_type_defaults_to_text_and_supports_binary() {
+    let legacy_json = r#"{"enabled":true,"interval_ms":500,"payload":"tick"}"#;
+    let legacy: WsIntervalPushSpec =
+        serde_json::from_str(legacy_json).expect("deserialize legacy interval_push");
+    assert_eq!(legacy.frame_type, WsFrameType::Text);
+    assert_eq!(legacy.payload, "tick");
+
+    let binary_json = r#"{"enabled":true,"interval_ms":500,"frame_type":"binary","payload":"base64:AQID"}"#;
+    let binary: WsIntervalPushSpec =
+        serde_json::from_str(binary_json).expect("deserialize binary interval_push");
+    assert_eq!(binary.frame_type, WsFrameType::Binary);
+    let roundtrip = serde_json::to_string(&binary).expect("serialize binary interval_push");
+    let decoded: WsIntervalPushSpec =
+        serde_json::from_str(&roundtrip).expect("roundtrip binary interval_push");
+    assert_eq!(decoded, binary);
 }

@@ -186,6 +186,7 @@ export interface WsOnMessageRule {
 export interface WsIntervalPushSpec {
   enabled: boolean;
   interval_ms: number;
+  frame_type?: WsFrameType;
   payload: string;
 }
 

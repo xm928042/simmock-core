@@ -312,13 +312,22 @@ pub struct SseEventSpec {
 }
 
 /// Wire frame encoding for WebSocket mock rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WsFrameType {
     /// UTF-8 text WebSocket frame.
+    #[default]
     Text,
     /// Binary WebSocket frame.
     Binary,
+}
+
+impl WsFrameType {
+    /// Returns `true` when the frame type is [`WsFrameType::Text`].
+    #[must_use]
+    pub const fn is_text(&self) -> bool {
+        matches!(self, Self::Text)
+    }
 }
 
 /// Outbound WebSocket frame template.
@@ -354,6 +363,9 @@ pub struct WsIntervalPushSpec {
     /// Push interval in milliseconds.
     #[serde(default)]
     pub interval_ms: u64,
+    /// Frame encoding type (`"text"` or `"binary"`). Defaults to `"text"`.
+    #[serde(default, skip_serializing_if = "WsFrameType::is_text")]
+    pub frame_type: WsFrameType,
     /// Templated payload emitted each interval.
     #[serde(default)]
     pub payload: String,
