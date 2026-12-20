@@ -5,6 +5,7 @@ pub mod har;
 pub mod openapi;
 pub mod postman;
 pub mod proto;
+pub mod websocat;
 
 use serde_json::Value;
 use simmock_template::BilingualError;
@@ -19,6 +20,7 @@ pub use postman::{
     export_postman_collection, import_postman_collection, import_postman_environment,
 };
 pub use proto::{export_proto, import_proto};
+pub use websocat::{import_websocat, parse_websocat, ParsedWebsocatCommand};
 
 /// Detects the source format of a raw import payload.
 ///
@@ -40,6 +42,10 @@ pub fn detect_import_format(raw: &str) -> Result<ImportFormat, BilingualError> {
 
     if starts_with_curl_command(trimmed) {
         return Ok(ImportFormat::Curl);
+    }
+
+    if starts_with_websocat_command(trimmed) {
+        return Ok(ImportFormat::Websocat);
     }
 
     if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
@@ -96,12 +102,36 @@ pub fn import_auto(raw: &str, options: &ImportOptions) -> Result<ImportReport, B
         ImportFormat::Curl => import_curl(raw, options),
         ImportFormat::Har => import_har(raw, options),
         ImportFormat::Proto => import_proto(raw, options),
+        ImportFormat::Websocat => import_websocat(raw, options),
     }
 }
 
+fn first_command_name(trimmed: &str) -> &str {
+    for line in trimmed.lines() {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let raw_tok = line.split_whitespace().next().unwrap_or("");
+        let no_cont = raw_tok.trim_end_matches('\\');
+        let unquoted = no_cont
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| no_cont.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(no_cont);
+        return unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted);
+    }
+    ""
+}
+
 fn starts_with_curl_command(trimmed: &str) -> bool {
-    let first_token = trimmed.split_whitespace().next().unwrap_or("");
-    first_token.eq_ignore_ascii_case("curl") || first_token.eq_ignore_ascii_case("curl.exe")
+    let name = first_command_name(trimmed);
+    name.eq_ignore_ascii_case("curl") || name.eq_ignore_ascii_case("curl.exe")
+}
+
+fn starts_with_websocat_command(trimmed: &str) -> bool {
+    let name = first_command_name(trimmed);
+    name.eq_ignore_ascii_case("websocat") || name.eq_ignore_ascii_case("websocat.exe")
 }
 
 fn contains_proto_keyword(text: &str, keyword: &str, allow_equals_after: bool) -> bool {
@@ -137,8 +167,8 @@ fn looks_like_proto(trimmed: &str) -> bool {
 fn unknown_import_format_error() -> BilingualError {
     BilingualError::new(
         "protocol.unknown_import_format",
-        "无法识别导入内容格式，支持的格式包括：SimMock 原生 JSON、Postman Collection、OpenAPI/Swagger、cURL、HAR 与 `.proto`",
-        "Unable to detect import format; supported formats are SimMock native JSON, Postman Collection, OpenAPI/Swagger, cURL, HAR, and `.proto`",
+        "无法识别导入内容格式，支持的格式包括：SimMock 原生 JSON、Postman Collection、OpenAPI/Swagger、cURL、HAR、`.proto` 与 websocat 命令",
+        "Unable to detect import format; supported formats are SimMock native JSON, Postman Collection, OpenAPI/Swagger, cURL, HAR, `.proto`, and websocat commands",
     )
 }
 

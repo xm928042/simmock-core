@@ -569,6 +569,7 @@ pub fn render_typescript_contracts() -> String {
             "curl",
             "har",
             "proto",
+            "websocat",
         ],
     );
     write_union(&mut out, "ImportWarningSeverity", &["info", "warning"]);
@@ -828,6 +829,7 @@ mod tests {
             serde_json::to_string(&ImportFormat::Curl).unwrap(),
             serde_json::to_string(&ImportFormat::Har).unwrap(),
             serde_json::to_string(&ImportFormat::Proto).unwrap(),
+            serde_json::to_string(&ImportFormat::Websocat).unwrap(),
             serde_json::to_string(&ImportWarningSeverity::Info).unwrap(),
             serde_json::to_string(&ImportWarningSeverity::Warning).unwrap(),
             serde_json::to_string(&SyncEntityKind::Directory).unwrap(),

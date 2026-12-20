@@ -23,6 +23,8 @@ pub enum ImportFormat {
     Har,
     /// Protocol Buffers (`.proto`) schema definition.
     Proto,
+    /// `websocat` command invocation targeting a WebSocket endpoint.
+    Websocat,
 }
 
 /// User-supplied defaults and scope controls applied during project import.
@@ -136,8 +138,8 @@ pub struct ImportReport {
 pub fn unsupported_jmx_error() -> BilingualError {
     BilingualError::new(
         "protocol.unsupported_format_jmx",
-        "不支持导入 JMeter `.jmx` 格式文件，请改用原生 JSON、Postman、OpenAPI、cURL、HAR 或 `.proto`",
-        "Importing JMeter `.jmx` format is not supported; use native JSON, Postman, OpenAPI, cURL, HAR, or `.proto` instead",
+        "不支持导入 JMeter `.jmx` 格式文件，请改用原生 JSON、Postman、OpenAPI、cURL、HAR、`.proto` 或 websocat",
+        "Importing JMeter `.jmx` format is not supported; use native JSON, Postman, OpenAPI, cURL, HAR, `.proto`, or websocat instead",
     )
 }
 

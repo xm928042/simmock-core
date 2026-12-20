@@ -18,8 +18,8 @@ pub use exchange::{
 pub use importers::{
     detect_import_format, export_api_to_curl, export_openapi_json, export_openapi_yaml,
     export_postman_collection, export_proto, import_auto, import_curl, import_har, import_openapi,
-    import_postman_collection, import_postman_environment, import_proto, parse_curl,
-    ParsedCurlRequest,
+    import_postman_collection, import_postman_environment, import_proto, import_websocat,
+    parse_curl, parse_websocat, ParsedCurlRequest, ParsedWebsocatCommand,
 };
 pub use sync::{
     api_canonical_sha256, bank_canonical_sha256, classify_three_way, compute_project_sync_plan,

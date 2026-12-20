@@ -435,7 +435,8 @@ export type ImportFormat =
   | "open_api"
   | "curl"
   | "har"
-  | "proto";
+  | "proto"
+  | "websocat";
 
 export type ImportWarningSeverity =
   | "info"

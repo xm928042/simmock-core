@@ -145,7 +145,9 @@ impl GraphQlRequest {
         })
     }
 
-    fn effective_operation_name(&self) -> Option<String> {
+    /// Resolves the effective GraphQL operation name (explicit field or inferred from query text).
+    #[must_use]
+    pub fn effective_operation_name(&self) -> Option<String> {
         let explicit = self
             .operation_name
             .as_deref()

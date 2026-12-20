@@ -18,7 +18,7 @@ use simmock_protocol::{
     compute_project_sync_plan, compute_stats, current_rfc3339, export_api_to_curl,
     export_native_json, export_openapi_json, export_openapi_yaml, export_postman_collection,
     import_curl, import_har, import_native_json, import_openapi, import_postman_collection,
-    import_postman_environment, import_proto, project_canonical_sha256,
+    import_postman_environment, import_proto, import_websocat, project_canonical_sha256,
     validate_project_json_secrets, validate_project_secrets, ApiSpec, AssetKind, BankSpec,
     BankVariableScope, EnvironmentScope, ImportFormat as ProtocolImportFormat, ImportOptions,
     ImportReport, LoadReportSource, ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepKind,
@@ -171,6 +171,7 @@ enum ImportFormat {
     Curl,
     Har,
     Proto,
+    Websocat,
 }
 
 #[derive(Debug, Args)]
@@ -970,6 +971,7 @@ fn execute_import(args: &ImportArgs) -> Result<CliOutcome, BilingualError> {
         ImportFormat::Curl => import_curl(&raw, &options)?,
         ImportFormat::Har => import_har(&raw, &options)?,
         ImportFormat::Proto => import_proto(&raw, &options)?,
+        ImportFormat::Websocat => import_websocat(&raw, &options)?,
     };
 
     validate_project_secrets(&report.project)?;

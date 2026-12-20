@@ -433,7 +433,11 @@ struct CurlParseState {
     redacted_secrets: Vec<String>,
 }
 
-fn tokenize_posix_shell(input: &str) -> Result<Vec<String>, BilingualError> {
+pub(crate) fn tokenize_posix_shell_for(
+    input: &str,
+    code: &str,
+    tool_label: &str,
+) -> Result<Vec<String>, BilingualError> {
     let chars: Vec<char> = input.chars().collect();
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -465,27 +469,28 @@ fn tokenize_posix_shell(input: &str) -> Result<Vec<String>, BilingualError> {
 
         if ch == '\'' {
             in_token = true;
-            i = consume_single_quoted(&chars, i + 1, &mut current)?;
+            i = consume_single_quoted(&chars, i + 1, &mut current, code, tool_label)?;
             continue;
         }
 
         if ch == '"' {
             in_token = true;
-            i = consume_double_quoted(&chars, i + 1, &mut current)?;
+            i = consume_double_quoted(&chars, i + 1, &mut current, code, tool_label)?;
             continue;
         }
 
         if ch == '$' && chars.get(i + 1) == Some(&'\'') {
             in_token = true;
-            i = consume_ansi_c_quoted(&chars, i + 2, &mut current)?;
+            i = consume_ansi_c_quoted(&chars, i + 2, &mut current, code, tool_label)?;
             continue;
         }
 
         if ch == '\\' {
             if i + 1 >= chars.len() {
-                return Err(curl_syntax_error(
-                    "命令行末尾存在未闭合的反斜杠转义",
-                    "Trailing unescaped backslash at end of cURL command",
+                return Err(shell_syntax_error(
+                    code,
+                    format!("{tool_label} 命令行末尾存在未闭合的反斜杠转义"),
+                    format!("Trailing unescaped backslash at end of {tool_label} command"),
                 ));
             }
             in_token = true;
@@ -504,6 +509,10 @@ fn tokenize_posix_shell(input: &str) -> Result<Vec<String>, BilingualError> {
     }
 
     Ok(tokens)
+}
+
+fn tokenize_posix_shell(input: &str) -> Result<Vec<String>, BilingualError> {
+    tokenize_posix_shell_for(input, "protocol.curl_syntax", "cURL")
 }
 
 fn skip_line_continuation(chars: &[char], idx: usize) -> Option<usize> {
@@ -525,6 +534,8 @@ fn consume_single_quoted(
     chars: &[char],
     start: usize,
     out: &mut String,
+    code: &str,
+    tool_label: &str,
 ) -> Result<usize, BilingualError> {
     let mut i = start;
     while i < chars.len() {
@@ -534,9 +545,10 @@ fn consume_single_quoted(
         out.push(chars[i]);
         i += 1;
     }
-    Err(curl_syntax_error(
-        "cURL 命令中存在未闭合的单引号",
-        "Unclosed single quote in cURL command",
+    Err(shell_syntax_error(
+        code,
+        format!("{tool_label} 命令中存在未闭合的单引号"),
+        format!("Unclosed single quote in {tool_label} command"),
     ))
 }
 
@@ -544,6 +556,8 @@ fn consume_double_quoted(
     chars: &[char],
     start: usize,
     out: &mut String,
+    code: &str,
+    tool_label: &str,
 ) -> Result<usize, BilingualError> {
     let mut i = start;
     while i < chars.len() {
@@ -557,9 +571,10 @@ fn consume_double_quoted(
         }
         if ch == '\\' {
             let Some(&next) = chars.get(i + 1) else {
-                return Err(curl_syntax_error(
-                    "双引号内存在未闭合的反斜杠",
-                    "Unclosed escape inside double quotes in cURL command",
+                return Err(shell_syntax_error(
+                    code,
+                    format!("{tool_label} 双引号内存在未闭合的反斜杠"),
+                    format!("Unclosed escape inside double quotes in {tool_label} command"),
                 ));
             };
             if matches!(next, '"' | '\\' | '$' | '`') {
@@ -574,9 +589,10 @@ fn consume_double_quoted(
         out.push(ch);
         i += 1;
     }
-    Err(curl_syntax_error(
-        "cURL 命令中存在未闭合的双引号",
-        "Unclosed double quote in cURL command",
+    Err(shell_syntax_error(
+        code,
+        format!("{tool_label} 命令中存在未闭合的双引号"),
+        format!("Unclosed double quote in {tool_label} command"),
     ))
 }
 
@@ -584,6 +600,8 @@ fn consume_ansi_c_quoted(
     chars: &[char],
     start: usize,
     out: &mut String,
+    code: &str,
+    tool_label: &str,
 ) -> Result<usize, BilingualError> {
     let mut i = start;
     while i < chars.len() {
@@ -598,9 +616,10 @@ fn consume_ansi_c_quoted(
         }
 
         let Some(&esc) = chars.get(i + 1) else {
-            return Err(curl_syntax_error(
-                "$'...' 字符串中存在未闭合的转义",
-                "Unclosed escape inside $'...' ANSI-C string in cURL command",
+            return Err(shell_syntax_error(
+                code,
+                format!("{tool_label} $'...' 字符串中存在未闭合的转义"),
+                format!("Unclosed escape inside $'...' ANSI-C string in {tool_label} command"),
             ));
         };
         match esc {
@@ -653,9 +672,10 @@ fn consume_ansi_c_quoted(
                 i += 2;
             }
             'x' => {
-                let (decoded, consumed) = parse_hex_escape(chars, i + 2, 2)?;
+                let (decoded, consumed) = parse_hex_escape(chars, i + 2, 2, code)?;
                 let ch = char::from_u32(decoded).ok_or_else(|| {
-                    curl_syntax_error(
+                    shell_syntax_error(
+                        code,
                         "$'...' 中的 \\x 转义码点无效",
                         "Invalid \\x hex escape in $'...' string",
                     )
@@ -664,9 +684,10 @@ fn consume_ansi_c_quoted(
                 i += 2 + consumed;
             }
             'u' => {
-                let (decoded, consumed) = parse_hex_escape(chars, i + 2, 4)?;
+                let (decoded, consumed) = parse_hex_escape(chars, i + 2, 4, code)?;
                 let ch = char::from_u32(decoded).ok_or_else(|| {
-                    curl_syntax_error(
+                    shell_syntax_error(
+                        code,
                         "$'...' 中的 \\u Unicode 转义无效",
                         "Invalid \\u Unicode escape in $'...' string",
                     )
@@ -675,9 +696,10 @@ fn consume_ansi_c_quoted(
                 i += 2 + consumed;
             }
             'U' => {
-                let (decoded, consumed) = parse_hex_escape(chars, i + 2, 8)?;
+                let (decoded, consumed) = parse_hex_escape(chars, i + 2, 8, code)?;
                 let ch = char::from_u32(decoded).ok_or_else(|| {
-                    curl_syntax_error(
+                    shell_syntax_error(
+                        code,
                         "$'...' 中的 \\U Unicode 转义无效",
                         "Invalid \\U Unicode escape in $'...' string",
                     )
@@ -709,9 +731,10 @@ fn consume_ansi_c_quoted(
             }
         }
     }
-    Err(curl_syntax_error(
-        "cURL 命令中存在未闭合的 $'...' 字符串",
-        "Unclosed $'...' ANSI-C quoted string in cURL command",
+    Err(shell_syntax_error(
+        code,
+        format!("{tool_label} 命令中存在未闭合的 $'...' 字符串"),
+        format!("Unclosed $'...' ANSI-C quoted string in {tool_label} command"),
     ))
 }
 
@@ -719,6 +742,7 @@ fn parse_hex_escape(
     chars: &[char],
     start: usize,
     max_digits: usize,
+    code: &str,
 ) -> Result<(u32, usize), BilingualError> {
     let mut hex_str = String::new();
     let mut consumed = 0usize;
@@ -733,18 +757,20 @@ fn parse_hex_escape(
         consumed += 1;
     }
     if hex_str.is_empty() {
-        return Err(curl_syntax_error(
+        return Err(shell_syntax_error(
+            code,
             "$'...' 中缺少十六进制转义数字",
             "Missing hex digits in $'...' escape sequence",
         ));
     }
-    let code = u32::from_str_radix(&hex_str, 16).map_err(|_| {
-        curl_syntax_error(
+    let code_point = u32::from_str_radix(&hex_str, 16).map_err(|_| {
+        shell_syntax_error(
+            code,
             "$'...' 中的十六进制转义无效",
             "Invalid hex escape sequence in $'...' string",
         )
     })?;
-    Ok((code, consumed))
+    Ok((code_point, consumed))
 }
 
 fn parse_curl_tokens(tokens: &[String], state: &mut CurlParseState) -> Result<(), BilingualError> {
@@ -1146,12 +1172,16 @@ fn set_header_if_absent(headers: &mut BTreeMap<String, String>, name: &str, valu
     }
 }
 
-fn set_header_case_insensitive(headers: &mut BTreeMap<String, String>, name: &str, value: &str) {
+pub(crate) fn set_header_case_insensitive(
+    headers: &mut BTreeMap<String, String>,
+    name: &str,
+    value: &str,
+) {
     remove_header_case_insensitive(headers, name);
     headers.insert(name.to_string(), value.to_string());
 }
 
-fn remove_header_case_insensitive(headers: &mut BTreeMap<String, String>, name: &str) {
+pub(crate) fn remove_header_case_insensitive(headers: &mut BTreeMap<String, String>, name: &str) {
     let existing: Vec<String> = headers
         .keys()
         .filter(|k| k.eq_ignore_ascii_case(name))
@@ -1160,6 +1190,27 @@ fn remove_header_case_insensitive(headers: &mut BTreeMap<String, String>, name: 
     for key in existing {
         headers.remove(&key);
     }
+}
+
+pub(crate) fn redact_url_userinfo_for_error(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    if let Some((_, host)) = authority.rsplit_once('@') {
+        format!("{scheme}://***@{host}{tail}")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn shell_syntax_error(
+    code: &str,
+    zh: impl Into<String>,
+    en: impl Into<String>,
+) -> BilingualError {
+    BilingualError::new(code, zh, en)
 }
 
 fn json_scalar_as_string(val: &Value) -> Option<String> {
@@ -1173,10 +1224,6 @@ fn json_scalar_as_string(val: &Value) -> Option<String> {
 
 fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn curl_syntax_error(zh: impl Into<String>, en: impl Into<String>) -> BilingualError {
-    BilingualError::new("protocol.curl_syntax", zh, en)
 }
 
 #[cfg(test)]

@@ -1124,14 +1124,16 @@ fn import_auto_all_six_formats_and_jmx_rejection_golden() {
     })
     .to_string();
     let proto_src = "syntax = \"proto3\";\npackage auto.ping;\nmessage PingReq {}\nservice PingService { rpc Ping (PingReq) returns (PingReq); }\n";
+    let websocat_cmd = "websocat 'ws://localhost:5173/ws/ping'";
 
-    let samples: [(&str, &str, ImportFormat); 6] = [
+    let samples: [(&str, &str, ImportFormat); 7] = [
         ("native", &native_json, ImportFormat::Native),
         ("postman", &postman_json, ImportFormat::PostmanCollection),
         ("openapi", openapi_yaml, ImportFormat::OpenApi),
         ("curl", curl_cmd, ImportFormat::Curl),
         ("har", &har_json, ImportFormat::Har),
         ("proto", proto_src, ImportFormat::Proto),
+        ("websocat", websocat_cmd, ImportFormat::Websocat),
     ];
 
     for (label, payload, expected_format) in samples {
