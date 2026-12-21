@@ -12,3 +12,5 @@ target/
 # Local environment & logs
 .env
 *.log
+
+graphify-out

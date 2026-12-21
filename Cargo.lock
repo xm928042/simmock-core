@@ -1906,7 +1906,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "chrono",
  "clap",
  "http",
  "http-body-util",
@@ -1995,7 +1994,6 @@ dependencies = [
  "simmock-protocol",
  "simmock-template",
  "sqlx",
- "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
