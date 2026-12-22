@@ -45,3 +45,5 @@ sqlx = { workspace = true }
 redis = { workspace = true }
 hdrhistogram = { workspace = true }
 csv = { workspace = true }
+flate2 = { workspace = true }
+brotli = { workspace = true }

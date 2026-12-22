@@ -42,9 +42,10 @@ pub use grpc::{
     DEFAULT_GRPC_TIMEOUT_MS,
 };
 pub use http_client::{
-    default_rustls_client_config, HttpTimingBreakdown, RunnerHttpClient, RunnerHttpRequest,
-    RunnerHttpResponse, RunnerHttpTransport, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS,
-    DEFAULT_MAX_RESPONSE_BYTES,
+    default_rustls_client_config, encode_multipart_form_data, generate_multipart_boundary,
+    insecure_rustls_client_config, HttpTimingBreakdown, MultipartField, MultipartFieldValue,
+    RunnerHttpClient, RunnerHttpRequest, RunnerHttpResponse, RunnerHttpTransport,
+    DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
 };
 pub use load_engine::{
     decode_hdr_histogram_b64, encode_hdr_histogram_b64, evaluate_sla_rules,

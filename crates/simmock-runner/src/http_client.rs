@@ -2,17 +2,23 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::{Cursor, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bytes::Bytes;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
 use http_body::Body as HttpBody;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustls::pki_types::ServerName;
+use rand::RngCore as _;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use simmock_template::{
@@ -45,6 +51,148 @@ const fn default_max_redirects() -> usize {
 
 const fn default_max_response_bytes() -> usize {
     DEFAULT_MAX_RESPONSE_BYTES
+}
+
+const fn default_auto_decompress() -> bool {
+    true
+}
+
+const DECOMPRESS_CHUNK_BYTES: usize = 16 * 1024;
+const BROTLI_BUFFER_BYTES: usize = 4096;
+
+/// Value payload for a single `multipart/form-data` part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MultipartFieldValue {
+    /// UTF-8 text form field.
+    Text { value: String },
+    /// Binary or text file upload field.
+    File {
+        filename: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Single part inside a `multipart/form-data` HTTP request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MultipartField {
+    /// Form field name.
+    pub name: String,
+    /// Part payload (`text` or `file`).
+    pub value: MultipartFieldValue,
+    /// Optional explicit MIME `Content-Type` header for this part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+/// Generates a random RFC-safe `multipart/form-data` boundary string.
+#[must_use]
+pub fn generate_multipart_boundary() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(19 + 32);
+    out.push_str("----SimMockBoundary");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn sanitize_multipart_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => out.push('_'),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn sanitize_header_line_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Encodes `fields` into a `multipart/form-data` body using `boundary`.
+///
+/// Returns `(content_type_header, body_bytes)` where `content_type_header` is
+/// `multipart/form-data; boundary=<boundary>`.
+#[must_use]
+pub fn encode_multipart_form_data(fields: &[MultipartField], boundary: &str) -> (String, Vec<u8>) {
+    let safe_boundary = sanitize_header_line_value(boundary);
+    let mut body = Vec::new();
+
+    for field in fields {
+        let safe_name = sanitize_multipart_quoted(&field.name);
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(safe_boundary.as_bytes());
+        body.extend_from_slice(b"\r\n");
+
+        match &field.value {
+            MultipartFieldValue::Text { value } => {
+                body.extend_from_slice(b"Content-Disposition: form-data; name=\"");
+                body.extend_from_slice(safe_name.as_bytes());
+                body.extend_from_slice(b"\"\r\n");
+                if let Some(ct) = field
+                    .content_type
+                    .as_deref()
+                    .map(sanitize_header_line_value)
+                    .filter(|s| !s.is_empty())
+                {
+                    body.extend_from_slice(b"Content-Type: ");
+                    body.extend_from_slice(ct.as_bytes());
+                    body.extend_from_slice(b"\r\n");
+                }
+                body.extend_from_slice(b"\r\n");
+                body.extend_from_slice(value.as_bytes());
+                body.extend_from_slice(b"\r\n");
+            }
+            MultipartFieldValue::File {
+                filename,
+                content_type,
+                bytes,
+            } => {
+                let safe_filename = sanitize_multipart_quoted(filename);
+                let effective_ct = field
+                    .content_type
+                    .as_deref()
+                    .map(sanitize_header_line_value)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        content_type
+                            .as_deref()
+                            .map(sanitize_header_line_value)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "application/octet-stream".to_owned());
+
+                body.extend_from_slice(b"Content-Disposition: form-data; name=\"");
+                body.extend_from_slice(safe_name.as_bytes());
+                body.extend_from_slice(b"\"; filename=\"");
+                body.extend_from_slice(safe_filename.as_bytes());
+                body.extend_from_slice(b"\"\r\nContent-Type: ");
+                body.extend_from_slice(effective_ct.as_bytes());
+                body.extend_from_slice(b"\r\n\r\n");
+                body.extend_from_slice(bytes);
+                body.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(safe_boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+
+    (format!("multipart/form-data; boundary={safe_boundary}"), body)
 }
 
 /// Phase-by-phase timing breakdown in milliseconds for an HTTP request.
@@ -89,6 +237,14 @@ pub struct RunnerHttpRequest {
     /// Maximum response body size in bytes (default `16 MiB`).
     #[serde(default = "default_max_response_bytes")]
     pub max_response_bytes: usize,
+    /// When `true`, skips TLS server certificate verification for this request.
+    ///
+    /// Only honored when the host [`RunnerHttpClient`] also enables `with_allow_insecure_tls(true)`.
+    #[serde(default)]
+    pub insecure_tls: bool,
+    /// Whether to automatically decompress `gzip`, `deflate`, and `br` responses (default `true`).
+    #[serde(default = "default_auto_decompress")]
+    pub auto_decompress: bool,
 }
 
 impl RunnerHttpRequest {
@@ -104,6 +260,8 @@ impl RunnerHttpRequest {
             follow_redirects: DEFAULT_FOLLOW_REDIRECTS_VALUE,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            insecure_tls: false,
+            auto_decompress: true,
         }
     }
 }
@@ -117,10 +275,22 @@ pub struct RunnerHttpResponse {
     pub status: u16,
     /// Final resolved URL after any followed redirects.
     pub final_url: String,
-    /// Lowercased response headers.
+    /// Lowercased response headers (multi-value headers joined with `", "`).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// Raw response body bytes.
+    /// Individual `Set-Cookie` header values preserved in wire order.
+    #[serde(default)]
+    pub set_cookies: Vec<String>,
+    /// Lowercased raw response headers preserving duplicate keys in wire order.
+    #[serde(default)]
+    pub raw_headers: Vec<(String, String)>,
+    /// Content encoding(s) that were transparently decompressed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decompressed_from: Option<String>,
+    /// Number of HTTP 3xx redirects followed before this response.
+    #[serde(default)]
+    pub redirect_count: usize,
+    /// Raw (or decompressed) response body bytes.
     #[serde(default)]
     pub body: Vec<u8>,
     /// Detailed timing breakdown across network phases.
@@ -165,6 +335,78 @@ pub fn default_rustls_client_config() -> Arc<rustls::ClientConfig> {
     }))
 }
 
+#[derive(Debug)]
+struct NoCertificateVerification {
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl NoCertificateVerification {
+    #[allow(deprecated)] // Project explicitly standardizes on the pure-Rust `ring` crypto provider.
+    fn new() -> Self {
+        Self {
+            supported: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+/// Builds or returns a cached `rustls::ClientConfig` that skips server certificate verification.
+///
+/// Only intended for explicit local self-signed HTTPS debugging when gated by both
+/// [`RunnerHttpClient::with_allow_insecure_tls`] and [`RunnerHttpRequest::insecure_tls`].
+#[must_use]
+#[allow(deprecated)] // Project explicitly standardizes on the pure-Rust `ring` crypto provider.
+pub fn insecure_rustls_client_config() -> Arc<rustls::ClientConfig> {
+    static INSECURE_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(INSECURE_TLS_CONFIG.get_or_init(|| {
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports default TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new()))
+        .with_no_client_auth();
+
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(config)
+    }))
+}
+
 /// Policy-guarded HTTP/1.1 and HTTP/2 client with per-hop SSRF/self-loop checks and phase timings.
 #[derive(Clone)]
 pub struct RunnerHttpClient {
@@ -173,6 +415,7 @@ pub struct RunnerHttpClient {
     local_mock_port: Option<u16>,
     proxy_url: Option<String>,
     tls_config: Arc<rustls::ClientConfig>,
+    allow_insecure_tls: bool,
 }
 
 impl fmt::Debug for RunnerHttpClient {
@@ -181,6 +424,7 @@ impl fmt::Debug for RunnerHttpClient {
             .field("caller", &self.caller)
             .field("local_mock_port", &self.local_mock_port)
             .field("has_proxy_url", &self.proxy_url.is_some())
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
             .finish_non_exhaustive()
     }
 }
@@ -195,7 +439,23 @@ impl RunnerHttpClient {
             local_mock_port: None,
             proxy_url: None,
             tls_config: default_rustls_client_config(),
+            allow_insecure_tls: false,
         }
+    }
+
+    /// Configures whether per-request `insecure_tls: true` bypass is allowed on this client.
+    ///
+    /// Defaults to `false`. Server-strict hosts must never enable this flag.
+    #[must_use]
+    pub const fn with_allow_insecure_tls(mut self, allow: bool) -> Self {
+        self.allow_insecure_tls = allow;
+        self
+    }
+
+    /// Returns whether this client permits per-request `insecure_tls: true` bypass.
+    #[must_use]
+    pub const fn allows_insecure_tls(&self) -> bool {
+        self.allow_insecure_tls
     }
 
     /// Configures the local mock server listening port forwarded to [`OutboundContext`].
@@ -304,21 +564,36 @@ impl RunnerHttpClient {
         let _ = parse_and_validate_http_url(&req.url)?;
         let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_HTTP_TIMEOUT_MS);
         let max_response_bytes = req.max_response_bytes;
+        let auto_decompress = req.auto_decompress;
         let fut = async move {
             let mut opened = self.open_streaming_response(req, hop_count).await?;
-            let (body, truncated) = read_hyper_response_body(
+            let (raw_body, raw_truncated) = read_hyper_response_body(
                 opened.body,
                 max_response_bytes,
                 truncate_on_limit,
                 &mut opened.timings,
             )
             .await?;
+            let (body, truncated, decompressed_from) = if auto_decompress && !raw_truncated {
+                decompress_http_body(
+                    raw_body,
+                    opened.headers.get("content-encoding").map(String::as_str),
+                    max_response_bytes,
+                    truncate_on_limit,
+                )?
+            } else {
+                (raw_body, raw_truncated, None)
+            };
             opened.timings.total_ms = opened.start_instant.elapsed().as_secs_f64() * 1000.0;
             Ok((
                 RunnerHttpResponse {
                     status: opened.status,
                     final_url: opened.final_url,
                     headers: opened.headers,
+                    set_cookies: opened.set_cookies,
+                    raw_headers: opened.raw_headers,
+                    decompressed_from,
+                    redirect_count: opened.redirect_count,
                     body,
                     timings: opened.timings,
                 },
@@ -346,6 +621,18 @@ impl RunnerHttpClient {
         let total_start = Instant::now();
         let mut timings = HttpTimingBreakdown::default();
         let initial_url = parse_and_validate_http_url(&req.url)?;
+
+        if req.insecure_tls && !self.allow_insecure_tls {
+            return Err(error::protocol_error(
+                "当前出站策略禁止忽略 TLS 证书校验",
+                "Insecure TLS certificate bypass is forbidden by the active host client policy",
+            ));
+        }
+        let active_tls_config = if req.insecure_tls {
+            insecure_rustls_client_config()
+        } else {
+            Arc::clone(&self.tls_config)
+        };
 
         let method_str = req.method.trim().to_ascii_uppercase();
         let mut current_method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
@@ -390,6 +677,7 @@ impl RunnerHttpClient {
                     &current_url,
                     &current_headers,
                     current_body.as_deref(),
+                    &active_tls_config,
                     &mut timings,
                 )
                 .await?
@@ -426,7 +714,7 @@ impl RunnerHttpClient {
                                 format!("invalid TLS server name `{host_str}`: {e}"),
                             )
                         })?;
-                    let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+                    let connector = TlsConnector::from(Arc::clone(&active_tls_config));
                     let tls_stream = connector.connect(server_name, tcp_stream).await.map_err(|e| {
                         error::connect_failed(
                             format!("TLS 握手 `{host_str}:{port}` 失败: {e}"),
@@ -476,6 +764,7 @@ impl RunnerHttpClient {
 
             let status = response.status().as_u16();
             let resp_headers = collect_headers(response.headers());
+            let (raw_headers, set_cookies) = collect_raw_headers_and_cookies(response.headers());
 
             if req.follow_redirects && is_redirect_status(status) {
                 if let Some(location) = resp_headers.get("location") {
@@ -514,6 +803,9 @@ impl RunnerHttpClient {
                 status,
                 final_url: current_url.to_string(),
                 headers: resp_headers,
+                raw_headers,
+                set_cookies,
+                redirect_count: redirects_followed,
                 body: response.into_body(),
                 timings,
                 start_instant: total_start,
@@ -530,6 +822,7 @@ impl RunnerHttpClient {
         target_url: &Url,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
+        target_tls_config: &Arc<rustls::ClientConfig>,
         timings: &mut HttpTimingBreakdown,
     ) -> Result<http::Response<hyper::body::Incoming>, BilingualError> {
         let proxy_host = proxy_url.host_str().ok_or_else(|| {
@@ -581,6 +874,7 @@ impl RunnerHttpClient {
                 headers,
                 body,
                 proxy_auth.as_deref(),
+                target_tls_config,
                 timings,
             )
             .await
@@ -592,6 +886,7 @@ impl RunnerHttpClient {
                 headers,
                 body,
                 proxy_auth.as_deref(),
+                target_tls_config,
                 timings,
             )
             .await
@@ -607,6 +902,7 @@ impl RunnerHttpClient {
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
         proxy_auth: Option<&str>,
+        target_tls_config: &Arc<rustls::ClientConfig>,
         timings: &mut HttpTimingBreakdown,
     ) -> Result<http::Response<hyper::body::Incoming>, BilingualError>
     where
@@ -635,7 +931,7 @@ impl RunnerHttpClient {
                         format!("invalid TLS server name `{target_host}`: {e}"),
                     )
                 })?;
-            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+            let connector = TlsConnector::from(Arc::clone(target_tls_config));
             let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
                 error::connect_failed(
                     format!("经代理 TLS 握手 `{target_host}:{target_port}` 失败: {e}"),
@@ -689,6 +985,9 @@ pub(crate) struct OpenedHttpResponse {
     pub status: u16,
     pub final_url: String,
     pub headers: BTreeMap<String, String>,
+    pub raw_headers: Vec<(String, String)>,
+    pub set_cookies: Vec<String>,
+    pub redirect_count: usize,
     pub body: hyper::body::Incoming,
     pub timings: HttpTimingBreakdown,
     pub start_instant: Instant,
@@ -1080,6 +1379,141 @@ pub(crate) fn collect_headers(map: &HeaderMap) -> BTreeMap<String, String> {
     out
 }
 
+pub(crate) fn collect_raw_headers_and_cookies(
+    map: &HeaderMap,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut raw_headers = Vec::with_capacity(map.len());
+    let mut set_cookies = Vec::new();
+    for (name, value) in map {
+        let key = name.as_str().to_ascii_lowercase();
+        let val = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        if name == http::header::SET_COOKIE {
+            set_cookies.push(val.clone());
+        }
+        raw_headers.push((key, val));
+    }
+    (raw_headers, set_cookies)
+}
+
+fn read_limited<R: Read>(
+    reader: &mut R,
+    max_response_bytes: usize,
+    truncate_on_limit: bool,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; DECOMPRESS_CHUNK_BYTES];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok((out, false));
+        }
+        let observed = out.len().saturating_add(n);
+        if observed > max_response_bytes {
+            if truncate_on_limit {
+                let remaining = max_response_bytes.saturating_sub(out.len());
+                out.extend_from_slice(&buf[..remaining]);
+                return Ok((out, true));
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("BODY_TOO_LARGE:{observed}"),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn map_decompress_error(
+    encoding: &str,
+    max_response_bytes: usize,
+    err: std::io::Error,
+) -> BilingualError {
+    let msg = err.to_string();
+    if let Some(raw_obs) = msg.strip_prefix("BODY_TOO_LARGE:") {
+        let observed = raw_obs.parse::<usize>().unwrap_or(max_response_bytes.saturating_add(1));
+        return error::body_too_large(max_response_bytes, observed);
+    }
+    error::protocol_error(
+        format!("HTTP 响应体 ({encoding}) 解压失败: {err}"),
+        format!("Failed to decompress HTTP response body ({encoding}): {err}"),
+    )
+}
+
+fn decompress_http_body(
+    raw: Vec<u8>,
+    content_encoding: Option<&str>,
+    max_response_bytes: usize,
+    truncate_on_limit: bool,
+) -> Result<(Vec<u8>, bool, Option<String>), BilingualError> {
+    if raw.is_empty() {
+        return Ok((raw, false, None));
+    }
+    let Some(header_val) = content_encoding.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((raw, false, None));
+    };
+
+    let encodings: Vec<String> = header_val
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity")
+        .collect();
+    if encodings.is_empty() {
+        return Ok((raw, false, None));
+    }
+
+    if !encodings
+        .iter()
+        .all(|e| matches!(e.as_str(), "gzip" | "x-gzip" | "deflate" | "br"))
+    {
+        return Ok((raw, false, None));
+    }
+
+    let mut current = raw;
+    let mut truncated = false;
+    let mut applied = Vec::with_capacity(encodings.len());
+
+    // Decode in reverse wire order per RFC 9110 section 8.4.
+    for enc in encodings.iter().rev() {
+        let (decoded, layer_truncated) = match enc.as_str() {
+            "gzip" | "x-gzip" => {
+                let mut decoder = GzDecoder::new(Cursor::new(&current));
+                read_limited(&mut decoder, max_response_bytes, truncate_on_limit)
+                    .map_err(|e| map_decompress_error(enc, max_response_bytes, e))?
+            }
+            "deflate" => {
+                let mut zlib_decoder = ZlibDecoder::new(Cursor::new(&current));
+                match read_limited(&mut zlib_decoder, max_response_bytes, truncate_on_limit) {
+                    Ok(ok) => ok,
+                    Err(err) if err.to_string().starts_with("BODY_TOO_LARGE:") => {
+                        return Err(map_decompress_error(enc, max_response_bytes, err));
+                    }
+                    Err(_) => {
+                        let mut raw_deflate = DeflateDecoder::new(Cursor::new(&current));
+                        read_limited(&mut raw_deflate, max_response_bytes, truncate_on_limit)
+                            .map_err(|e| map_decompress_error(enc, max_response_bytes, e))?
+                    }
+                }
+            }
+            "br" => {
+                let mut decoder = brotli::Decompressor::new(Cursor::new(&current), BROTLI_BUFFER_BYTES);
+                read_limited(&mut decoder, max_response_bytes, truncate_on_limit)
+                    .map_err(|e| map_decompress_error(enc, max_response_bytes, e))?
+            }
+            _ => unreachable!("encodings validated above"),
+        };
+
+        applied.push(enc.clone());
+        current = decoded;
+        if layer_truncated {
+            truncated = true;
+            break;
+        }
+    }
+
+    let label = applied.into_iter().rev().collect::<Vec<_>>().join(", ");
+    Ok((current, truncated, Some(label)))
+}
+
 const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
@@ -1137,6 +1571,8 @@ impl HttpTransport for RunnerHttpTransport {
             follow_redirects: true,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            insecure_tls: false,
+            auto_decompress: true,
         };
         let resp = self.client.execute(runner_req).await?;
         let json = resp.json();
@@ -1879,5 +2315,257 @@ mod tests {
         assert_eq!(resp.body, b"0123");
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn decompresses_gzip_deflate_and_brotli_responses() {
+        use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let plain = r#"{"msg":"hello simmock compression test 日本語"}"#.as_bytes();
+
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_enc.write_all(plain).unwrap();
+        let gz_bytes = gz_enc.finish().unwrap();
+
+        let mut zlib_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib_enc.write_all(plain).unwrap();
+        let zlib_bytes = zlib_enc.finish().unwrap();
+
+        let mut raw_enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        raw_enc.write_all(plain).unwrap();
+        let raw_deflate_bytes = raw_enc.finish().unwrap();
+
+        let mut br_bytes = Vec::new();
+        {
+            let mut br_enc = brotli::CompressorWriter::new(&mut br_bytes, 4096, 5, 22);
+            br_enc.write_all(plain).unwrap();
+        }
+
+        let gz_c = gz_bytes.clone();
+        let zlib_c = zlib_bytes.clone();
+        let raw_c = raw_deflate_bytes.clone();
+        let br_c = br_bytes.clone();
+
+        let (addr, _accepts) = spawn_one_shot_http_server(move |req_str| {
+            let gz_c = gz_c.clone();
+            let zlib_c = zlib_c.clone();
+            let raw_c = raw_c.clone();
+            let br_c = br_c.clone();
+            async move {
+                let (enc, body) = if req_str.contains("GET /gzip ") {
+                    ("gzip", gz_c)
+                } else if req_str.contains("GET /zlib ") {
+                    ("deflate", zlib_c)
+                } else if req_str.contains("GET /raw-deflate ") {
+                    ("deflate", raw_c)
+                } else if req_str.contains("GET /br ") {
+                    ("br", br_c)
+                } else if req_str.contains("GET /empty-gz ") {
+                    return b"HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                } else {
+                    ("gzip", gz_c)
+                };
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(&body);
+                resp
+            }
+        })
+        .await;
+
+        let client = RunnerHttpClient::new(Arc::new(DesktopLocalPolicy::new()), OutboundCaller::RunnerStep);
+
+        for (path, expected_enc) in [
+            ("/gzip", "gzip"),
+            ("/zlib", "deflate"),
+            ("/raw-deflate", "deflate"),
+            ("/br", "br"),
+        ] {
+            let req = RunnerHttpRequest::new("GET", format!("http://{addr}{path}"));
+            let resp = client.execute(req).await.expect("compressed request should succeed");
+            assert_eq!(resp.body, plain, "failed payload for {path}");
+            assert_eq!(resp.decompressed_from.as_deref(), Some(expected_enc));
+        }
+
+        // auto_decompress: false keeps wire compressed bytes
+        let mut raw_req = RunnerHttpRequest::new("GET", format!("http://{addr}/gzip"));
+        raw_req.auto_decompress = false;
+        let raw_resp = client.execute(raw_req).await.expect("raw gzip request should succeed");
+        assert_eq!(raw_resp.body, gz_bytes);
+        assert_eq!(raw_resp.decompressed_from, None);
+
+        // 204 empty response with Content-Encoding: gzip returns empty body cleanly
+        let empty_req = RunnerHttpRequest::new("GET", format!("http://{addr}/empty-gz"));
+        let empty_resp = client.execute(empty_req).await.expect("empty gzip response succeeds");
+        assert!(empty_resp.body.is_empty());
+        assert_eq!(empty_resp.decompressed_from, None);
+    }
+
+    #[tokio::test]
+    async fn blocks_gzip_decompression_bomb_exceeding_max_response_bytes() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let expanded = vec![b'A'; 64 * 1024];
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::best());
+        gz_enc.write_all(&expanded).unwrap();
+        let compressed = gz_enc.finish().unwrap();
+        assert!(compressed.len() < 1024);
+
+        let compressed_clone = compressed.clone();
+        let (addr, _accepts) = spawn_one_shot_http_server(move |_| {
+            let c = compressed_clone.clone();
+            async move {
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    c.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(&c);
+                resp
+            }
+        })
+        .await;
+
+        let client = RunnerHttpClient::new(Arc::new(DesktopLocalPolicy::new()), OutboundCaller::RunnerStep);
+
+        let mut req = RunnerHttpRequest::new("GET", format!("http://{addr}/bomb"));
+        req.max_response_bytes = 4096;
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("decompression bomb must be rejected");
+        assert_eq!(err.code, "runner.body_too_large");
+
+        let mut trunc_req = RunnerHttpRequest::new("GET", format!("http://{addr}/bomb"));
+        trunc_req.max_response_bytes = 4096;
+        let (trunc_resp, truncated) = client
+            .execute_with_hop_truncatable(trunc_req, 0)
+            .await
+            .expect("truncatable bomb should stop at limit");
+        assert!(truncated);
+        assert_eq!(trunc_resp.body.len(), 4096);
+        assert_eq!(trunc_resp.decompressed_from.as_deref(), Some("gzip"));
+    }
+
+    #[tokio::test]
+    async fn preserves_multiple_set_cookie_headers_and_raw_headers() {
+        let (addr, _accepts) = spawn_one_shot_http_server(|_| async {
+            concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Set-Cookie: sid=abc123; Path=/; HttpOnly; SameSite=Lax\r\n",
+                "Set-Cookie: theme=dark; Path=/; Secure\r\n",
+                "X-Custom: one\r\n",
+                "X-Custom: two\r\n",
+                "Content-Length: 2\r\n",
+                "Connection: close\r\n\r\n",
+                "ok"
+            )
+            .as_bytes()
+            .to_vec()
+        })
+        .await;
+
+        let client = RunnerHttpClient::new(Arc::new(DesktopLocalPolicy::new()), OutboundCaller::RunnerStep);
+        let resp = client
+            .execute(RunnerHttpRequest::new("GET", format!("http://{addr}/cookies")))
+            .await
+            .expect("cookie request should succeed");
+
+        assert_eq!(resp.set_cookies.len(), 2);
+        assert_eq!(
+            resp.set_cookies[0],
+            "sid=abc123; Path=/; HttpOnly; SameSite=Lax"
+        );
+        assert_eq!(resp.set_cookies[1], "theme=dark; Path=/; Secure");
+        let custom_vals: Vec<&str> = resp
+            .raw_headers
+            .iter()
+            .filter(|(k, _)| k == "x-custom")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(custom_vals, vec!["one", "two"]);
+        assert_eq!(resp.redirect_count, 0);
+    }
+
+    #[tokio::test]
+    async fn gates_insecure_tls_behind_client_policy() {
+        let default_client =
+            RunnerHttpClient::new(Arc::new(DesktopLocalPolicy::new()), OutboundCaller::RunnerStep);
+        assert!(!default_client.allows_insecure_tls());
+
+        let mut req = RunnerHttpRequest::new("GET", "https://127.0.0.1:4443/self-signed");
+        req.insecure_tls = true;
+        let err = default_client
+            .execute(req.clone())
+            .await
+            .expect_err("default client must reject insecure_tls");
+        assert_eq!(err.code, "runner.protocol_error");
+
+        let strict_client =
+            RunnerHttpClient::new(Arc::new(ServerStrictPolicy::new()), OutboundCaller::RunnerStep);
+        let strict_err = strict_client
+            .execute(req)
+            .await
+            .expect_err("server strict client must reject insecure_tls");
+        assert_eq!(strict_err.code, "runner.protocol_error");
+
+        let allowed_client =
+            RunnerHttpClient::new(Arc::new(DesktopLocalPolicy::new()), OutboundCaller::RunnerStep)
+                .with_allow_insecure_tls(true);
+        assert!(allowed_client.allows_insecure_tls());
+        // Verify cached insecure TLS config initializes cleanly without panic.
+        let cfg = insecure_rustls_client_config();
+        assert_eq!(cfg.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn encodes_multipart_form_data_with_text_and_file_parts() {
+        let boundary = generate_multipart_boundary();
+        assert!(boundary.starts_with("----SimMockBoundary"));
+        assert_eq!(boundary.len(), 19 + 32);
+
+        let fields = vec![
+            MultipartField {
+                name: "note".to_owned(),
+                value: MultipartFieldValue::Text {
+                    value: "中文内容".to_owned(),
+                },
+                content_type: None,
+            },
+            MultipartField {
+                name: "bad\"name\r\n".to_owned(),
+                value: MultipartFieldValue::File {
+                    filename: "hello \"world\"\r\n.txt".to_owned(),
+                    content_type: None,
+                    bytes: b"file-bytes".to_vec(),
+                },
+                content_type: Some("text/plain; charset=utf-8\r\nX-Inject: 1".to_owned()),
+            },
+            MultipartField {
+                name: "rawbin".to_owned(),
+                value: MultipartFieldValue::File {
+                    filename: "data.bin".to_owned(),
+                    content_type: None,
+                    bytes: vec![0x00, 0xff],
+                },
+                content_type: None,
+            },
+        ];
+
+        let (ct, body) = encode_multipart_form_data(&fields, "test-boundary");
+        assert_eq!(ct, "multipart/form-data; boundary=test-boundary");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--test-boundary\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n中文内容\r\n"));
+        assert!(text.contains("name=\"bad\\\"name__\"; filename=\"hello \\\"world\\\"__.txt\"\r\n"));
+        assert!(!text.contains("\r\nX-Inject: 1\r\n\r\n"));
+        assert!(text.contains("Content-Type: application/octet-stream\r\n\r\n"));
+        assert!(body.ends_with(b"--test-boundary--\r\n"));
     }
 }
