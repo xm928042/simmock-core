@@ -48,6 +48,7 @@ fn normalize_rule(rule: &PredicateRule, default_prefix: &str) -> PredicateRule {
             target: format!("{default_prefix}{}", rule.target),
             operator: rule.operator,
             expected: rule.expected.clone(),
+            case_insensitive: rule.case_insensitive,
         }
     }
 }
@@ -1131,6 +1132,7 @@ mod tests {
                 target: "jsonpath:$.id".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("ord_900")),
+                case_insensitive: false,
             }],
             ..GraphQlStubRule::default()
         };
@@ -1169,6 +1171,7 @@ mod tests {
                 target: "$.id".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("ord_900")),
+                case_insensitive: false,
             }],
             match_mode: MatchMode::Any,
             ..GraphQlStubRule::default()
@@ -1214,11 +1217,13 @@ mod tests {
                 target: "x-tenant".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("other")),
+                case_insensitive: false,
             }],
             variable_predicates: vec![PredicateRule {
                 target: "region".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("cn-east")),
+                case_insensitive: false,
             }],
             match_mode: MatchMode::Any,
         };
@@ -1412,6 +1417,7 @@ mod tests {
                 target: "metadata:x-trace-id".to_owned(),
                 operator: MatchOperator::Exists,
                 expected: None,
+                case_insensitive: false,
             }],
             ..GrpcStubRule::default()
         };
@@ -1432,6 +1438,7 @@ mod tests {
                 target: "jsonpath:$.merchant_id".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("mch-101")),
+                case_insensitive: false,
             }],
             ..GrpcStubRule::default()
         };
@@ -1474,17 +1481,20 @@ mod tests {
                 target: "status".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("active")),
+                case_insensitive: false,
             }],
             variable_predicates: vec![
                 PredicateRule {
                     target: "status".to_owned(),
                     operator: MatchOperator::EqualTo,
                     expected: Some(json!("PAID")),
+                    case_insensitive: false,
                 },
                 PredicateRule {
                     target: "method".to_owned(),
                     operator: MatchOperator::EqualTo,
                     expected: Some(json!("card")),
+                    case_insensitive: false,
                 },
             ],
             ..GraphQlStubRule::default()
@@ -1499,6 +1509,7 @@ mod tests {
                 target: "status".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("active")),
+                case_insensitive: false,
             }],
             ..SseStubRule::default()
         };
@@ -1523,6 +1534,7 @@ mod tests {
                 target: "status".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("active")),
+                case_insensitive: false,
             }],
             ..WsHandshakeRule::default()
         };
@@ -1552,17 +1564,20 @@ mod tests {
                 target: "status".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("ready")),
+                case_insensitive: false,
             }],
             body_predicates: vec![
                 PredicateRule {
                     target: "status".to_owned(),
                     operator: MatchOperator::EqualTo,
                     expected: Some(json!("CONFIRMED")),
+                    case_insensitive: false,
                 },
                 PredicateRule {
                     target: "path".to_owned(),
                     operator: MatchOperator::EqualTo,
                     expected: Some(json!("/orders/get")),
+                    case_insensitive: false,
                 },
             ],
             ..GrpcStubRule::default()
@@ -1605,6 +1620,7 @@ mod tests {
                 target: "id".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("ord-77")),
+                case_insensitive: false,
             }],
             ..GraphQlStubRule::default()
         };

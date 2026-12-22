@@ -52,16 +52,9 @@ pub fn is_form_urlencoded_headers(headers: &BTreeMap<String, String>) -> bool {
     })
 }
 
-/// Parses an `application/x-www-form-urlencoded` payload into a `BTreeMap<String, String>`
-/// (last value wins on duplicate keys, matching single-value form dict semantics).
-#[must_use]
-pub fn parse_urlencoded_form(raw: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
-        map.insert(k.into_owned(), v.into_owned());
-    }
-    map
-}
+pub use crate::body_parser::{
+    is_multipart_form_headers, parse_multipart_form, parse_urlencoded_form,
+};
 
 /// Extracts the caller IP string by priority:
 /// `X-Forwarded-For` (first comma-separated trimmed non-empty entry) -> `X-Real-IP` -> `peer_ip`.
@@ -121,6 +114,8 @@ pub fn build_template_context(input: &TemplateRequestContext) -> Value {
         input.form.clone()
     } else if is_form_urlencoded_headers(&input.headers) && !raw_body_str.is_empty() {
         parse_urlencoded_form(&raw_body_str)
+    } else if is_multipart_form_headers(&input.headers) && !raw_body_str.is_empty() {
+        parse_multipart_form(&input.headers, &raw_body_str)
     } else {
         BTreeMap::new()
     };

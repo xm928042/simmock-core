@@ -53,7 +53,20 @@ pub fn template_eval_failed(detail: &str) -> BilingualError {
 ///
 /// Returns `matcher.invalid_regex` when the pattern is syntactically invalid or exceeds the size limits.
 pub fn compile_linear_regex(pattern: &str) -> Result<regex::Regex, BilingualError> {
+    compile_linear_regex_opts(pattern, false)
+}
+
+/// Compiles `pattern` with bounded program/DFA sizes and optional Unicode case-insensitive matching.
+///
+/// # Errors
+///
+/// Returns `matcher.invalid_regex` when the pattern is syntactically invalid or exceeds the size limits.
+pub fn compile_linear_regex_opts(
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<regex::Regex, BilingualError> {
     regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_SIZE_LIMIT)
         .build()

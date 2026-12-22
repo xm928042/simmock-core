@@ -1,6 +1,7 @@
 //! Sandboxed template evaluation and JSON AST directives for SimMock.
 
 pub mod ast;
+pub mod body_parser;
 pub mod budget;
 pub mod catalog;
 pub mod context;
@@ -12,6 +13,12 @@ pub mod outbound;
 pub mod sandbox;
 
 pub use ast::{evaluate_json_ast, evaluate_string_with_budget, evaluate_text_with_budget};
+pub use body_parser::{
+    is_multipart_form_headers, normalize_media_type, parse_multipart_form,
+    parse_multipart_form_bytes, parse_request_body, parse_xml_to_json, ParsedBodyFormat,
+    ParsedRequestBody, MAX_MULTIPART_PARTS, MAX_MULTIPART_RAW_PREVIEW_BYTES,
+    MAX_MULTIPART_TEXT_FIELD_BYTES, MAX_XML_DEPTH, MAX_XML_NODES,
+};
 pub use budget::{
     RenderBudget, DEFAULT_MAX_DEPTH, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_REPEAT_ITEMS,
     DEFAULT_TIMEOUT_MS,

@@ -13,13 +13,16 @@ pub mod schema_diff;
 pub mod templatize;
 
 pub use error::{
-    compile_linear_regex, invalid_jsonpath, invalid_regex, invalid_route, template_eval_failed,
-    REGEX_SIZE_LIMIT,
+    compile_linear_regex, compile_linear_regex_opts, invalid_jsonpath, invalid_regex,
+    invalid_route, template_eval_failed, REGEX_SIZE_LIMIT,
 };
 pub use jsonpath::{eval_jsonpath, JsonPathResult};
 pub use predicate::{
-    evaluate_operator, evaluate_rule, lookup_case_insensitive, match_stub, MatchRequest,
-    PredicateRule, RuleEvalResult, StubCandidate, StubMatchResult,
+    evaluate_operator, evaluate_operator_with_options, evaluate_rule, lookup_case_insensitive,
+    match_stub, match_stub_detailed, DetailedStubMatchResult, ExampleFailureDetail,
+    FailedConditionDetail, FailedConditionKind, MatchRequest, PredicateRule, RuleEvalResult,
+    StubCandidate, StubMatchResult, MATCH_DIAG_MAX_CONDITIONS, MATCH_DIAG_MAX_EXAMPLES,
+    MATCH_DIAG_MAX_VARS,
 };
 pub use protocols::{
     evaluate_ws_message, match_graphql, match_grpc, match_sse, match_ws_handshake,
@@ -28,7 +31,10 @@ pub use protocols::{
     WsHandshakeRequest, WsHandshakeResult, WsHandshakeRule, WsMessageResult, WsMessageRule,
     WsRulesConfig,
 };
-pub use route::{match_route, CompiledRoutes, RouteCandidate, RouteMatchResult, RouteRequest};
+pub use route::{
+    match_route, CompiledRoutes, RouteCandidate, RouteMatchResult, RouteMissDiagnosis,
+    RouteRequest, MATCH_DIAG_MAX_METHODS,
+};
 pub use schema_diff::{
     schema_diff, schema_diff_samples, SchemaDiffEntry, SchemaDiffKind, SchemaDiffOptions,
     SchemaDiffReport,

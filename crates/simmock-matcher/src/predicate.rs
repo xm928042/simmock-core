@@ -6,11 +6,20 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use simmock_template::TemplateEngine;
+use simmock_template::{ParsedRequestBody, TemplateEngine};
 
-use crate::error::{compile_linear_regex, invalid_regex, template_eval_failed};
+use crate::error::{compile_linear_regex_opts, invalid_regex, template_eval_failed};
 use crate::jsonpath::{eval_jsonpath, validate_jsonpath, JsonPathResult};
 use crate::{MatchDiagnostics, MatchMode, MatchOperator};
+
+/// Upper bound on candidate examples returned in [`DetailedStubMatchResult::failed_examples`].
+pub const MATCH_DIAG_MAX_EXAMPLES: usize = 5;
+
+/// Upper bound on failed conditions recorded per example in [`ExampleFailureDetail::failed`].
+pub const MATCH_DIAG_MAX_CONDITIONS: usize = 6;
+
+/// Upper bound on undefined variable names recorded per failed condition.
+pub const MATCH_DIAG_MAX_VARS: usize = 4;
 
 /// Case-insensitive lookup helper for HTTP headers and gRPC metadata maps.
 #[must_use]
@@ -44,6 +53,10 @@ pub struct MatchRequest {
     pub metadata: BTreeMap<String, String>,
     /// Optional decoded JSON request or response body.
     pub body: Option<Value>,
+    /// Optional raw request body text used for `$raw` / `raw_body` matching.
+    pub raw_body: Option<String>,
+    /// Optional detected request body format (`json`, `form_urlencoded`, `multipart_form_data`, `xml`, `text`, `empty`).
+    pub body_format: Option<String>,
     /// Optional HTTP status code (for response assertions).
     pub status: Option<u16>,
     /// Optional gRPC status code (e.g. `"OK"`).
@@ -52,22 +65,49 @@ pub struct MatchRequest {
     pub vars: BTreeMap<String, Value>,
 }
 
+impl MatchRequest {
+    /// Populates `body`, `raw_body`, and `body_format` from a unified [`ParsedRequestBody`].
+    #[must_use]
+    pub fn with_parsed_body(mut self, parsed: &ParsedRequestBody) -> Self {
+        self.body = parsed.structured.clone();
+        self.raw_body = if parsed.raw_text.is_empty() {
+            None
+        } else {
+            Some(parsed.raw_text.clone())
+        };
+        self.body_format = Some(parsed.format.as_str().to_owned());
+        self
+    }
+
+    fn allows_stringly_scalars(&self) -> bool {
+        matches!(
+            self.body_format.as_deref(),
+            Some("form_urlencoded" | "multipart_form_data" | "xml")
+        )
+    }
+}
+
 /// Single predicate rule comparing an extracted request target against an expected operand.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PredicateRule {
-    /// Extraction target (e.g. `"jsonpath:$.currency"`, `"header:x-tenant"`, `"status"`).
+    /// Extraction target (e.g. `"jsonpath:$.currency"`, `"header:x-tenant"`, `"raw_body"`, `"status"`).
     pub target: String,
     /// Comparison operator.
     pub operator: MatchOperator,
     /// Expected operand (optional for `exists` / `absent`).
     #[serde(default)]
     pub expected: Option<Value>,
+    /// Whether string / regex comparisons ignore case.
+    #[serde(default, alias = "caseInsensitive")]
+    pub case_insensitive: bool,
 }
 
 /// Candidate mock stub competing to handle a matched route.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct StubCandidate {
+    /// Optional stable example identifier (e.g. UUID string) echoed in failure diagnostics.
+    pub example_id: Option<String>,
     /// Stub identifier or example name.
     pub name: String,
     /// Logical combinator across `predicates`.
@@ -76,6 +116,8 @@ pub struct StubCandidate {
     pub is_default: bool,
     /// Tie-breaker when specificity scores are equal (lower wins).
     pub sort_order: i32,
+    /// Whether any rule was explicitly skipped because `enabled: false` / `disabled: true`.
+    pub had_disabled_predicates: bool,
     /// Predicate rules evaluated against the incoming request.
     pub predicates: Vec<PredicateRule>,
 }
@@ -85,12 +127,21 @@ impl StubCandidate {
     #[must_use]
     pub fn new(name: impl Into<String>, match_mode: MatchMode) -> Self {
         Self {
+            example_id: None,
             name: name.into(),
             match_mode,
             is_default: false,
             sort_order: 0,
+            had_disabled_predicates: false,
             predicates: Vec::new(),
         }
+    }
+
+    /// Sets the optional example ID echoed in structured failure diagnostics.
+    #[must_use]
+    pub fn with_example_id(mut self, example_id: impl Into<String>) -> Self {
+        self.example_id = Some(example_id.into());
+        self
     }
 
     /// Constructs a [`StubCandidate`] from optional header, query, path-param, and body maps.
@@ -107,10 +158,12 @@ impl StubCandidate {
         match_body: Option<&BTreeMap<String, Value>>,
     ) -> Self {
         Self {
+            example_id: None,
             name: name.into(),
             match_mode,
             is_default,
             sort_order,
+            had_disabled_predicates: false,
             predicates: Vec::new(),
         }
         .with_maps(match_headers, match_query, match_path_params, match_body)
@@ -127,55 +180,124 @@ impl StubCandidate {
     ) -> Self {
         if let Some(headers) = match_headers {
             for (k, v) in headers {
-                self.predicates
-                    .push(rule_from_map_entry(format!("header:{k}"), v));
+                if let Some(rule) = rule_from_map_entry(format!("header:{k}"), v) {
+                    self.predicates.push(rule);
+                } else {
+                    self.had_disabled_predicates = true;
+                }
             }
         }
         if let Some(query) = match_query {
             for (k, v) in query {
-                self.predicates
-                    .push(rule_from_map_entry(format!("query:{k}"), v));
+                if let Some(rule) = rule_from_map_entry(format!("query:{k}"), v) {
+                    self.predicates.push(rule);
+                } else {
+                    self.had_disabled_predicates = true;
+                }
             }
         }
         if let Some(params) = match_path_params {
             for (k, v) in params {
-                self.predicates
-                    .push(rule_from_map_entry(format!("path_param:{k}"), v));
+                if let Some(rule) = rule_from_map_entry(format!("path_param:{k}"), v) {
+                    self.predicates.push(rule);
+                } else {
+                    self.had_disabled_predicates = true;
+                }
             }
         }
         if let Some(body) = match_body {
             for (k, v) in body {
-                let target = if k.starts_with("jsonpath:") {
-                    k.clone()
-                } else if k.starts_with('$') {
-                    format!("jsonpath:{k}")
-                } else if k
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                    && !k.is_empty()
-                {
-                    format!("jsonpath:$.{k}")
+                let target = normalize_body_target(k);
+                if let Some(rule) = rule_from_map_entry(target, v) {
+                    self.predicates.push(rule);
                 } else {
-                    let escaped = k.replace('\\', "\\\\").replace('\'', "\\'");
-                    format!("jsonpath:$['{escaped}']")
-                };
-                self.predicates.push(rule_from_map_entry(target, v));
+                    self.had_disabled_predicates = true;
+                }
             }
         }
         self
     }
 }
 
-fn rule_from_map_entry(target: String, spec: &Value) -> PredicateRule {
+fn is_shorthand_path(key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let bytes = key.as_bytes();
+    if bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' || key.contains("..") {
+        return false;
+    }
+    if key.contains('\'') || key.contains('"') || key.contains('\\') || key.contains('$') {
+        return false;
+    }
+    if key.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut bracket_depth = 0usize;
+    for ch in key.chars() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
+            }
+            c if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '@' | '#' | '*' | ':') => {}
+            _ => return false,
+        }
+    }
+    bracket_depth == 0
+}
+
+fn normalize_body_target(k: &str) -> String {
+    let trimmed = k.trim();
+    if trimmed == "$raw" || trimmed == "raw_body" {
+        return "raw_body".to_owned();
+    }
+    if trimmed.starts_with("jsonpath:") {
+        return trimmed.to_owned();
+    }
+    if trimmed.starts_with('$') {
+        return format!("jsonpath:{trimmed}");
+    }
+    if is_shorthand_path(trimmed) {
+        return format!("jsonpath:$.{trimmed}");
+    }
+    let escaped = k.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("jsonpath:$['{escaped}']")
+}
+
+fn is_rule_disabled(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("enabled").and_then(Value::as_bool) == Some(false)
+        || obj.get("disabled").and_then(Value::as_bool) == Some(true)
+}
+
+fn rule_case_insensitive(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("caseInsensitive")
+        .or_else(|| obj.get("case_insensitive"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn rule_from_map_entry(target: String, spec: &Value) -> Option<PredicateRule> {
     if let Value::Object(obj) = spec {
+        if is_rule_disabled(obj) {
+            return None;
+        }
+        let case_insensitive = rule_case_insensitive(obj);
         if let Some(op_val) = obj.get("operator") {
             if let Ok(operator) = serde_json::from_value::<MatchOperator>(op_val.clone()) {
-                let expected = obj.get("expected").or_else(|| obj.get("value")).cloned();
-                return PredicateRule {
+                let expected = match operator {
+                    MatchOperator::Exists | MatchOperator::Absent => None,
+                    _ => obj.get("expected").or_else(|| obj.get("value")).cloned(),
+                };
+                return Some(PredicateRule {
                     target,
                     operator,
                     expected,
-                };
+                    case_insensitive,
+                });
             }
         }
         if obj.len() == 1 {
@@ -187,21 +309,23 @@ fn rule_from_map_entry(target: String, spec: &Value) -> PredicateRule {
                         MatchOperator::Exists | MatchOperator::Absent => None,
                         _ => Some(val.clone()),
                     };
-                    return PredicateRule {
+                    return Some(PredicateRule {
                         target,
                         operator,
                         expected,
-                    };
+                        case_insensitive: false,
+                    });
                 }
             }
         }
     }
 
-    PredicateRule {
+    Some(PredicateRule {
         target,
         operator: MatchOperator::EqualTo,
         expected: Some(spec.clone()),
-    }
+        case_insensitive: false,
+    })
 }
 
 /// Outcome of evaluating a single [`PredicateRule`].
@@ -211,6 +335,77 @@ pub struct RuleEvalResult {
     pub matched: bool,
     /// Diagnostics collected during evaluation.
     pub diagnostics: MatchDiagnostics,
+}
+
+/// Structured failure category emitted by [`match_stub_detailed`] (never contains values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedConditionKind {
+    /// Required target field was absent from the request.
+    Missing,
+    /// Target field was present when `absent` was expected.
+    Unexpected,
+    /// Value comparison did not pass the configured operator.
+    Mismatch,
+    /// Dynamic `${vars.*}` expectation referenced an undefined variable.
+    VariableUndefined,
+    /// Rule target JSONPath, regex, or template expression was invalid.
+    BadExpr,
+}
+
+/// Zero-value-leak detail for a single failed predicate rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FailedConditionDetail {
+    /// Logical group: `"headers"`, `"query"`, `"path"`, or `"body"`.
+    pub group: String,
+    /// Field or JSONPath key name (never a value).
+    pub key: String,
+    /// Operator name (`equalTo`, `contains`, ...).
+    pub operator: String,
+    /// Failure category.
+    pub kind: FailedConditionKind,
+    /// Undefined variable names referenced by `${...}` (empty unless `VariableUndefined`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_vars: Vec<String>,
+}
+
+/// Zero-value-leak diagnostic entry for a single candidate example that failed to match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExampleFailureDetail {
+    /// Optional stable example ID (UUID string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_id: Option<String>,
+    /// Example display name.
+    pub name: String,
+    /// Whether this candidate is marked `is_default`.
+    pub is_default: bool,
+    /// Logical combinator (`"all"` or `"any"`).
+    pub mode: String,
+    /// `"conditions_failed"` or `"no_enabled_conditions"`.
+    pub reason: String,
+    /// Bounded list of failed conditions (at most [`MATCH_DIAG_MAX_CONDITIONS`]).
+    pub failed: Vec<FailedConditionDetail>,
+    /// Whether additional failed conditions were truncated.
+    pub failed_truncated: bool,
+}
+
+/// Full outcome of [`match_stub_detailed`], including zero-value-leak per-example failure details.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DetailedStubMatchResult {
+    /// Whether any candidate stub matched.
+    pub matched: bool,
+    /// Name of the winning stub, if any.
+    pub stub_name: Option<String>,
+    /// Optional ID of the winning stub, if set.
+    pub stub_example_id: Option<String>,
+    /// Whether the winning stub is marked `is_default`.
+    pub is_default: bool,
+    /// Diagnostics collected across stub evaluation.
+    pub diagnostics: MatchDiagnostics,
+    /// Per-example failure trace (empty when matched, bounded to [`MATCH_DIAG_MAX_EXAMPLES`]).
+    pub failed_examples: Vec<ExampleFailureDetail>,
+    /// Whether additional failed examples were truncated.
+    pub truncated: bool,
 }
 
 /// Outcome of selecting the most specific matching [`StubCandidate`].
@@ -262,64 +457,134 @@ fn numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     }
 }
 
-fn json_equal(a: &Value, b: &Value) -> bool {
+fn scalar_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+        _ => None,
+    }
+}
+
+fn json_equal_opts(a: &Value, b: &Value, case_insensitive: bool, loose_scalars: bool) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(ab), Value::Bool(bb)) => ab == bb,
         (Value::Number(an), Value::Number(bn)) => numbers_equal(an, bn),
-        (Value::String(as_), Value::String(bs)) => as_ == bs,
+        (Value::String(as_), Value::String(bs)) => {
+            if case_insensitive {
+                as_.to_lowercase() == bs.to_lowercase()
+            } else {
+                as_ == bs
+            }
+        }
+        (Value::String(as_), other) if loose_scalars => scalar_to_string(other).is_some_and(|bs| {
+            if case_insensitive {
+                as_.to_lowercase() == bs.to_lowercase()
+            } else {
+                as_ == &bs
+            }
+        }),
         (Value::Array(aa), Value::Array(ba)) => {
-            aa.len() == ba.len() && aa.iter().zip(ba.iter()).all(|(x, y)| json_equal(x, y))
+            aa.len() == ba.len()
+                && aa
+                    .iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| json_equal_opts(x, y, case_insensitive, loose_scalars))
         }
         (Value::Object(ao), Value::Object(bo)) => {
             ao.len() == bo.len()
-                && ao
-                    .iter()
-                    .all(|(k, v)| bo.get(k).is_some_and(|bv| json_equal(v, bv)))
+                && ao.iter().all(|(k, v)| {
+                    bo.get(k)
+                        .is_some_and(|bv| json_equal_opts(v, bv, case_insensitive, loose_scalars))
+                })
         }
         _ => false,
     }
 }
 
-fn value_contains(actual: &Value, expected: &Value) -> Option<bool> {
+fn value_contains_opts(
+    actual: &Value,
+    expected: &Value,
+    case_insensitive: bool,
+    loose_scalars: bool,
+) -> Option<bool> {
     match (actual, expected) {
-        (Value::String(haystack), Value::String(needle)) => {
-            Some(haystack.contains(needle.as_str()))
+        (Value::String(haystack), Value::String(needle)) => Some(if case_insensitive {
+            haystack.to_lowercase().contains(&needle.to_lowercase())
+        } else {
+            haystack.contains(needle.as_str())
+        }),
+        (Value::String(haystack), other) if loose_scalars => {
+            let needle = scalar_to_string(other)?;
+            Some(if case_insensitive {
+                haystack.to_lowercase().contains(&needle.to_lowercase())
+            } else {
+                haystack.contains(&needle)
+            })
         }
-        (Value::Array(items), needle) => Some(items.iter().any(|item| json_equal(item, needle))),
-        (Value::Object(map), Value::String(key)) => Some(map.contains_key(key)),
-        (Value::Object(map), Value::Object(sub)) => Some(
-            sub.iter()
-                .all(|(k, v)| map.get(k).is_some_and(|av| json_equal(av, v))),
+        (Value::Array(items), needle) => Some(
+            items
+                .iter()
+                .any(|item| json_equal_opts(item, needle, case_insensitive, loose_scalars)),
         ),
+        (Value::Object(map), Value::String(key)) => Some(if case_insensitive {
+            let target = key.to_lowercase();
+            map.keys().any(|k| k.to_lowercase() == target)
+        } else {
+            map.contains_key(key)
+        }),
+        (Value::Object(map), Value::Object(sub)) => Some(sub.iter().all(|(k, v)| {
+            map.get(k)
+                .is_some_and(|av| json_equal_opts(av, v, case_insensitive, loose_scalars))
+        })),
         _ => None,
     }
 }
 
-/// Evaluates a [`MatchOperator`] against a resolved target value and optional expected operand.
+/// Evaluates a [`MatchOperator`] against a resolved target value and optional expected operand
+/// using strict JSON typing and case-sensitive comparison.
 pub fn evaluate_operator(
     actual: &JsonPathResult<'_>,
     operator: MatchOperator,
     expected: Option<&Value>,
     diagnostics: &mut MatchDiagnostics,
 ) -> bool {
+    evaluate_operator_with_options(actual, operator, expected, false, false, diagnostics)
+}
+
+/// Evaluates a [`MatchOperator`] with optional case-insensitive comparison and loose scalar
+/// matching (for untyped `form_urlencoded` / `multipart_form_data` / `xml` payloads).
+pub fn evaluate_operator_with_options(
+    actual: &JsonPathResult<'_>,
+    operator: MatchOperator,
+    expected: Option<&Value>,
+    case_insensitive: bool,
+    loose_scalars: bool,
+    diagnostics: &mut MatchDiagnostics,
+) -> bool {
     match operator {
         MatchOperator::Exists => actual.is_present(),
         MatchOperator::Absent => actual.is_absent(),
         MatchOperator::EqualTo => match (actual.as_value(), expected) {
-            (Some(act), Some(exp)) => json_equal(act, exp),
+            (Some(act), Some(exp)) => json_equal_opts(act, exp, case_insensitive, loose_scalars),
             _ => false,
         },
         MatchOperator::NotEqual => match (actual.as_value(), expected) {
-            (Some(act), Some(exp)) => !json_equal(act, exp),
+            (Some(act), Some(exp)) => !json_equal_opts(act, exp, case_insensitive, loose_scalars),
             _ => false,
         },
         MatchOperator::Contains => match (actual.as_value(), expected) {
-            (Some(act), Some(exp)) => value_contains(act, exp).unwrap_or(false),
+            (Some(act), Some(exp)) => {
+                value_contains_opts(act, exp, case_insensitive, loose_scalars).unwrap_or(false)
+            }
             _ => false,
         },
         MatchOperator::NotContains => match (actual.as_value(), expected) {
-            (Some(act), Some(exp)) => value_contains(act, exp).is_some_and(|hit| !hit),
+            (Some(act), Some(exp)) => {
+                value_contains_opts(act, exp, case_insensitive, loose_scalars)
+                    .is_some_and(|hit| !hit)
+            }
             _ => false,
         },
         MatchOperator::Matches => {
@@ -329,7 +594,7 @@ pub fn evaluate_operator(
                 diagnostics.errors.push(err);
                 return false;
             };
-            let re = match compile_linear_regex(pattern) {
+            let re = match compile_linear_regex_opts(pattern, case_insensitive) {
                 Ok(re) => re,
                 Err(err) => {
                     diagnostics.reasons.push(err.en.clone());
@@ -407,6 +672,25 @@ fn resolve_target<'a>(
         "body" => Ok(request.body.as_ref().map_or(JsonPathResult::Absent, |b| {
             JsonPathResult::Present(Cow::Borrowed(b))
         })),
+        "raw_body" | "$raw" => {
+            if let Some(raw) = request.raw_body.as_ref().filter(|s| !s.is_empty()) {
+                Ok(JsonPathResult::Present(Cow::Owned(Value::String(
+                    raw.clone(),
+                ))))
+            } else if let Some(b) = request.body.as_ref() {
+                let s = match b {
+                    Value::String(str_val) => str_val.clone(),
+                    other => serde_json::to_string(other).unwrap_or_default(),
+                };
+                if s.is_empty() {
+                    Ok(JsonPathResult::Absent)
+                } else {
+                    Ok(JsonPathResult::Present(Cow::Owned(Value::String(s))))
+                }
+            } else {
+                Ok(JsonPathResult::Absent)
+            }
+        }
         other => {
             diagnostics.reasons.push(format!(
                 "unknown predicate target `{other}` resolved as absent"
@@ -440,11 +724,35 @@ fn eval_jsonpath_against_body<'a>(
     }
 }
 
+fn extract_undefined_var_names(raw: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let expr = after[..end].trim();
+        let candidate: String = expr
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            .collect();
+        if !candidate.is_empty() && !vars.contains(&candidate) {
+            vars.push(candidate);
+            if vars.len() >= MATCH_DIAG_MAX_VARS {
+                break;
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    vars
+}
+
 fn resolve_expected(
     request: &MatchRequest,
     expected: Option<&Value>,
     diagnostics: &mut MatchDiagnostics,
-) -> Result<Option<Value>, ()> {
+) -> Result<Option<Value>, FailedConditionKind> {
     match expected {
         Some(Value::String(raw)) if raw.contains("${") => {
             let ctx = json!({
@@ -458,10 +766,15 @@ fn resolve_expected(
             match TemplateEngine::new().render_string(raw, &ctx) {
                 Ok(rendered) => Ok(Some(rendered)),
                 Err(err) => {
+                    let is_undef = err.code == "template.undefined_variable";
                     let wrapped = template_eval_failed(&err.to_string());
                     diagnostics.reasons.push(wrapped.en.clone());
                     diagnostics.errors.push(wrapped);
-                    Err(())
+                    Err(if is_undef {
+                        FailedConditionKind::VariableUndefined
+                    } else {
+                        FailedConditionKind::BadExpr
+                    })
                 }
             }
         }
@@ -470,38 +783,153 @@ fn resolve_expected(
     }
 }
 
-/// Evaluates a single [`PredicateRule`] against a [`MatchRequest`].
-#[must_use]
-pub fn evaluate_rule(request: &MatchRequest, rule: &PredicateRule) -> RuleEvalResult {
+fn split_target_group_and_key(target: &str) -> (&'static str, String) {
+    if let Some(name) = target.strip_prefix("header:") {
+        return ("headers", name.to_owned());
+    }
+    if let Some(name) = target.strip_prefix("metadata:") {
+        return ("headers", name.to_owned());
+    }
+    if let Some(name) = target.strip_prefix("query:") {
+        return ("query", name.to_owned());
+    }
+    if let Some(name) = target.strip_prefix("path_param:") {
+        return ("path", name.to_owned());
+    }
+    if target == "raw_body" || target == "$raw" {
+        return ("body", "$raw".to_owned());
+    }
+    if let Some(expr) = target.strip_prefix("jsonpath:") {
+        let short = expr.strip_prefix("$.").unwrap_or(expr);
+        return ("body", short.to_owned());
+    }
+    if let Some(short) = target.strip_prefix("$.") {
+        return ("body", short.to_owned());
+    }
+    ("body", target.to_owned())
+}
+
+fn operator_wire_name(op: MatchOperator) -> &'static str {
+    match op {
+        MatchOperator::EqualTo => "equalTo",
+        MatchOperator::NotEqual => "notEqual",
+        MatchOperator::Contains => "contains",
+        MatchOperator::NotContains => "notContains",
+        MatchOperator::Matches => "matches",
+        MatchOperator::Exists => "exists",
+        MatchOperator::Absent => "absent",
+    }
+}
+
+fn evaluate_rule_with_kind(
+    request: &MatchRequest,
+    rule: &PredicateRule,
+) -> (RuleEvalResult, Option<FailedConditionDetail>) {
     let mut diagnostics = MatchDiagnostics::default();
+    let (group, key) = split_target_group_and_key(&rule.target);
+    let op_name = operator_wire_name(rule.operator).to_owned();
+
     let Ok(actual) = resolve_target(request, &rule.target, &mut diagnostics) else {
-        return RuleEvalResult {
-            matched: false,
-            diagnostics,
-        };
-    };
-    let Ok(expected) = resolve_expected(request, rule.expected.as_ref(), &mut diagnostics) else {
-        return RuleEvalResult {
-            matched: false,
-            diagnostics,
-        };
+        return (
+            RuleEvalResult {
+                matched: false,
+                diagnostics,
+            },
+            Some(FailedConditionDetail {
+                group: group.to_owned(),
+                key,
+                operator: op_name,
+                kind: FailedConditionKind::BadExpr,
+                missing_vars: Vec::new(),
+            }),
+        );
     };
 
-    let matched = evaluate_operator(&actual, rule.operator, expected.as_ref(), &mut diagnostics);
+    let expected = match resolve_expected(request, rule.expected.as_ref(), &mut diagnostics) {
+        Ok(val) => val,
+        Err(kind) => {
+            let missing_vars = if kind == FailedConditionKind::VariableUndefined {
+                rule.expected
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(extract_undefined_var_names)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            return (
+                RuleEvalResult {
+                    matched: false,
+                    diagnostics,
+                },
+                Some(FailedConditionDetail {
+                    group: group.to_owned(),
+                    key,
+                    operator: op_name,
+                    kind,
+                    missing_vars,
+                }),
+            );
+        }
+    };
+
+    let loose_scalars = request.allows_stringly_scalars();
+    let prev_errors = diagnostics.errors.len();
+    let matched = evaluate_operator_with_options(
+        &actual,
+        rule.operator,
+        expected.as_ref(),
+        rule.case_insensitive,
+        loose_scalars,
+        &mut diagnostics,
+    );
     diagnostics.matched = matched;
     diagnostics.reasons.push(format!(
         "rule `{}` {:?} => {}",
         rule.target, rule.operator, matched
     ));
 
-    RuleEvalResult {
-        matched,
-        diagnostics,
-    }
+    let failure = if matched {
+        None
+    } else {
+        let kind = if diagnostics.errors.len() > prev_errors {
+            FailedConditionKind::BadExpr
+        } else if rule.operator == MatchOperator::Absent && actual.is_present() {
+            FailedConditionKind::Unexpected
+        } else if actual.is_absent() {
+            FailedConditionKind::Missing
+        } else {
+            FailedConditionKind::Mismatch
+        };
+        Some(FailedConditionDetail {
+            group: group.to_owned(),
+            key,
+            operator: op_name,
+            kind,
+            missing_vars: Vec::new(),
+        })
+    };
+
+    (
+        RuleEvalResult {
+            matched,
+            diagnostics,
+        },
+        failure,
+    )
+}
+
+/// Evaluates a single [`PredicateRule`] against a [`MatchRequest`].
+#[must_use]
+pub fn evaluate_rule(request: &MatchRequest, rule: &PredicateRule) -> RuleEvalResult {
+    evaluate_rule_with_kind(request, rule).0
 }
 
 fn score_stub(candidate: &StubCandidate, passed_count: usize) -> Option<u32> {
     let total = candidate.predicates.len();
+    if total == 0 && !candidate.is_default && candidate.had_disabled_predicates {
+        return None;
+    }
     let passed = if total == 0 {
         true
     } else {
@@ -534,29 +962,60 @@ fn score_stub(candidate: &StubCandidate, passed_count: usize) -> Option<u32> {
     Some(score)
 }
 
-/// Selects the highest-specificity matching [`StubCandidate`] for `request`.
-///
-/// Specificity ordering: `!is_default DESC -> score DESC -> sort_order ASC -> name ASC`.
-/// `MatchMode::All` with `k >= 1` passing predicates scores `1000 + k * 10`;
-/// `MatchMode::Any` with `m >= 1` passing predicates scores `m * 5`;
-/// empty non-default stubs score `1`; default stubs score `0`.
+/// Selects the highest-specificity matching [`StubCandidate`] for `request` and returns a
+/// zero-value-leak per-example failure breakdown when no candidate matches.
 #[must_use]
-pub fn match_stub(candidates: &[StubCandidate], request: &MatchRequest) -> StubMatchResult {
+pub fn match_stub_detailed(
+    candidates: &[StubCandidate],
+    request: &MatchRequest,
+) -> DetailedStubMatchResult {
     let mut diagnostics = MatchDiagnostics::default();
     let mut hits: Vec<(&StubCandidate, u32)> = Vec::new();
+    let mut failed_examples: Vec<ExampleFailureDetail> = Vec::new();
+    let mut truncated = false;
 
     for candidate in candidates {
         let mut passed_count = 0usize;
+        let mut cond_failures: Vec<FailedConditionDetail> = Vec::new();
+        let mut failed_truncated = false;
+
         for rule in &candidate.predicates {
-            let res = evaluate_rule(request, rule);
+            let (res, failure_opt) = evaluate_rule_with_kind(request, rule);
             if res.matched {
                 passed_count += 1;
+            } else if let Some(detail) = failure_opt {
+                if cond_failures.len() < MATCH_DIAG_MAX_CONDITIONS {
+                    cond_failures.push(detail);
+                } else {
+                    failed_truncated = true;
+                }
             }
             diagnostics.errors.extend(res.diagnostics.errors);
         }
 
         if let Some(score) = score_stub(candidate, passed_count) {
             hits.push((candidate, score));
+        } else if failed_examples.len() < MATCH_DIAG_MAX_EXAMPLES {
+            let reason = if candidate.predicates.is_empty() && candidate.had_disabled_predicates {
+                "no_enabled_conditions"
+            } else {
+                "conditions_failed"
+            };
+            let mode = match candidate.match_mode {
+                MatchMode::All => "all",
+                MatchMode::Any => "any",
+            };
+            failed_examples.push(ExampleFailureDetail {
+                example_id: candidate.example_id.clone(),
+                name: candidate.name.clone(),
+                is_default: candidate.is_default,
+                mode: mode.to_owned(),
+                reason: reason.to_owned(),
+                failed: cond_failures,
+                failed_truncated,
+            });
+        } else {
+            truncated = true;
         }
     }
 
@@ -574,9 +1033,11 @@ pub fn match_stub(candidates: &[StubCandidate], request: &MatchRequest) -> StubM
             "no stub matched {} {}",
             request.method, request.path
         ));
-        return StubMatchResult {
+        return DetailedStubMatchResult {
             diagnostics,
-            ..StubMatchResult::default()
+            failed_examples,
+            truncated,
+            ..DetailedStubMatchResult::default()
         };
     };
 
@@ -588,11 +1049,31 @@ pub fn match_stub(candidates: &[StubCandidate], request: &MatchRequest) -> StubM
         winner.name, winner.is_default, score, winner.sort_order
     ));
 
-    StubMatchResult {
+    DetailedStubMatchResult {
         matched: true,
         stub_name: Some(winner.name.clone()),
+        stub_example_id: winner.example_id.clone(),
         is_default: winner.is_default,
         diagnostics,
+        failed_examples: Vec::new(),
+        truncated: false,
+    }
+}
+
+/// Selects the highest-specificity matching [`StubCandidate`] for `request`.
+///
+/// Specificity ordering: `!is_default DESC -> score DESC -> sort_order ASC -> name ASC`.
+/// `MatchMode::All` with `k >= 1` passing predicates scores `1000 + k * 10`;
+/// `MatchMode::Any` with `m >= 1` passing predicates scores `m * 5`;
+/// empty non-default stubs score `1` (unless all rules were explicitly disabled); default stubs score `0`.
+#[must_use]
+pub fn match_stub(candidates: &[StubCandidate], request: &MatchRequest) -> StubMatchResult {
+    let detailed = match_stub_detailed(candidates, request);
+    StubMatchResult {
+        matched: detailed.matched,
+        stub_name: detailed.stub_name,
+        is_default: detailed.is_default,
+        diagnostics: detailed.diagnostics,
     }
 }
 
@@ -613,6 +1094,7 @@ mod tests {
                 target: "jsonpath:$.currency".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("CNY")),
+                case_insensitive: false,
             },
         );
         assert!(res_eq.matched);
@@ -626,6 +1108,7 @@ mod tests {
                 target: "jsonpath:$.status".to_owned(),
                 operator: MatchOperator::NotEqual,
                 expected: Some(json!("CANCELLED")),
+                case_insensitive: false,
             },
         );
         assert!(res_neq.matched);
@@ -641,6 +1124,7 @@ mod tests {
                 target: "header:user-agent".to_owned(),
                 operator: MatchOperator::Contains,
                 expected: Some(json!("SimMock")),
+                case_insensitive: false,
             },
         );
         assert!(res_contains.matched);
@@ -654,6 +1138,7 @@ mod tests {
                 target: "jsonpath:$.note".to_owned(),
                 operator: MatchOperator::NotContains,
                 expected: Some(json!("test")),
+                case_insensitive: false,
             },
         );
         assert!(!res_not_contains.matched);
@@ -667,6 +1152,7 @@ mod tests {
                 target: "jsonpath:$.order_no".to_owned(),
                 operator: MatchOperator::Matches,
                 expected: Some(json!("^ORD-[0-9]{6}$")),
+                case_insensitive: false,
             },
         );
         assert!(res_matches.matched);
@@ -680,6 +1166,7 @@ mod tests {
                 target: "jsonpath:$.order_no".to_owned(),
                 operator: MatchOperator::Matches,
                 expected: Some(json!("^ORD-[0-9")),
+                case_insensitive: false,
             },
         );
         assert!(!res_bad_regex.matched);
@@ -698,6 +1185,7 @@ mod tests {
                 target: "jsonpath:$.trace_id".to_owned(),
                 operator: MatchOperator::Exists,
                 expected: None,
+                case_insensitive: false,
             },
         );
         assert!(res_exists.matched);
@@ -711,6 +1199,7 @@ mod tests {
                 target: "jsonpath:$.debug_token".to_owned(),
                 operator: MatchOperator::Absent,
                 expected: None,
+                case_insensitive: false,
             },
         );
         assert!(res_absent.matched);
@@ -831,6 +1320,7 @@ mod tests {
                     target: target.to_owned(),
                     operator: MatchOperator::EqualTo,
                     expected: Some(expected),
+                    case_insensitive: false,
                 },
             );
             assert!(res.matched, "target `{target}` failed: {res:?}");
@@ -844,6 +1334,7 @@ mod tests {
                     target: "query:DRY".to_owned(),
                     operator: MatchOperator::Exists,
                     expected: None,
+                    case_insensitive: false,
                 },
             )
             .matched
@@ -866,6 +1357,7 @@ mod tests {
                 target: "header:x-tenant-id".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("${vars.expected_tenant}")),
+                case_insensitive: false,
             },
         );
         assert!(res.matched);
@@ -877,6 +1369,7 @@ mod tests {
                 target: "jsonpath:$.count".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("${vars.expected_count}")),
+                case_insensitive: false,
             },
         );
         assert!(num_res.matched);
@@ -887,6 +1380,7 @@ mod tests {
                 target: "header:x-tenant-id".to_owned(),
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!("${vars.missing_var}")),
+                case_insensitive: false,
             },
         );
         assert!(!err_res.matched);
@@ -973,17 +1467,21 @@ mod tests {
     #[test]
     fn stub_tie_breakers_and_operator_object_maps() {
         let a = StubCandidate {
+            example_id: None,
             name: "b-stub".to_owned(),
             match_mode: MatchMode::All,
             is_default: false,
             sort_order: 2,
+            had_disabled_predicates: false,
             predicates: vec![],
         };
         let b = StubCandidate {
+            example_id: None,
             name: "a-stub".to_owned(),
             match_mode: MatchMode::All,
             is_default: false,
             sort_order: 1,
+            had_disabled_predicates: false,
             predicates: vec![],
         };
         let res = match_stub(&[a, b], &MatchRequest::default());
@@ -1068,6 +1566,7 @@ mod tests {
                 target: "jsonpath:$.items[*].id".to_owned(),
                 operator: MatchOperator::Contains,
                 expected: Some(json!(2.0)),
+                case_insensitive: false,
             },
         );
         assert!(wildcard_rule.matched);
@@ -1084,6 +1583,7 @@ mod tests {
                 target: "jsonpath:$..[".to_owned(),
                 operator: MatchOperator::Exists,
                 expected: None,
+                case_insensitive: false,
             },
         );
         assert!(!res.matched);
@@ -1096,6 +1596,7 @@ mod tests {
                 target: "jsonpath:$..[".to_owned(),
                 operator: MatchOperator::Absent,
                 expected: None,
+                case_insensitive: false,
             },
         );
         assert!(!res_no_body.matched);
@@ -1104,5 +1605,223 @@ mod tests {
             res_no_body.diagnostics.errors[0].code,
             "matcher.invalid_jsonpath"
         );
+    }
+
+    #[test]
+    fn multiformat_shorthand_raw_case_insensitive_disabled_and_detailed_diag() {
+        // 1. x-www-form-urlencoded + loose scalar + shorthand path
+        let form_headers = BTreeMap::from([(
+            "Content-Type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        )]);
+        let parsed_form = simmock_template::parse_request_body(
+            &form_headers,
+            b"requisitionNo=RK202405000&count=5",
+        );
+        let req = MatchRequest {
+            method: "POST".to_owned(),
+            path: "/wms/physical-id/query".to_owned(),
+            headers: form_headers,
+            ..MatchRequest::default()
+        }
+        .with_parsed_body(&parsed_form);
+
+        let stub_form = StubCandidate::from_maps(
+            "form-hit",
+            MatchMode::All,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&BTreeMap::from([
+                (
+                    "requisitionNo".to_owned(),
+                    json!({"operator": "equalTo", "value": "rk202405000", "caseInsensitive": true}),
+                ),
+                (
+                    "count".to_owned(),
+                    json!({"operator": "equalTo", "value": 5}),
+                ),
+            ])),
+        );
+        assert!(match_stub(&[stub_form], &req).matched);
+
+        // 2. multipart/form-data text + file metadata
+        let mp_headers = BTreeMap::from([(
+            "Content-Type".to_owned(),
+            "multipart/form-data; boundary=xyz".to_owned(),
+        )]);
+        let mp_body = "--xyz\r\nContent-Disposition: form-data; name=\"order\"; \r\n\r\nSO-1\r\n--xyz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.pdf\"\r\nContent-Type: application/pdf\r\n\r\nPDFBYTES\r\n--xyz--\r\n";
+        let parsed_mp = simmock_template::parse_request_body(&mp_headers, mp_body.as_bytes());
+        let mp_req = MatchRequest {
+            method: "POST".to_owned(),
+            path: "/upload".to_owned(),
+            headers: mp_headers,
+            ..MatchRequest::default()
+        }
+        .with_parsed_body(&parsed_mp);
+        let mp_stub = StubCandidate::from_maps(
+            "mp-hit",
+            MatchMode::All,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&BTreeMap::from([
+                ("order".to_owned(), json!("SO-1")),
+                ("file.filename".to_owned(), json!("a.pdf")),
+            ])),
+        );
+        assert!(match_stub(&[mp_stub], &mp_req).matched);
+
+        // 3. $raw matching on plain text
+        let text_headers = BTreeMap::from([("Content-Type".to_owned(), "text/plain".to_owned())]);
+        let parsed_text =
+            simmock_template::parse_request_body(&text_headers, b"2026 ERROR something failed");
+        let text_req = MatchRequest::default().with_parsed_body(&parsed_text);
+        let raw_stub = StubCandidate::from_maps(
+            "raw-hit",
+            MatchMode::All,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&BTreeMap::from([(
+                "$raw".to_owned(),
+                json!({"operator": "contains", "value": "error", "caseInsensitive": true}),
+            )])),
+        );
+        assert!(match_stub(&[raw_stub], &text_req).matched);
+
+        // 4. All rules disabled on non-default stub must not match, and detailed diag leaks no values.
+        let disabled_stub = StubCandidate::from_maps(
+            "all-disabled",
+            MatchMode::All,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&BTreeMap::from([(
+                "secretField".to_owned(),
+                json!({"operator": "equalTo", "value": "TOP_SECRET_999", "enabled": false}),
+            )])),
+        )
+        .with_example_id("11111111-1111-1111-1111-111111111111");
+        let mismatch_stub = StubCandidate::from_maps(
+            "wrong-val",
+            MatchMode::All,
+            false,
+            1,
+            Some(&BTreeMap::from([(
+                "X-Token".to_owned(),
+                json!({"operator": "equalTo", "value": "EXP_SECRET"}),
+            )])),
+            None,
+            None,
+            Some(&BTreeMap::from([(
+                "requisitionNo".to_owned(),
+                json!({"operator": "equalTo", "value": "OTHER_SECRET"}),
+            )])),
+        )
+        .with_example_id("22222222-2222-2222-2222-222222222222");
+
+        let detailed = match_stub_detailed(&[disabled_stub, mismatch_stub], &req);
+        assert!(!detailed.matched);
+        assert_eq!(detailed.failed_examples.len(), 2);
+        assert_eq!(detailed.failed_examples[0].reason, "no_enabled_conditions");
+        assert_eq!(detailed.failed_examples[1].reason, "conditions_failed");
+        assert_eq!(
+            detailed.failed_examples[1].failed[0].kind,
+            FailedConditionKind::Missing
+        );
+        assert_eq!(
+            detailed.failed_examples[1].failed[1].kind,
+            FailedConditionKind::Mismatch
+        );
+        let serialized = serde_json::to_string(&detailed).expect("serialize");
+        assert!(!serialized.contains("EXP_SECRET"));
+        assert!(!serialized.contains("OTHER_SECRET"));
+        assert!(!serialized.contains("RK202405000"));
+        assert!(!serialized.contains("TOP_SECRET_999"));
+    }
+
+    #[test]
+    fn xml_shorthand_attr_and_text_paths_match() {
+        let xml_headers =
+            BTreeMap::from([("Content-Type".to_owned(), "application/xml".to_owned())]);
+        let parsed = simmock_template::parse_request_body(
+            &xml_headers,
+            br#"<order><item sku="S1">widget</item><item sku="S2">gadget</item></order>"#,
+        );
+        let req = MatchRequest::default().with_parsed_body(&parsed);
+        let stub = StubCandidate::from_maps(
+            "xml-hit",
+            MatchMode::All,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&BTreeMap::from([
+                ("order.item[0].@sku".to_owned(), json!("S1")),
+                ("order.item[1].#text".to_owned(), json!("gadget")),
+            ])),
+        );
+        assert!(match_stub(&[stub], &req).matched);
+    }
+
+    #[test]
+    fn dot_shorthand_json_and_regex_case_insensitive_match() {
+        let req = MatchRequest {
+            body: Some(json!({"user": {"name": "Alice"}})),
+            ..MatchRequest::default()
+        };
+        let stub = StubCandidate::from_maps(
+            "dot-hit",
+            MatchMode::All,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&BTreeMap::from([(
+                "user.name".to_owned(),
+                json!({"operator": "matches", "value": "^alice$", "caseInsensitive": true}),
+            )])),
+        );
+        assert!(match_stub(&[stub], &req).matched);
+    }
+
+    #[test]
+    fn variable_undefined_is_classified_without_value_leak() {
+        let stub = StubCandidate::from_maps(
+            "var-miss",
+            MatchMode::All,
+            false,
+            0,
+            Some(&BTreeMap::from([(
+                "X-Tag".to_owned(),
+                json!({"operator": "equalTo", "value": "${vars.global.api_tag}"}),
+            )])),
+            None,
+            None,
+            None,
+        );
+        let req = MatchRequest {
+            headers: BTreeMap::from([("X-Tag".to_owned(), "secret-actual".to_owned())]),
+            ..MatchRequest::default()
+        };
+        let detailed = match_stub_detailed(&[stub], &req);
+        assert!(!detailed.matched);
+        let cond = &detailed.failed_examples[0].failed[0];
+        assert_eq!(cond.kind, FailedConditionKind::VariableUndefined);
+        assert_eq!(cond.missing_vars, vec!["vars.global.api_tag"]);
+        assert!(!serde_json::to_string(&detailed)
+            .expect("json")
+            .contains("secret-actual"));
     }
 }

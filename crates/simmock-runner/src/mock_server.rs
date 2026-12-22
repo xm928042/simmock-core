@@ -41,8 +41,8 @@ use simmock_protocol::{
     ProtocolKind, SimMockProjectEnvelope, SseEventSpec, WsFrameSpec, WsFrameType, WsRulesSpec,
 };
 use simmock_template::{
-    build_template_context, extract_client_ip_from_headers, BilingualError, GuardedHttpClient,
-    OutboundCaller, OutboundPolicy, TemplateEngine, TemplateRequestContext,
+    build_template_context, extract_client_ip_from_headers, parse_request_body, BilingualError,
+    GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine, TemplateRequestContext,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
@@ -1909,8 +1909,9 @@ async fn handle_sse_request(
             }
         };
 
-    let request_preview = String::from_utf8_lossy(&body_bytes).into_owned();
-    let body_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+    let parsed_body = parse_request_body(&headers, &body_bytes);
+    let request_preview = parsed_body.raw_text.clone();
+    let body_json = parsed_body.json_body_for_template();
 
     let api = &snapshot.project.apis[route_match.api_index];
     let sse_req = SseRequest {
@@ -1939,10 +1940,10 @@ async fn handle_sse_request(
         headers: headers.clone(),
         query: query.clone(),
         path_params: route_match.path_params.clone(),
-        body: body_json.clone(),
         vars: snapshot.active_env_vars.clone(),
         ..MatchRequest::default()
-    };
+    }
+    .with_parsed_body(&parsed_body);
 
     let selected = if accept_ok {
         select_stub_example(api, &stub_match_req)
@@ -2589,8 +2590,11 @@ async fn handle_http_request(
         }
     };
 
-    let request_preview = String::from_utf8_lossy(&body_bytes).into_owned();
-    let body_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+    let parsed_body = parse_request_body(&headers, &body_bytes);
+    let request_preview = parsed_body.raw_text.clone();
+    let body_json = parsed_body.json_body_for_template();
+
+    let mut matched_api_key_on_miss: Option<String> = None;
 
     if let Some((effective_path, route_match)) =
         match_protocol_table(&snapshot.http_table, &method, stripped_path.as_deref())
@@ -2602,10 +2606,10 @@ async fn handle_http_request(
             headers: headers.clone(),
             query: query.clone(),
             path_params: route_match.path_params.clone(),
-            body: body_json.clone(),
             vars: snapshot.active_env_vars.clone(),
             ..MatchRequest::default()
-        };
+        }
+        .with_parsed_body(&parsed_body);
 
         if let Some(stub) = select_stub_example(api, &match_req) {
             let delay_ms = compute_delay_ms(stub);
@@ -2628,9 +2632,9 @@ async fn handle_http_request(
                 metadata: headers.clone(),
                 body_json,
                 raw_body: Some(request_preview.clone()),
+                form: parsed_body.form.clone(),
                 client_ip,
                 vars: snapshot.active_env_vars.clone(),
-                ..TemplateRequestContext::default()
             });
             let faker_locale = non_empty_owned(&snapshot.project.project.faker_locale);
             let mut resp_headers = render_response_headers_async(
@@ -2794,6 +2798,7 @@ async fn handle_http_request(
 
             return build_full_response(status_code, &resp_headers, Bytes::from(rendered));
         }
+        matched_api_key_on_miss = Some(route_match.display_api_key);
     }
 
     // Upstream proxy passthrough on Miss.
@@ -2821,16 +2826,34 @@ async fn handle_http_request(
         .await;
     }
 
-    // Plain 404 Miss.
-    let miss_body = bilingual_error_json(&BilingualError::new(
-        "mock.not_found",
-        format!("未匹配到对应的 Mock 路由或示例桩：`{method} {raw_path}`"),
-        format!(
-            "No matching mock route or stub example found for `{} {}`",
-            sanitize_ascii(&method),
-            sanitize_ascii(&raw_path)
-        ),
-    ));
+    // 406 when route matched but no stub example matched; 404 when no route matched.
+    let (miss_status, miss_body) = if matched_api_key_on_miss.is_some() {
+        (
+            406u16,
+            bilingual_error_json(&BilingualError::new(
+                "mock.stub_not_matched",
+                format!("接口已命中但未匹配到任何示例桩：`{method} {raw_path}`"),
+                format!(
+                    "Route matched but no stub example matched `{} {}`",
+                    sanitize_ascii(&method),
+                    sanitize_ascii(&raw_path)
+                ),
+            )),
+        )
+    } else {
+        (
+            404u16,
+            bilingual_error_json(&BilingualError::new(
+                "mock.not_found",
+                format!("未匹配到对应的 Mock 路由或示例桩：`{method} {raw_path}`"),
+                format!(
+                    "No matching mock route or stub example found for `{} {}`",
+                    sanitize_ascii(&method),
+                    sanitize_ascii(&raw_path)
+                ),
+            )),
+        )
+    };
     let miss_headers = json_content_type_headers();
     emit_traffic(
         &state,
@@ -2840,10 +2863,10 @@ async fn handle_http_request(
             protocol: ProtocolKind::Http,
             method,
             path: raw_path,
-            status_code: 404,
+            status_code: miss_status,
             latency_ms: elapsed_ms(start_instant),
             match_source: MockMatchSource::Miss,
-            matched_api_key: None,
+            matched_api_key: matched_api_key_on_miss,
             matched_example_name: None,
             request_headers: headers,
             response_headers: miss_headers.clone(),
@@ -2852,7 +2875,7 @@ async fn handle_http_request(
             timestamp_utc: Utc::now().to_rfc3339(),
         },
     );
-    build_full_response(404, &miss_headers, Bytes::from(miss_body))
+    build_full_response(miss_status, &miss_headers, Bytes::from(miss_body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5791,6 +5814,137 @@ service Greeter {
             serde_json::from_slice::<Value>(&basic_resp.body).expect("json"),
             json!({"tier": "basic"})
         );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multiformat_body_matching_and_406_stub_miss_on_local_mock_server() {
+        let mut form_stub = base_stub(
+            "form-match",
+            200,
+            r#"{"hit":"form","no":"${request.form.requisitionNo}"}"#,
+        );
+        form_stub.is_default = false;
+        form_stub.match_body.insert(
+            "requisitionNo".to_owned(),
+            json!({"operator": "equalTo", "value": "RK202405000"}),
+        );
+        let mut api = base_api(
+            ProtocolKind::Http,
+            "POST",
+            "/wms/physical-id/query",
+            vec![form_stub],
+        );
+        api.name = "Physical ID Query".to_owned();
+
+        let mut xml_stub = base_stub("xml-match", 200, r#"{"hit":"xml"}"#);
+        xml_stub.is_default = false;
+        xml_stub.match_body.insert(
+            "order.id".to_owned(),
+            json!({"operator": "equalTo", "value": "42"}),
+        );
+        let xml_api = base_api(ProtocolKind::Http, "POST", "/wms/xml", vec![xml_stub]);
+
+        let mut raw_stub = base_stub("raw-match", 200, r#"{"hit":"raw"}"#);
+        raw_stub.is_default = false;
+        raw_stub.match_body.insert(
+            "$raw".to_owned(),
+            json!({"operator": "contains", "value": "ERROR"}),
+        );
+        let text_api = base_api(ProtocolKind::Http, "POST", "/wms/raw", vec![raw_stub]);
+
+        let project = base_project(vec![api, xml_api, text_api]);
+        let policy = Arc::new(DesktopLocalPolicy::default());
+        let (tx, mut rx) = mpsc::channel(32);
+        let handle = MockServerHandle::start(
+            MockServerConfig::new(project, policy.clone()).with_traffic_tx(tx),
+        )
+        .await
+        .expect("start mock server");
+        let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+            .with_local_mock_port(handle.port());
+
+        // 1. urlencoded form hit + request.form echo
+        let mut form_req = RunnerHttpRequest::new(
+            "POST",
+            format!("http://127.0.0.1:{}/wms/physical-id/query", handle.port()),
+        );
+        form_req.headers.insert(
+            "Content-Type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        );
+        form_req.body = Some(b"requisitionNo=RK202405000".to_vec());
+        let form_resp = client.execute(form_req).await.expect("form request");
+        assert_eq!(form_resp.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&form_resp.body).expect("json"),
+            json!({"hit": "form", "no": "RK202405000"})
+        );
+
+        // 2. multipart/form-data hit + request.form echo
+        let mut mp_req = RunnerHttpRequest::new(
+            "POST",
+            format!("http://127.0.0.1:{}/wms/physical-id/query", handle.port()),
+        );
+        mp_req.headers.insert(
+            "Content-Type".to_owned(),
+            "multipart/form-data; boundary=smB".to_owned(),
+        );
+        mp_req.body = Some(b"--smB\r\nContent-Disposition: form-data; name=\"requisitionNo\"\r\n\r\nRK202405000\r\n--smB--\r\n".to_vec());
+        let mp_resp = client.execute(mp_req).await.expect("multipart request");
+        assert_eq!(mp_resp.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&mp_resp.body).expect("json"),
+            json!({"hit": "form", "no": "RK202405000"})
+        );
+
+        // 3. XML shorthand path hit
+        let mut xml_req = RunnerHttpRequest::new(
+            "POST",
+            format!("http://127.0.0.1:{}/wms/xml", handle.port()),
+        );
+        xml_req
+            .headers
+            .insert("Content-Type".to_owned(), "application/xml".to_owned());
+        xml_req.body = Some(b"<order><id>42</id></order>".to_vec());
+        let xml_resp = client.execute(xml_req).await.expect("xml request");
+        assert_eq!(xml_resp.status, 200);
+
+        // 4. Plain text $raw hit
+        let mut raw_req = RunnerHttpRequest::new(
+            "POST",
+            format!("http://127.0.0.1:{}/wms/raw", handle.port()),
+        );
+        raw_req
+            .headers
+            .insert("Content-Type".to_owned(), "text/plain".to_owned());
+        raw_req.body = Some(b"ERROR happened".to_vec());
+        let raw_resp = client.execute(raw_req).await.expect("raw request");
+        assert_eq!(raw_resp.status, 200);
+
+        // 5. Route matched but stub missed -> HTTP 406 with matched_api_key preserved
+        let mut miss_req = RunnerHttpRequest::new(
+            "POST",
+            format!("http://127.0.0.1:{}/wms/physical-id/query", handle.port()),
+        );
+        miss_req.headers.insert(
+            "Content-Type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        );
+        miss_req.body = Some(b"requisitionNo=OTHER".to_vec());
+        let miss_resp = client.execute(miss_req).await.expect("stub miss request");
+        assert_eq!(miss_resp.status, 406);
+        let miss_json: Value = serde_json::from_slice(&miss_resp.body).expect("miss json");
+        assert_eq!(miss_json["error"]["code"], "mock.stub_not_matched");
+
+        let mut saw_406_with_key = false;
+        while let Ok(evt) = rx.try_recv() {
+            if evt.status_code == 406 && evt.matched_api_key.is_some() {
+                saw_406_with_key = true;
+            }
+        }
+        assert!(saw_406_with_key, "406 traffic event must preserve matched_api_key");
 
         handle.shutdown().await;
     }

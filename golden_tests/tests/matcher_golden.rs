@@ -310,10 +310,12 @@ fn run_operators(case_id: &str, obj: &Map<String, Value>) {
         if let Some(mode_val) = obj.get("match_mode") {
             let mode: MatchMode = parse_json(case_id, mode_val, "match_mode");
             let stub = StubCandidate {
+                example_id: None,
                 name: case_id.to_owned(),
                 match_mode: mode,
                 is_default: false,
                 sort_order: 0,
+                had_disabled_predicates: false,
                 predicates: vec![rule],
             };
             let stub_res = match_stub(&[stub], &req);
@@ -444,6 +446,7 @@ fn run_protocol_graphql(case_id: &str, obj: &Map<String, Value>) {
             target: "jsonpath:$.id".to_owned(),
             operator: op,
             expected: Some(json!("ord_900")),
+            case_insensitive: false,
         }],
         ..GraphQlStubRule::default()
     };
@@ -607,6 +610,7 @@ fn run_protocol_grpc(case_id: &str, obj: &Map<String, Value>) {
             target: format!("metadata:{meta_key}"),
             operator: op,
             expected: None,
+            case_insensitive: false,
         });
     }
 
@@ -625,6 +629,7 @@ fn run_protocol_grpc(case_id: &str, obj: &Map<String, Value>) {
             target: format!("jsonpath:$.{field}"),
             operator: op,
             expected: Some(val.clone()),
+            case_insensitive: false,
         });
     }
 
@@ -907,4 +912,255 @@ fn redos_timing_guard_across_compiled_routes_and_operator() {
         op_elapsed < Duration::from_millis(100),
         "evaluate_operator(Matches) ReDoS check took {op_elapsed:?}"
     );
+}
+
+#[test]
+fn multiformat_body_matching_diagnostics_and_route_miss_contract() {
+    use simmock_matcher::{
+        match_stub_detailed, FailedConditionKind, MATCH_DIAG_MAX_CONDITIONS,
+        MATCH_DIAG_MAX_EXAMPLES,
+    };
+    use simmock_template::parse_request_body;
+
+    // 1. x-www-form-urlencoded + loose scalar + caseInsensitive
+    let form_headers = BTreeMap::from([(
+        "Content-Type".to_owned(),
+        "application/x-www-form-urlencoded; charset=utf-8".to_owned(),
+    )]);
+    let parsed_form = parse_request_body(
+        &form_headers,
+        "requisitionNo=RK202405000&qty=3&name=%E5%BC%A0%E4%B8%89".as_bytes(),
+    );
+    let form_req = MatchRequest {
+        method: "POST".to_owned(),
+        path: "/wms/physical-id/query".to_owned(),
+        headers: form_headers,
+        ..MatchRequest::default()
+    }
+    .with_parsed_body(&parsed_form);
+    let form_stub = StubCandidate::from_maps(
+        "form-stub",
+        MatchMode::All,
+        false,
+        0,
+        None,
+        None,
+        None,
+        Some(&BTreeMap::from([
+            (
+                "requisitionNo".to_owned(),
+                json!({"operator": "equalTo", "value": "rk202405000", "caseInsensitive": true}),
+            ),
+            ("qty".to_owned(), json!(3)),
+            ("name".to_owned(), json!("张三")),
+        ])),
+    );
+    assert!(match_stub(&[form_stub], &form_req).matched);
+
+    // 2. multipart/form-data (text + file metadata only, no binary body leak)
+    let mp_headers = BTreeMap::from([(
+        "Content-Type".to_owned(),
+        "multipart/form-data; boundary=\"b-golden\"".to_owned(),
+    )]);
+    let mp_payload = concat!(
+        "--b-golden\r\n",
+        "Content-Disposition: form-data; name=\"orderNo\"\r\n\r\n",
+        "PO-9981\r\n",
+        "--b-golden\r\n",
+        "Content-Disposition: form-data; name=\"doc\"; filename=\"invoice.pdf\"\r\n",
+        "Content-Type: application/pdf\r\n\r\n",
+        "RAW_BINARY_SECRET_PAYLOAD\r\n",
+        "--b-golden--\r\n"
+    );
+    let parsed_mp = parse_request_body(&mp_headers, mp_payload.as_bytes());
+    assert!(
+        !serde_json::to_string(&parsed_mp.structured)
+            .expect("json")
+            .contains("RAW_BINARY_SECRET_PAYLOAD"),
+        "multipart structured JSON must not embed binary file payload"
+    );
+    let mp_req = MatchRequest::default().with_parsed_body(&parsed_mp);
+    let mp_stub = StubCandidate::from_maps(
+        "mp-stub",
+        MatchMode::All,
+        false,
+        0,
+        None,
+        None,
+        None,
+        Some(&BTreeMap::from([
+            ("orderNo".to_owned(), json!("PO-9981")),
+            ("doc.filename".to_owned(), json!("invoice.pdf")),
+            ("doc.content_type".to_owned(), json!("application/pdf")),
+        ])),
+    );
+    assert!(match_stub(&[mp_stub], &mp_req).matched);
+
+    // 3. XML (@attr, #text, repeated tag array)
+    let xml_headers = BTreeMap::from([("Content-Type".to_owned(), "application/xml".to_owned())]);
+    let parsed_xml = parse_request_body(
+        &xml_headers,
+        br#"<order id="77"><item sku="A1">pen</item><item sku="B2">book</item></order>"#,
+    );
+    let xml_req = MatchRequest::default().with_parsed_body(&parsed_xml);
+    let xml_stub = StubCandidate::from_maps(
+        "xml-stub",
+        MatchMode::All,
+        false,
+        0,
+        None,
+        None,
+        None,
+        Some(&BTreeMap::from([
+            ("order.@id".to_owned(), json!(77)),
+            ("order.item[0].@sku".to_owned(), json!("A1")),
+            ("order.item[1].#text".to_owned(), json!("book")),
+        ])),
+    );
+    assert!(match_stub(&[xml_stub], &xml_req).matched);
+
+    // 4. Plain text $raw + JSON dot/index shorthand
+    let text_req = MatchRequest::default().with_parsed_body(&parse_request_body(
+        &BTreeMap::from([("Content-Type".to_owned(), "text/plain".to_owned())]),
+        b"2026-12-22 WARN threshold exceeded",
+    ));
+    let raw_stub = StubCandidate::from_maps(
+        "raw-stub",
+        MatchMode::All,
+        false,
+        0,
+        None,
+        None,
+        None,
+        Some(&BTreeMap::from([(
+            "$raw".to_owned(),
+            json!({"operator": "contains", "value": "warn", "caseInsensitive": true}),
+        )])),
+    );
+    assert!(match_stub(&[raw_stub], &text_req).matched);
+
+    let json_req = MatchRequest {
+        body: Some(json!({"user": {"name": "Alice"}, "items": [{"sku": "X1"}]})),
+        ..MatchRequest::default()
+    };
+    let dot_stub = StubCandidate::from_maps(
+        "dot-stub",
+        MatchMode::All,
+        false,
+        0,
+        None,
+        None,
+        None,
+        Some(&BTreeMap::from([
+            ("user.name".to_owned(), json!("Alice")),
+            ("items[0].sku".to_owned(), json!("X1")),
+        ])),
+    );
+    assert!(match_stub(&[dot_stub], &json_req).matched);
+
+    // 5. enabled: false all-disabled non-default stub -> no_enabled_conditions; zero value leak + caps
+    let mut candidates = Vec::new();
+    candidates.push(
+        StubCandidate::from_maps(
+            "disabled-only",
+            MatchMode::All,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&BTreeMap::from([(
+                "secret".to_owned(),
+                json!({"operator": "equalTo", "value": "DO_NOT_LEAK_1", "enabled": false}),
+            )])),
+        )
+        .with_example_id("00000000-0000-0000-0000-000000000001"),
+    );
+    for i in 0..(MATCH_DIAG_MAX_EXAMPLES + 2) {
+        let mut body_rules = BTreeMap::new();
+        for j in 0..(MATCH_DIAG_MAX_CONDITIONS + 2) {
+            body_rules.insert(
+                format!("field_{j}"),
+                json!({"operator": "equalTo", "value": format!("SECRET_EXP_{i}_{j}")}),
+            );
+        }
+        candidates.push(
+            StubCandidate::from_maps(
+                format!("cand-{i}"),
+                MatchMode::All,
+                false,
+                (i + 1) as i32,
+                None,
+                None,
+                None,
+                Some(&body_rules),
+            )
+            .with_example_id(format!("00000000-0000-0000-0000-{i:012}")),
+        );
+    }
+    let detailed = match_stub_detailed(&candidates, &form_req);
+    assert!(!detailed.matched);
+    assert!(detailed.truncated);
+    assert_eq!(detailed.failed_examples.len(), MATCH_DIAG_MAX_EXAMPLES);
+    assert_eq!(detailed.failed_examples[0].reason, "no_enabled_conditions");
+    assert_eq!(
+        detailed.failed_examples[1].failed.len(),
+        MATCH_DIAG_MAX_CONDITIONS
+    );
+    assert!(detailed.failed_examples[1].failed_truncated);
+    assert_eq!(
+        detailed.failed_examples[1].failed[0].kind,
+        FailedConditionKind::Missing
+    );
+    let dumped = serde_json::to_string(&detailed).expect("serialize");
+    assert!(!dumped.contains("DO_NOT_LEAK_1"));
+    assert!(!dumped.contains("SECRET_EXP_"));
+    assert!(!dumped.contains("RK202405000"));
+
+    // 6. CompiledRoutes::diagnose_miss distinguishes method mismatch, broken regex, and path miss
+    let routes = CompiledRoutes::new(&[
+        RouteCandidate {
+            api_key: "POST:/wms/physical-id/query".to_owned(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            sort_order: 0,
+            method: Some("POST".to_owned()),
+            pattern: Some("/wms/physical-id/query".to_owned()),
+        },
+        RouteCandidate {
+            api_key: "GET:/wms/physical-id/query".to_owned(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            sort_order: 1,
+            method: Some("GET".to_owned()),
+            pattern: Some("/wms/physical-id/query".to_owned()),
+        },
+    ]);
+    let method_miss = routes.diagnose_miss(&RouteRequest {
+        method: "DELETE".to_owned(),
+        path: "/wms/physical-id/query".to_owned(),
+    });
+    assert_eq!(method_miss.reason, "method_not_matched");
+    assert_eq!(method_miss.allowed_methods, vec!["GET", "POST"]);
+
+    let path_miss = routes.diagnose_miss(&RouteRequest {
+        method: "POST".to_owned(),
+        path: "/nonexistent".to_owned(),
+    });
+    assert_eq!(path_miss.reason, "path_not_matched");
+    assert!(path_miss.allowed_methods.is_empty());
+
+    let broken_routes = CompiledRoutes::new(&[RouteCandidate {
+        api_key: "POST:^/bad/[0-9".to_owned(),
+        match_type: MatchType::Regex,
+        priority: 0,
+        sort_order: 0,
+        method: Some("POST".to_owned()),
+        pattern: Some("^/bad/[0-9".to_owned()),
+    }]);
+    let broken_miss = broken_routes.diagnose_miss(&RouteRequest {
+        method: "POST".to_owned(),
+        path: "/bad/1".to_owned(),
+    });
+    assert_eq!(broken_miss.reason, "path_match_failed");
 }

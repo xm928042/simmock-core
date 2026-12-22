@@ -40,6 +40,18 @@ pub struct RouteRequest {
     pub path: String,
 }
 
+/// Maximum number of allowed HTTP methods returned by [`CompiledRoutes::diagnose_miss`].
+pub const MATCH_DIAG_MAX_METHODS: usize = 10;
+
+/// Structured diagnosis explaining why a route lookup missed without leaking request values.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct RouteMissDiagnosis {
+    /// One of `"method_not_matched"`, `"path_match_failed"`, or `"path_not_matched"`.
+    pub reason: String,
+    /// Uppercase deduplicated HTTP methods configured on matching paths (at most 10).
+    pub allowed_methods: Vec<String>,
+}
+
 /// Outcome of [`match_route`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct RouteMatchResult {
@@ -273,6 +285,69 @@ impl CompiledRoutes {
             match_type: Some(winner.match_type),
             path_params,
             diagnostics,
+        }
+    }
+
+    /// Diagnoses why a route lookup missed: distinguishes `method_not_matched` (with deduplicated
+    /// uppercase `allowed_methods`), `path_match_failed` (broken regex/contains candidate), and
+    /// `path_not_matched`.
+    #[must_use]
+    pub fn diagnose_miss(&self, request: &RouteRequest) -> RouteMissDiagnosis {
+        let mut allowed: Vec<String> = Vec::new();
+        let mut any_path_hit = false;
+        let mut any_compile_error = false;
+
+        for candidate in &self.routes {
+            let hit = match &candidate.strategy {
+                CompiledStrategy::Exact(pattern) => request.path == *pattern,
+                CompiledStrategy::Template(pattern) => {
+                    match_template(pattern, &request.path).is_some()
+                }
+                CompiledStrategy::Contains(Ok(pattern)) => request.path.contains(pattern.as_str()),
+                CompiledStrategy::Contains(Err(_)) => {
+                    any_compile_error = true;
+                    false
+                }
+                CompiledStrategy::Regex(Ok(re)) => re.is_match(&request.path),
+                CompiledStrategy::Regex(Err(_)) => {
+                    any_compile_error = true;
+                    false
+                }
+            };
+            if hit {
+                any_path_hit = true;
+                if let Some(m) = candidate.method.as_deref() {
+                    let upper = m.trim().to_ascii_uppercase();
+                    if !upper.is_empty()
+                        && upper.len() <= 10
+                        && upper.bytes().all(|b| b.is_ascii_uppercase())
+                        && !allowed.contains(&upper)
+                    {
+                        allowed.push(upper);
+                    }
+                }
+            }
+        }
+
+        if any_path_hit {
+            allowed.sort();
+            allowed.truncate(MATCH_DIAG_MAX_METHODS);
+            return RouteMissDiagnosis {
+                reason: "method_not_matched".to_owned(),
+                allowed_methods: allowed,
+            };
+        }
+
+        if any_compile_error {
+            return RouteMissDiagnosis {
+                reason: "path_match_failed".to_owned(),
+                allowed_methods: Vec::new(),
+            };
+        }
+
+        RouteMissDiagnosis {
+            reason: "path_not_matched".to_owned(),
+            allowed_methods: Vec::new(),
         }
     }
 }
@@ -604,5 +679,26 @@ mod tests {
             explicit_empty.match_route(&req("POST", "/anything")),
             explicit_res
         );
+    }
+
+    #[test]
+    fn diagnose_miss_distinguishes_method_mismatch_compile_error_and_path_miss() {
+        let compiled = CompiledRoutes::new(&[
+            cand("POST:/wms/physical-id/query", MatchType::Exact, 0, 0),
+            cand("put:/wms/physical-id/query", MatchType::Exact, 0, 0),
+            cand("GET:/wms/physical-id/query", MatchType::Exact, 0, 0),
+        ]);
+        let diag = compiled.diagnose_miss(&req("DELETE", "/wms/physical-id/query"));
+        assert_eq!(diag.reason, "method_not_matched");
+        assert_eq!(diag.allowed_methods, vec!["GET", "POST", "PUT"]);
+
+        let miss = compiled.diagnose_miss(&req("POST", "/other"));
+        assert_eq!(miss.reason, "path_not_matched");
+        assert!(miss.allowed_methods.is_empty());
+
+        let broken = CompiledRoutes::new(&[cand("POST:^/broken/[0-9", MatchType::Regex, 0, 0)]);
+        let broken_diag = broken.diagnose_miss(&req("POST", "/broken/1"));
+        assert_eq!(broken_diag.reason, "path_match_failed");
+        assert!(broken_diag.allowed_methods.is_empty());
     }
 }
