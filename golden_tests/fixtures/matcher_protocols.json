@@ -282,5 +282,84 @@
     "expected_schema": { "ok": "boolean", "code": "number" },
     "actual_payload": { "ok": true, "code": 0 },
     "expected": { "diff_count": 0 }
+  },
+  {
+    "id": "match-sse-resume-last-event-id",
+    "category": "protocol_sse",
+    "description": "SSE resumes immediately after matching Last-Event-ID event",
+    "protocol": "sse",
+    "match_type": "exact",
+    "operator": "contains",
+    "request": {
+      "method": "GET",
+      "path": "/streams/orders",
+      "headers": {
+        "Accept": "text/event-stream",
+        "Last-Event-ID": "1"
+      }
+    },
+    "rule_events": [
+      { "event": "progress", "id": "1" },
+      { "event": "progress", "id": "2" },
+      { "event": "done", "id": "3" }
+    ],
+    "expected": {
+      "matched": true,
+      "events": [
+        { "event": "progress", "id": "2" },
+        { "event": "done", "id": "3" }
+      ]
+    }
+  },
+  {
+    "id": "match-sse-resume-last-event-id-at-end",
+    "category": "protocol_sse",
+    "description": "SSE returns empty event list when Last-Event-ID matches the final frame",
+    "protocol": "sse",
+    "match_type": "exact",
+    "operator": "contains",
+    "request": {
+      "method": "GET",
+      "path": "/streams/orders",
+      "headers": {
+        "Accept": "text/event-stream",
+        "last-event-id": "2"
+      }
+    },
+    "rule_events": [
+      { "event": "progress", "id": "1" },
+      { "event": "done", "id": "2" }
+    ],
+    "expected": {
+      "matched": true,
+      "events": []
+    }
+  },
+  {
+    "id": "match-sse-resume-last-event-id-unknown-fallback",
+    "category": "protocol_sse",
+    "description": "SSE gracefully falls back to emitting all events when Last-Event-ID is unmatched",
+    "protocol": "sse",
+    "match_type": "exact",
+    "operator": "contains",
+    "request": {
+      "method": "GET",
+      "path": "/streams/orders",
+      "headers": {
+        "Accept": "text/event-stream",
+        "Last-Event-ID": "999"
+      }
+    },
+    "rule_events": [
+      { "event": "progress", "id": "10" },
+      { "event": "done", "id": "11" }
+    ],
+    "expected": {
+      "matched": true,
+      "events": [
+        { "event": "progress", "id": "10" },
+        { "event": "done", "id": "11" }
+      ]
+    }
   }
 ]

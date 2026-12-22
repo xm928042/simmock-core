@@ -1430,9 +1430,22 @@ async fn security_guards_ssrf_all_clients_self_loop_and_passthrough_recording() 
             "X-SimMock-Hop `{bad_hop}` must be rejected with 502"
         );
         let body = hop_resp.json().expect("502 error body is valid JSON");
+        let err_obj = body["error"].as_object().expect("error object");
+        assert_eq!(err_obj.len(), 2, "error envelope must only contain code and message: {body}");
+        assert_eq!(err_obj["code"], 502);
+        assert!(
+            err_obj["message"].as_str().is_some_and(|m| !m.trim().is_empty()),
+            "error.message must be non-empty: {body}"
+        );
+        let err_code_hdr = hop_resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+            .map(|(_, v)| v.as_str());
         assert_eq!(
-            body["error"]["code"], "outbound.self_loop",
-            "X-SimMock-Hop `{bad_hop}` must fail closed with outbound.self_loop"
+            err_code_hdr,
+            Some("outbound.self_loop"),
+            "X-SimMock-Hop `{bad_hop}` must fail closed with outbound.self_loop header"
         );
     }
 
@@ -1467,7 +1480,16 @@ async fn security_guards_ssrf_all_clients_self_loop_and_passthrough_recording() 
     let self_loop_json = self_loop_resp
         .json()
         .expect("self-loop 502 error body is valid JSON");
-    assert_eq!(self_loop_json["error"]["code"], "outbound.self_loop");
+    let self_loop_err = self_loop_json["error"].as_object().expect("error object");
+    assert_eq!(self_loop_err.len(), 2);
+    assert_eq!(self_loop_err["code"], 502);
+    assert!(self_loop_err["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
+    let self_loop_hdr = self_loop_resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+        .map(|(_, v)| v.as_str());
+    assert_eq!(self_loop_hdr, Some("outbound.self_loop"));
 
     front.shutdown().await;
     upstream.shutdown().await;
@@ -1824,6 +1846,66 @@ async fn http_mock_renders_unified_request_context_fields() {
         !text_json["ip"].as_str().unwrap_or("").is_empty(),
         "peer IP fallback must populate request.client_ip: {text_json}"
     );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn mock_errors_use_minimal_envelope_and_respect_timezone_headers() {
+    let broken_api = base_api(
+        ProtocolKind::Http,
+        "GET",
+        "/broken",
+        MatchType::Exact,
+        vec![empty_stub(
+            "broken-tpl",
+            200,
+            r#"{"bad":"${template.missing_method.get()}"}"#,
+        )],
+    );
+    let project = base_project(
+        "tz-error-demo",
+        vec![local_env("dev", true, vec![])],
+        vec![broken_api],
+        None,
+    );
+    let policy: Arc<dyn OutboundPolicy> = Arc::new(DesktopLocalPolicy::new());
+    let server = MockServerHandle::start(MockServerConfig::new(project, Arc::clone(&policy)))
+        .await
+        .expect("start mock server");
+    let base = format!("http://127.0.0.1:{}", server.port());
+    let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+        .with_local_mock_port(server.port());
+
+    let cases = [
+        ("X-Timezone", "Asia/Shanghai", "/missing-zh", 404u16, "mock.not_found", true),
+        ("X-Timezone", "+08:00", "/missing-offset", 404u16, "mock.not_found", true),
+        ("X-Timezone", "America/New_York", "/missing-en", 404u16, "mock.not_found", false),
+        ("Time-Zone", "Asia/Singapore", "/missing-sg", 404u16, "mock.not_found", false),
+        ("X-Timezone", "Asia/Shanghai", "/broken", 500u16, "template.undefined_variable", true),
+        ("X-Timezone", "America/New_York", "/broken", 500u16, "template.undefined_variable", false),
+    ];
+
+    for (hdr_name, hdr_val, path, expected_status, expected_code, expect_zh) in cases {
+        let mut req = RunnerHttpRequest::new("GET", format!("{base}{path}"));
+        req.headers.insert(hdr_name.to_owned(), hdr_val.to_owned());
+        let resp = client.execute(req).await.expect("execute request");
+        assert_eq!(resp.status, expected_status, "path={path} {hdr_name}={hdr_val}");
+        let body = resp.json().expect("error body JSON");
+        let err_obj = body["error"].as_object().expect("error object");
+        assert_eq!(err_obj.len(), 2, "unexpected keys in {body}");
+        assert_eq!(err_obj["code"], json!(expected_status));
+        let msg = err_obj["message"].as_str().expect("error.message string");
+        assert!(!msg.trim().is_empty());
+        let has_cjk = msg.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        assert_eq!(has_cjk, expect_zh, "path={path} {hdr_name}={hdr_val} msg={msg}");
+        let err_hdr = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(err_hdr, Some(expected_code), "path={path} {hdr_name}={hdr_val}");
+    }
 
     server.shutdown().await;
 }

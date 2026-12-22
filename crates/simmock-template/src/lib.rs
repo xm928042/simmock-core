@@ -9,6 +9,7 @@ pub mod engine;
 pub mod error;
 pub mod functions;
 pub mod http;
+pub mod locale;
 pub mod outbound;
 pub mod sandbox;
 
@@ -36,6 +37,11 @@ pub use functions::{register_builtin_functions, SnowflakeGenerator, TemplateRunt
 pub use http::{
     GuardedHttpClient, HttpExecutionError, HttpRequestSpec, HttpResponsePayload, HttpTransport,
     DEFAULT_HTTP_TIMEOUT_MS,
+};
+pub use locale::{
+    detect_system_timezone_name, extract_timezone_header, mock_error_json, mock_error_json_raw,
+    parse_timezone_locale, resolve_error_locale_from_headers, resolve_error_locale_with_fallback,
+    resolve_system_error_locale, select_bilingual_message, ErrorLocale, SIMMOCK_ERROR_CODE_HEADER,
 };
 pub use outbound::{
     is_restricted_ip, parse_outbound_entry, parse_outbound_rules, DesktopLocalPolicy, DnsResolver,

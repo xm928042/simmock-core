@@ -83,7 +83,7 @@ const PROTOCOL_GRAPHQL_KEYS: [&str; 8] = [
     "expected",
 ];
 
-const PROTOCOL_SSE_KEYS: [&str; 8] = [
+const PROTOCOL_SSE_KEYS: [&str; 9] = [
     "id",
     "category",
     "description",
@@ -91,6 +91,7 @@ const PROTOCOL_SSE_KEYS: [&str; 8] = [
     "match_type",
     "operator",
     "request",
+    "rule_events",
     "expected",
 ];
 
@@ -473,13 +474,17 @@ fn run_protocol_sse(case_id: &str, obj: &Map<String, Value>) {
         .unwrap_or_else(|| panic!("{case_id}: `expected.matched` must be boolean"));
     let expected_events: Vec<SseEventRule> =
         parse_json(case_id, &expected["events"], "expected.events");
+    let rule_events: Vec<SseEventRule> = match obj.get("rule_events") {
+        Some(raw) => parse_json(case_id, raw, "rule_events"),
+        None => expected_events.clone(),
+    };
 
     let rule = SseStubRule {
         path: request.path.clone(),
         method: Some(request.method.clone()),
         accept_operator: op,
         expected_accept: "text/event-stream".to_owned(),
-        events: expected_events.clone(),
+        events: rule_events,
         ..SseStubRule::default()
     };
 
@@ -748,8 +753,8 @@ fn matcher_protocols_golden_suite_executes_every_case() {
     assert_no_version_markers("matcher_protocols.json", &raw);
     assert_eq!(
         cases.len(),
-        24,
-        "expected 24 golden cases in matcher_protocols.json"
+        27,
+        "expected 27 golden cases in matcher_protocols.json"
     );
 
     let mut executed = 0usize;
@@ -783,7 +788,7 @@ fn matcher_protocols_golden_suite_executes_every_case() {
         executed += 1;
     }
 
-    assert_eq!(executed, 24, "0 golden cases may be skipped");
+    assert_eq!(executed, 27, "0 golden cases may be skipped");
 }
 
 #[test]

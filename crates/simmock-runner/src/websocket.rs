@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use simmock_matcher::WsFrameMessage;
 use simmock_template::{BilingualError, OutboundCaller, OutboundContext, OutboundPolicy};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -79,6 +80,176 @@ pub struct WsSessionResult {
     /// Total elapsed wall-clock session duration in milliseconds.
     pub total_ms: f64,
 }
+
+/// Interactive WebSocket connection request used by [`WsClient::connect`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct WsConnectRequest {
+    /// Target WebSocket URL (`ws://` or `wss://`).
+    pub url: String,
+    /// Optional custom HTTP upgrade request headers.
+    pub headers: BTreeMap<String, String>,
+    /// Optional `Sec-WebSocket-Protocol` subprotocols offered during handshake.
+    pub subprotocols: Vec<String>,
+    /// Optional handshake timeout in milliseconds (default `30_000`).
+    pub handshake_timeout_ms: Option<u64>,
+}
+
+impl WsConnectRequest {
+    /// Creates a [`WsConnectRequest`] targeting `url` with default options.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// HTTP upgrade handshake metadata returned by [`WsClient::connect`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct WsHandshakeInfo {
+    /// HTTP upgrade response status code (`101` on successful upgrade).
+    pub status_code: u16,
+    /// Negotiated `Sec-WebSocket-Protocol` header returned by the server, if any.
+    pub negotiated_subprotocol: Option<String>,
+    /// Lowercased HTTP upgrade response headers.
+    pub response_headers: BTreeMap<String, String>,
+    /// Elapsed wall-clock handshake duration in milliseconds.
+    pub handshake_ms: f64,
+}
+
+/// Real-time event emitted by an active interactive WebSocket session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WsLiveEvent {
+    /// An inbound data frame (`text` or `binary`) received from the peer.
+    Frame {
+        /// Decoded inbound frame message.
+        frame: WsFrameMessage,
+    },
+    /// The WebSocket session has terminated.
+    Closed {
+        /// Whether a clean Close handshake completed.
+        closed_cleanly: bool,
+        /// Optional RFC 6455 close code.
+        code: Option<u16>,
+        /// Optional close reason text.
+        reason: Option<String>,
+    },
+    /// A transport or protocol error occurred on the live connection.
+    Error {
+        /// Structured bilingual error description.
+        error: BilingualError,
+    },
+}
+
+enum WsLiveCommand {
+    Send {
+        message: Message,
+        reply: oneshot::Sender<Result<(), BilingualError>>,
+    },
+    Close {
+        reply: oneshot::Sender<Result<(), BilingualError>>,
+    },
+}
+
+/// Cloneable handle to an active full-duplex WebSocket session established by [`WsClient::connect`].
+#[derive(Clone)]
+pub struct WsLiveHandle {
+    handshake: WsHandshakeInfo,
+    cmd_tx: mpsc::Sender<WsLiveCommand>,
+    closed: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for WsLiveHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsLiveHandle")
+            .field("status_code", &self.handshake.status_code)
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WsLiveHandle {
+    /// Returns the HTTP upgrade handshake metadata.
+    #[must_use]
+    pub const fn handshake(&self) -> &WsHandshakeInfo {
+        &self.handshake
+    }
+
+    /// Returns `true` if the underlying session has closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.cmd_tx.is_closed()
+    }
+
+    /// Sends a single frame over the active WebSocket connection and awaits write completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] if frame encoding fails, the session is already closed, or the
+    /// underlying socket write fails.
+    pub async fn send_frame(&self, frame: &WsFrameMessage) -> Result<(), BilingualError> {
+        if self.is_closed() {
+            return Err(error::protocol_error(
+                "WebSocket 连接已关闭，无法发送帧",
+                "WebSocket connection is closed; cannot send frame",
+            ));
+        }
+        let message = encode_outbound_message(frame)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WsLiveCommand::Send {
+                message,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                error::protocol_error(
+                    "WebSocket 连接已关闭，无法发送帧",
+                    "WebSocket connection is closed; cannot send frame",
+                )
+            })?;
+        reply_rx.await.map_err(|_| {
+            error::protocol_error(
+                "WebSocket 连接已中断，发送未完成",
+                "WebSocket connection closed before frame send completed",
+            )
+        })?
+    }
+
+    /// Initiates a clean WebSocket Close handshake (idempotent if already closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] only if closing fails unexpectedly while still open.
+    pub async fn close(&self) -> Result<(), BilingualError> {
+        if self.is_closed() {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(WsLiveCommand::Close { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+type WsClientStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+const WS_LIVE_COMMAND_CAPACITY: usize = 64;
+const WS_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Builds or returns the cached `rustls::ClientConfig` for `wss://` WebSocket upgrades,
 /// explicitly using the `ring` crypto provider, `webpki-roots`, and `http/1.1` ALPN.
@@ -181,21 +352,16 @@ impl WsClient {
         self.execute_with_channel(req, None).await
     }
 
-    /// Executes a WebSocket session while forwarding each received frame in real time to `on_frame`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BilingualError`] if the URL is invalid, blocked by [`OutboundPolicy`],
-    /// handshake times out or returns non-101 HTTP status, or transport fails.
-    pub async fn execute_with_channel(
+    async fn perform_ws_handshake(
         &self,
-        req: WsClientRequest,
-        on_frame: Option<mpsc::Sender<WsFrameMessage>>,
-    ) -> Result<WsSessionResult, BilingualError> {
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        subprotocols: &[String],
+        timeout_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(WsClientStream, WsHandshakeInfo), BilingualError> {
         let start_instant = Instant::now();
-        let (ws_url, policy_url) = parse_ws_and_policy_url(&req.url)?;
-        let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_WS_TIMEOUT_MS);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let (ws_url, policy_url) = parse_ws_and_policy_url(raw_url)?;
 
         let ctx = OutboundContext {
             caller: Some(self.caller),
@@ -217,14 +383,9 @@ impl WsClient {
             }
         };
 
-        let ws_req = build_ws_upgrade_request(ws_url.as_str(), &req.headers, &req.subprotocols)?;
-        let outbound_messages = req
-            .outbound_frames
-            .iter()
-            .map(encode_outbound_message)
-            .collect::<Result<Vec<_>, _>>()?;
+        let ws_req = build_ws_upgrade_request(ws_url.as_str(), headers, subprotocols)?;
 
-        let (mut ws_stream, response) = if let Some(addrs) = checked_addrs {
+        let (ws_stream, response) = if let Some(addrs) = checked_addrs {
             let tcp_stream = match tokio::time::timeout_at(
                 deadline,
                 tokio::net::TcpStream::connect(&addrs[..]),
@@ -292,6 +453,118 @@ impl WsClient {
             .get("sec-websocket-protocol")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+
+        Ok((
+            ws_stream,
+            WsHandshakeInfo {
+                status_code,
+                negotiated_subprotocol,
+                response_headers,
+                handshake_ms: start_instant.elapsed().as_secs_f64() * 1000.0,
+            },
+        ))
+    }
+
+    /// Establishes a persistent full-duplex interactive WebSocket session and spawns an async
+    /// driver task forwarding inbound frames, close notifications, and errors to `on_event`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] if the URL is invalid, blocked by [`OutboundPolicy`],
+    /// handshake times out or returns a non-101 HTTP status, or transport fails.
+    pub async fn connect(
+        &self,
+        req: WsConnectRequest,
+        on_event: mpsc::Sender<WsLiveEvent>,
+    ) -> Result<WsLiveHandle, BilingualError> {
+        self.connect_cancellable(req, on_event, None).await
+    }
+
+    /// Like [`WsClient::connect`], but allows cancelling an in-flight handshake via `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] if cancelled (`debug.cancelled`), URL is invalid, blocked by
+    /// [`OutboundPolicy`], handshake times out or returns non-101 HTTP status, or transport fails.
+    pub async fn connect_cancellable(
+        &self,
+        req: WsConnectRequest,
+        on_event: mpsc::Sender<WsLiveEvent>,
+        cancel: Option<oneshot::Receiver<()>>,
+    ) -> Result<WsLiveHandle, BilingualError> {
+        let timeout_ms = req.handshake_timeout_ms.unwrap_or(DEFAULT_WS_TIMEOUT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+        let handshake_fut = self.perform_ws_handshake(
+            &req.url,
+            &req.headers,
+            &req.subprotocols,
+            timeout_ms,
+            deadline,
+        );
+        let (ws_stream, handshake) = match cancel {
+            Some(rx) => {
+                tokio::select! {
+                    biased;
+                    _ = rx => {
+                        return Err(BilingualError::new(
+                            "debug.cancelled",
+                            "WebSocket 连接已取消",
+                            "WebSocket connection cancelled",
+                        ));
+                    }
+                    res = handshake_fut => res?,
+                }
+            }
+            None => handshake_fut.await?,
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(WS_LIVE_COMMAND_CAPACITY);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_bg = Arc::clone(&closed);
+
+        tokio::spawn(run_ws_live_driver(ws_stream, cmd_rx, on_event, closed_bg));
+
+        Ok(WsLiveHandle {
+            handshake,
+            cmd_tx,
+            closed,
+        })
+    }
+
+    /// Executes a WebSocket session while forwarding each received frame in real time to `on_frame`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] if the URL is invalid, blocked by [`OutboundPolicy`],
+    /// handshake times out or returns non-101 HTTP status, or transport fails.
+    pub async fn execute_with_channel(
+        &self,
+        req: WsClientRequest,
+        on_frame: Option<mpsc::Sender<WsFrameMessage>>,
+    ) -> Result<WsSessionResult, BilingualError> {
+        let start_instant = Instant::now();
+        let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_WS_TIMEOUT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let outbound_messages = req
+            .outbound_frames
+            .iter()
+            .map(encode_outbound_message)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let (mut ws_stream, handshake) = self
+            .perform_ws_handshake(
+                &req.url,
+                &req.headers,
+                &req.subprotocols,
+                timeout_ms,
+                deadline,
+            )
+            .await?;
+
+        let status_code = handshake.status_code;
+        let response_headers = handshake.response_headers;
+        let negotiated_subprotocol = handshake.negotiated_subprotocol;
 
         let mut sent_close = false;
         let mut timed_out = false;
@@ -407,6 +680,123 @@ impl WsClient {
             total_ms: start_instant.elapsed().as_secs_f64() * 1000.0,
         })
     }
+}
+
+async fn run_ws_live_driver(
+    mut ws_stream: WsClientStream,
+    mut cmd_rx: mpsc::Receiver<WsLiveCommand>,
+    on_event: mpsc::Sender<WsLiveEvent>,
+    closed: Arc<AtomicBool>,
+) {
+    let mut closed_cleanly = false;
+    let mut close_code: Option<u16> = None;
+    let mut close_reason: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(WsLiveCommand::Send { message, reply }) => {
+                        let is_close = matches!(message, Message::Close(_));
+                        let send_res = ws_stream.send(message).await.map_err(|e| {
+                            error::protocol_error(
+                                format!("发送 WebSocket 帧失败: {e}"),
+                                format!("failed to send WebSocket frame: {e}"),
+                            )
+                        });
+                        if is_close {
+                            let ok = send_res.is_ok();
+                            let _ = reply.send(send_res);
+                            if ok {
+                                let _ = tokio::time::timeout(WS_CLOSE_FLUSH_TIMEOUT, ws_stream.flush()).await;
+                                closed_cleanly = true;
+                                close_code = Some(1000);
+                            }
+                            break;
+                        }
+                        let _ = reply.send(send_res);
+                    }
+                    Some(WsLiveCommand::Close { reply }) => {
+                        let _ = tokio::time::timeout(
+                            WS_CLOSE_FLUSH_TIMEOUT,
+                            ws_stream.send(Message::Close(None)),
+                        ).await;
+                        let _ = tokio::time::timeout(WS_CLOSE_FLUSH_TIMEOUT, ws_stream.flush()).await;
+                        closed_cleanly = true;
+                        close_code = Some(1000);
+                        let _ = reply.send(Ok(()));
+                        break;
+                    }
+                    None => {
+                        let _ = tokio::time::timeout(
+                            WS_CLOSE_FLUSH_TIMEOUT,
+                            ws_stream.send(Message::Close(None)),
+                        ).await;
+                        let _ = tokio::time::timeout(WS_CLOSE_FLUSH_TIMEOUT, ws_stream.flush()).await;
+                        closed_cleanly = true;
+                        close_code = Some(1000);
+                        break;
+                    }
+                }
+            }
+            next_item = ws_stream.next() => {
+                match next_item {
+                    None => {
+                        break;
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        if let Some(cf) = frame {
+                            close_code = Some(u16::from(cf.code));
+                            let reason = cf.reason.to_string();
+                            if !reason.is_empty() {
+                                close_reason = Some(reason);
+                            }
+                        }
+                        let _ = tokio::time::timeout(WS_CLOSE_FLUSH_TIMEOUT, ws_stream.flush()).await;
+                        closed_cleanly = true;
+                        break;
+                    }
+                    Some(Ok(msg)) => {
+                        if let Some(frame) = decode_inbound_message(msg) {
+                            if on_event.send(WsLiveEvent::Frame { frame }).await.is_err() {
+                                let _ = tokio::time::timeout(
+                                    WS_CLOSE_FLUSH_TIMEOUT,
+                                    ws_stream.send(Message::Close(None)),
+                                ).await;
+                                closed_cleanly = true;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Err(
+                        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed,
+                    )) => {
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        let _ = on_event
+                            .send(WsLiveEvent::Error {
+                                error: error::protocol_error(
+                                    format!("接收 WebSocket 帧失败: {e}"),
+                                    format!("failed to receive WebSocket frame: {e}"),
+                                ),
+                            })
+                            .await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    closed.store(true, Ordering::Release);
+    let _ = on_event
+        .send(WsLiveEvent::Closed {
+            closed_cleanly,
+            code: close_code,
+            reason: close_reason,
+        })
+        .await;
 }
 
 fn parse_ws_and_policy_url(raw: &str) -> Result<(Url, Url), BilingualError> {
@@ -1027,6 +1417,201 @@ mod tests {
             .expect("ws policy timeout must complete promptly")
             .expect_err("slow policy check must return runner.timeout");
         assert_eq!(err.code, "runner.timeout");
+        assert_bilingual_error_clean(&err);
+    }
+
+    #[tokio::test]
+    async fn live_handle_connects_sends_multiple_frames_and_closes_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let saw_close = Arc::new(AtomicBool::new(false));
+        let saw_close_bg = Arc::clone(&saw_close);
+
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept client");
+            let mut ws = tokio_tungstenite::accept_async(socket)
+                .await
+                .expect("accept ws");
+            ws.send(Message::Text("welcome".into()))
+                .await
+                .expect("send welcome");
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Text(text) => {
+                        ws.send(Message::Text(format!("echo:{text}").into()))
+                            .await
+                            .expect("echo text");
+                    }
+                    Message::Binary(bytes) => {
+                        ws.send(Message::Binary(bytes)).await.expect("echo binary");
+                    }
+                    Message::Close(_) => {
+                        saw_close_bg.store(true, Ordering::SeqCst);
+                        let _ = ws.send(Message::Close(None)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = WsClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let handle = client
+            .connect(WsConnectRequest::new(format!("ws://{addr}/live")), tx)
+            .await
+            .expect("live connect succeeds");
+        assert_eq!(handle.handshake().status_code, 101);
+        assert!(!handle.is_closed());
+
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("welcome arrives")
+            .expect("channel open");
+        assert_eq!(
+            first,
+            WsLiveEvent::Frame {
+                frame: WsFrameMessage {
+                    frame_type: "text".to_owned(),
+                    payload: "welcome".to_owned(),
+                },
+            }
+        );
+
+        handle
+            .send_frame(&WsFrameMessage {
+                frame_type: "text".to_owned(),
+                payload: "msg-1".to_owned(),
+            })
+            .await
+            .expect("send first text frame");
+        let reply1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("reply1 arrives")
+            .expect("channel open");
+        assert_eq!(
+            reply1,
+            WsLiveEvent::Frame {
+                frame: WsFrameMessage {
+                    frame_type: "text".to_owned(),
+                    payload: "echo:msg-1".to_owned(),
+                },
+            }
+        );
+
+        handle
+            .send_frame(&WsFrameMessage {
+                frame_type: "binary".to_owned(),
+                payload: "bin-2".to_owned(),
+            })
+            .await
+            .expect("send binary frame");
+        let reply2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("reply2 arrives")
+            .expect("channel open");
+        assert_eq!(
+            reply2,
+            WsLiveEvent::Frame {
+                frame: WsFrameMessage {
+                    frame_type: "binary".to_owned(),
+                    payload: "bin-2".to_owned(),
+                },
+            }
+        );
+
+        handle.close().await.expect("clean close succeeds");
+        let closed_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("closed event arrives")
+            .expect("channel open");
+        assert_eq!(
+            closed_ev,
+            WsLiveEvent::Closed {
+                closed_cleanly: true,
+                code: Some(1000),
+                reason: None,
+            }
+        );
+        assert!(handle.is_closed());
+        let err = handle
+            .send_frame(&WsFrameMessage {
+                frame_type: "text".to_owned(),
+                payload: "after-close".to_owned(),
+            })
+            .await
+            .expect_err("sending after close must fail");
+        assert_eq!(err.code, "runner.protocol_error");
+        assert_bilingual_error_clean(&err);
+        server_task.await.expect("server task finishes");
+        assert!(saw_close.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn live_handle_emits_server_close_code_and_reason() {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept client");
+            let mut ws = tokio_tungstenite::accept_async(socket)
+                .await
+                .expect("accept ws");
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "bye".into(),
+            })))
+            .await
+            .expect("send close");
+        });
+
+        let client = WsClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let _handle = client
+            .connect(WsConnectRequest::new(format!("ws://{addr}/bye")), tx)
+            .await
+            .expect("connect succeeds");
+
+        let closed_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("close event arrives")
+            .expect("channel open");
+        assert_eq!(
+            closed_ev,
+            WsLiveEvent::Closed {
+                closed_cleanly: true,
+                code: Some(1000),
+                reason: Some("bye".to_owned()),
+            }
+        );
+        server_task.await.expect("server finishes");
+    }
+
+    #[tokio::test]
+    async fn live_connect_enforces_server_strict_policy() {
+        let client = WsClient::new(
+            Arc::new(ServerStrictPolicy::default()),
+            OutboundCaller::RunnerStep,
+        );
+        let (tx, _rx) = mpsc::channel(4);
+        let err = client
+            .connect(WsConnectRequest::new("ws://127.0.0.1:9000/ws"), tx)
+            .await
+            .expect_err("server strict policy must block loopback ws://");
+        assert_eq!(err.code, "outbound.ssrf_blocked");
         assert_bilingual_error_clean(&err);
     }
 }

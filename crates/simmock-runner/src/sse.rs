@@ -1,6 +1,6 @@
 //! Policy-guarded streaming Server-Sent Events (SSE) client and incremental WHATWG EventSource parser.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use std::time::Duration;
@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use simmock_template::{BilingualError, OutboundCaller, OutboundPolicy};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error;
 use crate::http_client::{RunnerHttpClient, RunnerHttpRequest, DEFAULT_MAX_RESPONSE_BYTES};
@@ -19,6 +19,9 @@ pub const DEFAULT_SSE_TIMEOUT_MS: u64 = 30_000;
 
 /// Default maximum number of SSE events collected per stream.
 pub const DEFAULT_SSE_MAX_EVENTS: usize = 1000;
+
+/// Maximum number of SSE events retained in memory when `unlimited_stream` is active without an explicit `max_events`.
+pub const MAX_UNLIMITED_SSE_RETAINED_EVENTS: usize = 500;
 
 fn default_sse_method() -> String {
     "GET".to_owned()
@@ -44,6 +47,10 @@ pub struct SseClientRequest {
     /// Optional maximum total response bytes read across the stream (default `DEFAULT_MAX_RESPONSE_BYTES`).
     #[serde(default)]
     pub max_response_bytes: Option<usize>,
+    /// When `true`, keep reading indefinitely after handshake without a total stream timeout
+    /// until EOF or manual cancellation; retains at most the latest 500 events in `SseStreamResult`.
+    #[serde(default)]
+    pub unlimited_stream: bool,
 }
 
 impl Default for SseClientRequest {
@@ -56,6 +63,7 @@ impl Default for SseClientRequest {
             timeout_ms: None,
             max_events: None,
             max_response_bytes: None,
+            unlimited_stream: false,
         }
     }
 }
@@ -102,6 +110,9 @@ pub struct SseStreamResult {
     /// Whether the stream terminated due to `timeout_ms` while reading frames.
     #[serde(default)]
     pub timed_out: bool,
+    /// Whether the stream stopped due to an explicit cancellation signal.
+    #[serde(default)]
+    pub cancelled: bool,
     /// Whether the stream stopped because `max_events` was reached.
     #[serde(default)]
     pub truncated_by_max_events: bool,
@@ -318,16 +329,40 @@ impl SseClient {
         req: SseClientRequest,
         on_event: Option<mpsc::Sender<SseReceivedEvent>>,
     ) -> Result<SseStreamResult, BilingualError> {
+        self.execute_streaming_cancellable(req, on_event, None)
+            .await
+    }
+
+    /// Opens an SSE stream supporting cooperative cancellation via `cancel` and optional
+    /// unlimited streaming duration (`req.unlimited_stream`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] if cancelled before handshake completes (`debug.cancelled`),
+    /// blocked by [`OutboundPolicy`], handshake times out, HTTP status is non-2xx, or stream reading fails.
+    pub async fn execute_streaming_cancellable(
+        &self,
+        req: SseClientRequest,
+        on_event: Option<mpsc::Sender<SseReceivedEvent>>,
+        mut cancel: Option<oneshot::Receiver<()>>,
+    ) -> Result<SseStreamResult, BilingualError> {
         let method = if req.method.trim().is_empty() {
             "GET".to_owned()
         } else {
             req.method
         };
         let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_SSE_TIMEOUT_MS);
-        let max_events = req.max_events.unwrap_or(DEFAULT_SSE_MAX_EVENTS);
-        let max_response_bytes = req
-            .max_response_bytes
-            .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
+        let unlimited_stream = req.unlimited_stream;
+        let max_events = if unlimited_stream {
+            req.max_events
+        } else {
+            Some(req.max_events.unwrap_or(DEFAULT_SSE_MAX_EVENTS))
+        };
+        let max_response_bytes = if unlimited_stream {
+            req.max_response_bytes
+        } else {
+            Some(req.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES))
+        };
 
         let mut http_req = RunnerHttpRequest::new(method, req.url);
         http_req.headers = req.headers;
@@ -353,19 +388,41 @@ impl SseClient {
         http_req.timeout_ms = Some(timeout_ms);
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let opened = match tokio::time::timeout_at(
+        let handshake_fut = tokio::time::timeout_at(
             deadline,
             self.http_client.open_streaming_response(http_req, 0),
-        )
-        .await
-        {
-            Ok(res) => res?,
-            Err(_) => {
-                return Err(error::timeout(
-                    format!("SSE 建连在 {timeout_ms} ms 后超时"),
-                    format!("SSE connection timed out after {timeout_ms} ms"),
-                ));
+        );
+        let opened = match cancel.as_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    biased;
+                    _ = rx => {
+                        return Err(BilingualError::new(
+                            "debug.cancelled",
+                            "SSE 连接已取消",
+                            "SSE connection cancelled",
+                        ));
+                    }
+                    res = handshake_fut => match res {
+                        Ok(inner) => inner?,
+                        Err(_) => {
+                            return Err(error::timeout(
+                                format!("SSE 建连在 {timeout_ms} ms 后超时"),
+                                format!("SSE connection timed out after {timeout_ms} ms"),
+                            ));
+                        }
+                    }
+                }
             }
+            None => match handshake_fut.await {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(error::timeout(
+                        format!("SSE 建连在 {timeout_ms} ms 后超时"),
+                        format!("SSE connection timed out after {timeout_ms} ms"),
+                    ));
+                }
+            },
         };
 
         if !(200..300).contains(&opened.status) {
@@ -377,20 +434,69 @@ impl SseClient {
 
         let mut incoming = opened.body;
         let mut parser = SseEventParser::new();
-        let mut events = Vec::new();
+        let mut events: VecDeque<SseReceivedEvent> = VecDeque::new();
+        let mut seen_events: usize = 0;
         let mut total_bytes: usize = 0;
         let mut timed_out = false;
+        let mut cancelled = false;
         let mut truncated_by_max_events = false;
+        let mut cancel_active = cancel.is_some();
 
-        if max_events == 0 {
+        if max_events == Some(0) {
             truncated_by_max_events = true;
         } else {
             'stream: loop {
-                let next_frame = match tokio::time::timeout_at(deadline, incoming.frame()).await {
-                    Ok(frame_opt) => frame_opt,
-                    Err(_) => {
-                        timed_out = true;
-                        break 'stream;
+                let next_frame = if unlimited_stream {
+                    if cancel_active {
+                        if let Some(rx) = cancel.as_mut() {
+                            tokio::select! {
+                                biased;
+                                _ = rx => {
+                                    cancelled = true;
+                                    break 'stream;
+                                }
+                                frame_opt = incoming.frame() => frame_opt,
+                            }
+                        } else {
+                            cancel_active = false;
+                            incoming.frame().await
+                        }
+                    } else {
+                        incoming.frame().await
+                    }
+                } else if cancel_active {
+                    if let Some(rx) = cancel.as_mut() {
+                        tokio::select! {
+                            biased;
+                            _ = rx => {
+                                cancelled = true;
+                                break 'stream;
+                            }
+                            timed = tokio::time::timeout_at(deadline, incoming.frame()) => match timed {
+                                Ok(frame_opt) => frame_opt,
+                                Err(_) => {
+                                    timed_out = true;
+                                    break 'stream;
+                                }
+                            }
+                        }
+                    } else {
+                        cancel_active = false;
+                        match tokio::time::timeout_at(deadline, incoming.frame()).await {
+                            Ok(frame_opt) => frame_opt,
+                            Err(_) => {
+                                timed_out = true;
+                                break 'stream;
+                            }
+                        }
+                    }
+                } else {
+                    match tokio::time::timeout_at(deadline, incoming.frame()).await {
+                        Ok(frame_opt) => frame_opt,
+                        Err(_) => {
+                            timed_out = true;
+                            break 'stream;
+                        }
                     }
                 };
 
@@ -407,11 +513,10 @@ impl SseClient {
                         match frame.data_ref() {
                             Some(chunk) => {
                                 total_bytes = total_bytes.saturating_add(chunk.len());
-                                if total_bytes > max_response_bytes {
-                                    return Err(error::body_too_large(
-                                        max_response_bytes,
-                                        total_bytes,
-                                    ));
+                                if let Some(max_bytes) = max_response_bytes {
+                                    if total_bytes > max_bytes {
+                                        return Err(error::body_too_large(max_bytes, total_bytes));
+                                    }
                                 }
                                 parser.feed(chunk)
                             }
@@ -421,19 +526,71 @@ impl SseClient {
                 };
 
                 for ev in batch {
-                    events.push(ev.clone());
+                    seen_events = seen_events.saturating_add(1);
+                    events.push_back(ev.clone());
+                    if unlimited_stream && max_events.is_none() && events.len() > MAX_UNLIMITED_SSE_RETAINED_EVENTS {
+                        events.pop_front();
+                    }
                     if let Some(tx) = &on_event {
-                        if tokio::time::timeout_at(deadline, tx.send(ev))
-                            .await
-                            .is_err()
-                        {
+                        if unlimited_stream {
+                            if cancel_active {
+                                if let Some(rx) = cancel.as_mut() {
+                                    tokio::select! {
+                                        biased;
+                                        _ = rx => {
+                                            cancelled = true;
+                                            break 'stream;
+                                        }
+                                        res = tx.send(ev) => {
+                                            if res.is_err() {
+                                                cancelled = true;
+                                                break 'stream;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    cancel_active = false;
+                                    if tx.send(ev).await.is_err() {
+                                        cancelled = true;
+                                        break 'stream;
+                                    }
+                                }
+                            } else if tx.send(ev).await.is_err() {
+                                cancelled = true;
+                                break 'stream;
+                            }
+                        } else if cancel_active {
+                            if let Some(rx) = cancel.as_mut() {
+                                tokio::select! {
+                                    biased;
+                                    _ = rx => {
+                                        cancelled = true;
+                                        break 'stream;
+                                    }
+                                    res = tokio::time::timeout_at(deadline, tx.send(ev)) => {
+                                        if res.is_err() {
+                                            timed_out = true;
+                                            break 'stream;
+                                        }
+                                    }
+                                }
+                            } else {
+                                cancel_active = false;
+                                if tokio::time::timeout_at(deadline, tx.send(ev)).await.is_err() {
+                                    timed_out = true;
+                                    break 'stream;
+                                }
+                            }
+                        } else if tokio::time::timeout_at(deadline, tx.send(ev)).await.is_err() {
                             timed_out = true;
                             break 'stream;
                         }
                     }
-                    if events.len() >= max_events {
-                        truncated_by_max_events = true;
-                        break 'stream;
+                    if let Some(cap) = max_events {
+                        if seen_events >= cap {
+                            truncated_by_max_events = true;
+                            break 'stream;
+                        }
                     }
                 }
 
@@ -447,8 +604,9 @@ impl SseClient {
         Ok(SseStreamResult {
             status: opened.status,
             headers: opened.headers,
-            events,
+            events: events.into_iter().collect(),
             timed_out,
+            cancelled,
             truncated_by_max_events,
             total_ms,
         })
@@ -860,6 +1018,116 @@ mod tests {
             .await
             .expect_err("oversized SSE stream must fail with body_too_large");
         assert_eq!(err.code, "runner.body_too_large");
+        assert!(err.en.is_ascii());
+        assert!(!err.zh.is_ascii());
+    }
+
+    #[tokio::test]
+    async fn cancellable_unlimited_stream_survives_timeout_and_cancels_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: tick-1\n\n",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = socket.write_all(b"data: tick-2\n\n").await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let client = SseClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let req = SseClientRequest {
+            url: format!("http://{addr}/events"),
+            timeout_ms: Some(60),
+            unlimited_stream: true,
+            ..SseClientRequest::default()
+        };
+
+        let task = tokio::spawn(async move {
+            client
+                .execute_streaming_cancellable(req, Some(tx), Some(cancel_rx))
+                .await
+        });
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first event arrives")
+            .expect("channel open");
+        assert_eq!(ev1.data, "tick-1");
+
+        // tick-2 arrives at 120ms, past the 60ms handshake timeout_ms!
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("second event arrives past handshake timeout")
+            .expect("channel open");
+        assert_eq!(ev2.data, "tick-2");
+
+        let _ = cancel_tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel finishes promptly")
+            .expect("task joins")
+            .expect("cancelled stream returns Ok");
+        assert!(res.cancelled);
+        assert!(!res.timed_out);
+        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.events[0].data, "tick-1");
+        assert_eq!(res.events[1].data, "tick-2");
+    }
+
+    #[tokio::test]
+    async fn cancellable_sse_cancels_during_stalled_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let client = SseClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let req = SseClientRequest {
+            url: format!("http://{addr}/slow"),
+            timeout_ms: Some(5_000),
+            unlimited_stream: true,
+            ..SseClientRequest::default()
+        };
+
+        let task = tokio::spawn(async move {
+            client
+                .execute_streaming_cancellable(req, None, Some(cancel_rx))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = cancel_tx.send(());
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("handshake cancel finishes promptly")
+            .expect("task joins")
+            .expect_err("handshake cancel returns error");
+        assert_eq!(err.code, "debug.cancelled");
         assert!(err.en.is_ascii());
         assert!(!err.zh.is_ascii());
     }

@@ -1331,6 +1331,7 @@ impl ScenarioExecutor {
                     timeout_ms: Some(self.effective_timeout_ms()),
                     max_events: None,
                     max_response_bytes: None,
+                    unlimited_stream: false,
                 };
                 let resp = self
                     .race_cancel(phase, self.sse_client.execute(req))

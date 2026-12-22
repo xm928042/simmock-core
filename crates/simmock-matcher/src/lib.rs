@@ -26,10 +26,10 @@ pub use predicate::{
 };
 pub use protocols::{
     evaluate_ws_message, match_graphql, match_grpc, match_sse, match_ws_handshake,
-    GraphQlMatchResult, GraphQlRequest, GraphQlStubRule, GrpcMatchResult, GrpcRequest,
-    GrpcStubRule, SseEventRule, SseMatchResult, SseRequest, SseStubRule, WsFrameMessage,
-    WsHandshakeRequest, WsHandshakeResult, WsHandshakeRule, WsMessageResult, WsMessageRule,
-    WsRulesConfig,
+    normalize_sse_event_id, resolve_sse_resume, GraphQlMatchResult, GraphQlRequest,
+    GraphQlStubRule, GrpcMatchResult, GrpcRequest, GrpcStubRule, SseEventRule, SseMatchResult,
+    SseRequest, SseResumePlan, SseStubRule, WsFrameMessage, WsHandshakeRequest, WsHandshakeResult,
+    WsHandshakeRule, WsMessageResult, WsMessageRule, WsRulesConfig,
 };
 pub use route::{
     match_route, CompiledRoutes, RouteCandidate, RouteMatchResult, RouteMissDiagnosis,

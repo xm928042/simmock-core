@@ -31,18 +31,19 @@ use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use simmock_matcher::{
     evaluate_rule, evaluate_ws_message, lookup_case_insensitive, match_graphql, match_grpc,
-    match_sse, match_stub, match_ws_handshake, CompiledRoutes, GraphQlRequest, GraphQlStubRule,
-    GrpcRequest, GrpcStubRule, MatchMode, MatchOperator, MatchRequest, PredicateRule,
-    RouteCandidate, RouteRequest, SseRequest, SseStubRule, StubCandidate, WsFrameMessage,
-    WsHandshakeRequest, WsHandshakeRule, WsMessageRule, WsRulesConfig,
+    match_sse, match_stub, match_ws_handshake, resolve_sse_resume, CompiledRoutes, GraphQlRequest,
+    GraphQlStubRule, GrpcRequest, GrpcStubRule, MatchMode, MatchOperator, MatchRequest,
+    PredicateRule, RouteCandidate, RouteRequest, SseRequest, SseStubRule, StubCandidate,
+    WsFrameMessage, WsHandshakeRequest, WsHandshakeRule, WsMessageRule, WsRulesConfig,
 };
 use simmock_protocol::{
     ApiSpec, AssetKind, AssetManifestEntry, BankVariableScope, ExampleStub, GrpcCallType,
     ProtocolKind, SimMockProjectEnvelope, SseEventSpec, WsFrameSpec, WsFrameType, WsRulesSpec,
 };
 use simmock_template::{
-    build_template_context, extract_client_ip_from_headers, parse_request_body, BilingualError,
-    GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine, TemplateRequestContext,
+    build_template_context, extract_client_ip_from_headers, mock_error_json, parse_request_body,
+    resolve_error_locale_from_headers, BilingualError, GuardedHttpClient, OutboundCaller,
+    OutboundPolicy, TemplateEngine, TemplateRequestContext, SIMMOCK_ERROR_CODE_HEADER,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
@@ -780,15 +781,17 @@ async fn handle_websocket_request(
     drain_tx: mpsc::Sender<()>,
 ) -> Response<BoxBody> {
     let stripped_path = strip_base_path(&snapshot.normalized_base_path, &raw_path);
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let Some((effective_path, route_match)) =
         match_protocol_table(&snapshot.ws_table, &method, stripped_path.as_deref())
     else {
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.ws_not_found",
             format!("未匹配到 WebSocket 路由 `{raw_path}`"),
             format!("No matching WebSocket route for `{}`", sanitize_ascii(&raw_path)),
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = mock_error_json(404, &err, err_locale);
+        let resp_headers = mock_error_headers(&err.code);
         emit_traffic(
             &state,
             MockTrafficEvent {
@@ -829,12 +832,13 @@ async fn handle_websocket_request(
 
     let Some(stub) = selected_stub else {
         let status = reject_status.unwrap_or(404);
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.ws_handshake_rejected",
             "WebSocket 握手校验未通过",
             "WebSocket handshake did not match any configured stub",
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = mock_error_json(status, &err, err_locale);
+        let resp_headers = mock_error_headers(&err.code);
         emit_traffic(
             &state,
             MockTrafficEvent {
@@ -862,12 +866,13 @@ async fn handle_websocket_request(
         .map(str::trim)
         .filter(|k| !k.is_empty())
     else {
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.ws_missing_key",
             "WebSocket 握手缺少 Sec-WebSocket-Key 请求头",
             "Missing Sec-WebSocket-Key header for WebSocket upgrade",
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = mock_error_json(400, &err, err_locale);
+        let resp_headers = mock_error_headers(&err.code);
         emit_traffic(
             &state,
             MockTrafficEvent {
@@ -1874,6 +1879,7 @@ async fn handle_sse_request(
     start_instant: Instant,
     drain_tx: mpsc::Sender<()>,
 ) -> Response<BoxBody> {
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let body_bytes =
         match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
             Ok(b) => b,
@@ -1883,8 +1889,8 @@ async fn handle_sse_request(
                 } else {
                     400
                 };
-                let resp_body = bilingual_error_json(&err);
-                let resp_headers = json_content_type_headers();
+                let resp_body = mock_error_json(status_code, &err, err_locale);
+                let resp_headers = mock_error_headers(&err.code);
                 emit_traffic(
                     &state,
                     MockTrafficEvent {
@@ -1952,12 +1958,13 @@ async fn handle_sse_request(
     };
 
     let Some(stub) = selected else {
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.sse_not_found",
             "未匹配到对应的 SSE 示例桩",
             "No matching SSE stub example found",
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = mock_error_json(404, &err, err_locale);
+        let resp_headers = mock_error_headers(&err.code);
         emit_traffic(
             &state,
             MockTrafficEvent {
@@ -1987,7 +1994,7 @@ async fn handle_sse_request(
         let _ = sleep_or_shutdown(Duration::from_millis(initial_delay), &mut shutdown_rx).await;
     }
 
-    let events: Vec<SseEventSpec> = match &stub.sse_events {
+    let all_events: Vec<SseEventSpec> = match &stub.sse_events {
         Some(list) if !list.is_empty() => list.clone(),
         _ if !stub.response_body.is_empty() => vec![SseEventSpec {
             event: String::new(),
@@ -1996,6 +2003,16 @@ async fn handle_sse_request(
             data: stub.response_body.clone(),
         }],
         _ => Vec::new(),
+    };
+    let total_event_count = all_events.len();
+    let resume_plan = resolve_sse_resume(&headers, all_events.iter().map(|ev| ev.id.as_deref()));
+    let events: Vec<SseEventSpec> = if resume_plan.resumed {
+        all_events
+            .into_iter()
+            .skip(resume_plan.start_index)
+            .collect()
+    } else {
+        all_events
     };
 
     let status_code = if stub.status_code == 0 {
@@ -2073,6 +2090,17 @@ async fn handle_sse_request(
         }
     });
 
+    let response_preview = if let Some(matched_id) = resume_plan
+        .matched_last_event_id
+        .as_deref()
+        .filter(|_| resume_plan.resumed)
+    {
+        let safe_id = truncate_sse_resume_id(matched_id);
+        format!("sse_stream({event_count}/{total_event_count} events, resumed_after={safe_id})")
+    } else {
+        format!("sse_stream({event_count} events)")
+    };
+
     emit_traffic(
         &state,
         MockTrafficEvent {
@@ -2089,7 +2117,7 @@ async fn handle_sse_request(
             request_headers: headers,
             response_headers: resp_headers.clone(),
             request_preview: truncate_preview(&request_preview),
-            response_preview: format!("sse_stream({event_count} events)"),
+            response_preview,
             timestamp_utc: Utc::now().to_rfc3339(),
         },
     );
@@ -2122,17 +2150,25 @@ async fn sleep_or_sse_cancel<T>(
     }
 }
 
+fn truncate_sse_resume_id(id: &str) -> String {
+    id.chars().take(64).collect()
+}
+
 fn format_sse_wire_frame(event: &str, id: Option<&str>, data: &str) -> String {
     let mut out = String::new();
-    if !event.is_empty() {
+    let clean_event = event.replace(['\r', '\n'], "");
+    if !clean_event.is_empty() {
         out.push_str("event: ");
-        out.push_str(event);
+        out.push_str(&clean_event);
         out.push('\n');
     }
-    if let Some(id_val) = id.filter(|s| !s.is_empty()) {
-        out.push_str("id: ");
-        out.push_str(id_val);
-        out.push('\n');
+    if let Some(id_val) = id {
+        let clean_id = id_val.replace(['\r', '\n'], "");
+        if !clean_id.is_empty() {
+            out.push_str("id: ");
+            out.push_str(&clean_id);
+            out.push('\n');
+        }
     }
     for line in data.split('\n') {
         out.push_str("data: ");
@@ -2161,6 +2197,7 @@ async fn handle_graphql_request(
     route_match: MatchedProtocolRoute,
     start_instant: Instant,
 ) -> Response<BoxBody> {
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let body_bytes = match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
         Ok(b) => b,
         Err(err) => {
@@ -2169,8 +2206,8 @@ async fn handle_graphql_request(
             } else {
                 400
             };
-            let resp_body = bilingual_error_json(&err);
-            let resp_headers = json_content_type_headers();
+            let resp_body = mock_error_json(status_code, &err, err_locale);
+            let resp_headers = mock_error_headers(&err.code);
             emit_traffic(
                 &state,
                 MockTrafficEvent {
@@ -2214,12 +2251,13 @@ async fn handle_graphql_request(
         &route_match.path_params,
         &snapshot.active_env_vars,
     ) else {
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.graphql_not_found",
             "未匹配到对应的 GraphQL 示例桩",
             "No matching GraphQL stub example found",
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = mock_error_json(404, &err, err_locale);
+        let resp_headers = mock_error_headers(&err.code);
         emit_traffic(
             &state,
             MockTrafficEvent {
@@ -2287,8 +2325,8 @@ async fn handle_graphql_request(
     {
         Ok(body) => body,
         Err(err) => {
-            let resp_body = bilingual_error_json(&err);
-            let resp_headers = json_content_type_headers();
+            let resp_body = mock_error_json(500, &err, err_locale);
+            let resp_headers = mock_error_headers(&err.code);
             emit_traffic(
                 &state,
                 MockTrafficEvent {
@@ -2556,6 +2594,7 @@ async fn handle_http_request(
     client_ip: Option<String>,
     start_instant: Instant,
 ) -> Response<BoxBody> {
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let body_bytes = match read_incoming_body_limited(req.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await {
         Ok(b) => b,
         Err(err) => {
@@ -2564,8 +2603,8 @@ async fn handle_http_request(
             } else {
                 400
             };
-            let resp_body = bilingual_error_json(&err);
-            let resp_headers = json_content_type_headers();
+            let resp_body = mock_error_json(status_code, &err, err_locale);
+            let resp_headers = mock_error_headers(&err.code);
             emit_traffic(
                 &state,
                 MockTrafficEvent {
@@ -2698,8 +2737,8 @@ async fn handle_http_request(
                         );
                     }
                     Err((err_status, err)) => {
-                        let resp_body = bilingual_error_json(&err);
-                        let err_headers = json_content_type_headers();
+                        let resp_body = mock_error_json(err_status, &err, err_locale);
+                        let err_headers = mock_error_headers(&err.code);
                         emit_traffic(
                             &state,
                             MockTrafficEvent {
@@ -2737,8 +2776,8 @@ async fn handle_http_request(
             {
                 Ok(body) => body,
                 Err(err) => {
-                    let resp_body = bilingual_error_json(&err);
-                    let err_headers = json_content_type_headers();
+                    let resp_body = mock_error_json(500, &err, err_locale);
+                    let err_headers = mock_error_headers(&err.code);
                     emit_traffic(
                         &state,
                         MockTrafficEvent {
@@ -2827,10 +2866,10 @@ async fn handle_http_request(
     }
 
     // 406 when route matched but no stub example matched; 404 when no route matched.
-    let (miss_status, miss_body) = if matched_api_key_on_miss.is_some() {
+    let (miss_status, miss_err) = if matched_api_key_on_miss.is_some() {
         (
             406u16,
-            bilingual_error_json(&BilingualError::new(
+            BilingualError::new(
                 "mock.stub_not_matched",
                 format!("接口已命中但未匹配到任何示例桩：`{method} {raw_path}`"),
                 format!(
@@ -2838,12 +2877,12 @@ async fn handle_http_request(
                     sanitize_ascii(&method),
                     sanitize_ascii(&raw_path)
                 ),
-            )),
+            ),
         )
     } else {
         (
             404u16,
-            bilingual_error_json(&BilingualError::new(
+            BilingualError::new(
                 "mock.not_found",
                 format!("未匹配到对应的 Mock 路由或示例桩：`{method} {raw_path}`"),
                 format!(
@@ -2851,10 +2890,11 @@ async fn handle_http_request(
                     sanitize_ascii(&method),
                     sanitize_ascii(&raw_path)
                 ),
-            )),
+            ),
         )
     };
-    let miss_headers = json_content_type_headers();
+    let miss_body = mock_error_json(miss_status, &miss_err, err_locale);
+    let miss_headers = mock_error_headers(&miss_err.code);
     emit_traffic(
         &state,
         MockTrafficEvent {
@@ -3062,8 +3102,9 @@ fn finish_proxy_error(
     err: &BilingualError,
     start_instant: Instant,
 ) -> Response<BoxBody> {
-    let resp_body = bilingual_error_json(err);
-    let resp_headers = json_content_type_headers();
+    let err_locale = resolve_error_locale_from_headers(&request_headers);
+    let resp_body = mock_error_json(502, err, err_locale);
+    let resp_headers = mock_error_headers(&err.code);
     emit_traffic(
         state,
         MockTrafficEvent {
@@ -3933,19 +3974,14 @@ fn build_streaming_response(
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
 }
 
-fn json_content_type_headers() -> BTreeMap<String, String> {
-    BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())])
-}
-
-fn bilingual_error_json(err: &BilingualError) -> String {
-    serde_json::to_string(&json!({
-        "error": {
-            "code": err.code,
-            "zh": err.zh,
-            "en": err.en,
-        }
-    }))
-    .unwrap_or_else(|_| r#"{"error":{"code":"mock.internal","zh":"内部错误","en":"Internal error"}}"#.to_owned())
+fn mock_error_headers(err_code: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "content-type".to_owned(),
+            "application/json; charset=utf-8".to_owned(),
+        ),
+        (SIMMOCK_ERROR_CODE_HEADER.to_owned(), err_code.to_owned()),
+    ])
 }
 
 fn emit_traffic(state: &MockServerState, event: MockTrafficEvent) {
@@ -4542,8 +4578,17 @@ service Greeter {
             .insert("X-SimMock-Hop".to_owned(), "5".to_owned());
         let hop_resp = client.execute(hop_req).await.expect("hop limit returns 502");
         assert_eq!(hop_resp.status, 502);
-        let hop_json = hop_resp.json().expect("bilingual error json");
-        assert_eq!(hop_json["error"]["code"], json!("outbound.self_loop"));
+        let hop_json = hop_resp.json().expect("minimal error json");
+        let hop_err = hop_json["error"].as_object().expect("error object");
+        assert_eq!(hop_err.len(), 2);
+        assert_eq!(hop_err["code"], json!(502));
+        assert!(hop_err["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
+        let hop_hdr = hop_resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(hop_hdr, Some("outbound.self_loop"));
 
         // 4. Reload front server to proxy back to ITSELF -> must be blocked with 502 self_loop.
         let mut self_loop_project = front_project.clone();
@@ -4562,9 +4607,15 @@ service Greeter {
             .await
             .expect("self-loop returns 502");
         assert_eq!(loop_resp.status, 502);
+        let loop_json = loop_resp.json().expect("json");
+        assert_eq!(loop_json["error"]["code"], json!(502));
         assert_eq!(
-            loop_resp.json().expect("json")["error"]["code"],
-            json!("outbound.self_loop")
+            loop_resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+                .map(|(_, v)| v.as_str()),
+            Some("outbound.self_loop")
         );
 
         // 5. ServerStrictPolicy blocks loopback upstream proxy with 502 ssrf_blocked.
@@ -4582,9 +4633,15 @@ service Greeter {
             .await
             .expect("strict policy returns 502");
         assert_eq!(ssrf_resp.status, 502);
+        let ssrf_json = ssrf_resp.json().expect("json");
+        assert_eq!(ssrf_json["error"]["code"], json!(502));
         assert_eq!(
-            ssrf_resp.json().expect("json")["error"]["code"],
-            json!("outbound.ssrf_blocked")
+            ssrf_resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+                .map(|(_, v)| v.as_str()),
+            Some("outbound.ssrf_blocked")
         );
 
         strict_server.shutdown().await;
@@ -5360,6 +5417,176 @@ service Greeter {
     }
 
     #[tokio::test]
+    async fn sse_last_event_id_resumes_skips_delay_handles_tail_unknown_and_duplicates() {
+        let mut main_stub = base_stub("resume-stream", 200, "");
+        main_stub.is_default = true;
+        main_stub.sse_events = Some(vec![
+            SseEventSpec {
+                event: "one".to_owned(),
+                id: Some("1".to_owned()),
+                delay_ms: 5_000,
+                data: r#"{"n":1}"#.to_owned(),
+            },
+            SseEventSpec {
+                event: "two".to_owned(),
+                id: Some("2".to_owned()),
+                delay_ms: 0,
+                data: r#"{"n":2}"#.to_owned(),
+            },
+            SseEventSpec {
+                event: "three".to_owned(),
+                id: Some("3".to_owned()),
+                delay_ms: 0,
+                data: r#"{"n":3}"#.to_owned(),
+            },
+        ]);
+        let mut routed_stub = base_stub("manual-resume-branch", 200, "");
+        routed_stub
+            .match_headers
+            .insert("Last-Event-ID".to_owned(), json!("manual-2"));
+        routed_stub.sse_events = Some(vec![
+            SseEventSpec {
+                event: "after-2".to_owned(),
+                id: Some("3".to_owned()),
+                delay_ms: 0,
+                data: r#"{"n":3}"#.to_owned(),
+            },
+            SseEventSpec {
+                event: "after-3".to_owned(),
+                id: Some("4".to_owned()),
+                delay_ms: 0,
+                data: r#"{"n":4}"#.to_owned(),
+            },
+        ]);
+
+        let mut dup_stub = base_stub("dup-stream", 200, "");
+        dup_stub.is_default = true;
+        dup_stub.sse_events = Some(vec![
+            SseEventSpec {
+                event: "a".to_owned(),
+                id: Some("1".to_owned()),
+                delay_ms: 0,
+                data: "a".to_owned(),
+            },
+            SseEventSpec {
+                event: "b".to_owned(),
+                id: Some("2".to_owned()),
+                delay_ms: 0,
+                data: "b".to_owned(),
+            },
+            SseEventSpec {
+                event: "b-dup".to_owned(),
+                id: Some("2".to_owned()),
+                delay_ms: 0,
+                data: "b-dup".to_owned(),
+            },
+            SseEventSpec {
+                event: "c".to_owned(),
+                id: Some("3".to_owned()),
+                delay_ms: 0,
+                data: "c".to_owned(),
+            },
+        ]);
+
+        let project = base_project(vec![
+            base_api(
+                ProtocolKind::Sse,
+                "GET",
+                "/streams/resume",
+                vec![routed_stub, main_stub],
+            ),
+            base_api(ProtocolKind::Sse, "GET", "/streams/dup", vec![dup_stub]),
+        ]);
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let handle = MockServerHandle::start(MockServerConfig::new(project, policy.clone()))
+            .await
+            .expect("start server");
+        let port = handle.port();
+        let sse_client =
+            SseClient::new(policy, OutboundCaller::RunnerStep).with_local_mock_port(port);
+
+        // 1. Resume after id=1 skips frame 1 and its 5000ms delay.
+        let t0 = Instant::now();
+        let mut req = SseClientRequest::new(format!("http://127.0.0.1:{port}/streams/resume"));
+        req.headers
+            .insert("Last-Event-ID".to_owned(), "1".to_owned());
+        req.timeout_ms = Some(2_000);
+        let res = sse_client.execute(req).await.expect("resume after 1");
+        assert_eq!(res.status, 200);
+        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.events[0].id.as_deref(), Some("2"));
+        assert_eq!(res.events[1].id.as_deref(), Some("3"));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "skipped SSE frame delay_ms must not be awaited, took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Resume at final frame id=3 returns 200 text/event-stream with empty body.
+        let mut tail_req = SseClientRequest::new(format!("http://127.0.0.1:{port}/streams/resume"));
+        tail_req
+            .headers
+            .insert("last-event-id".to_owned(), "3".to_owned());
+        tail_req.timeout_ms = Some(2_000);
+        let tail_res = sse_client.execute(tail_req).await.expect("resume at tail");
+        assert_eq!(tail_res.status, 200);
+        assert!(tail_res
+            .headers
+            .get("content-type")
+            .is_some_and(|ct| ct.contains("text/event-stream")));
+        assert!(tail_res.events.is_empty());
+
+        // 3. Unknown Last-Event-ID falls back to full replay (waiting frame 1 delay_ms).
+        let mut unknown_req =
+            SseClientRequest::new(format!("http://127.0.0.1:{port}/streams/resume"));
+        unknown_req
+            .headers
+            .insert("Last-Event-ID".to_owned(), "999".to_owned());
+        unknown_req.timeout_ms = Some(6_500);
+        let unknown_res = sse_client
+            .execute(unknown_req)
+            .await
+            .expect("unknown fallback");
+        assert_eq!(unknown_res.events.len(), 3);
+        assert_eq!(unknown_res.events[0].id.as_deref(), Some("1"));
+
+        // 4. Manual match_headers stub with non-overlapping IDs still emits all its frames.
+        let mut manual_req =
+            SseClientRequest::new(format!("http://127.0.0.1:{port}/streams/resume"));
+        manual_req
+            .headers
+            .insert("Last-Event-ID".to_owned(), "manual-2".to_owned());
+        manual_req.timeout_ms = Some(2_000);
+        let manual_res = sse_client
+            .execute(manual_req)
+            .await
+            .expect("manual branch stub");
+        assert_eq!(manual_res.events.len(), 2);
+        assert_eq!(manual_res.events[0].id.as_deref(), Some("3"));
+        assert_eq!(manual_res.events[1].id.as_deref(), Some("4"));
+
+        // 5. Duplicate IDs resume after the last occurrence.
+        let mut dup_req = SseClientRequest::new(format!("http://127.0.0.1:{port}/streams/dup"));
+        dup_req
+            .headers
+            .insert("Last-Event-ID".to_owned(), "2".to_owned());
+        dup_req.timeout_ms = Some(2_000);
+        let dup_res = sse_client.execute(dup_req).await.expect("dup resume");
+        assert_eq!(dup_res.events.len(), 1);
+        assert_eq!(dup_res.events[0].id.as_deref(), Some("3"));
+        assert_eq!(dup_res.events[0].event.as_deref(), Some("c"));
+
+        // Wire formatter strips CR/LF from event and id fields.
+        assert_eq!(
+            format_sse_wire_frame("tick\r\n", Some("1\n2"), "line1\nline2"),
+            "event: tick\nid: 12\ndata: line1\ndata: line2\n\n"
+        );
+        assert_eq!(format_sse_wire_frame("\r\n", Some("\n"), "ok"), "data: ok\n\n");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn upstream_proxy_malformed_and_overflowing_simmock_hop_fail_closed() {
         let upstream = MockServerHandle::start(MockServerConfig::new(
             base_project(vec![base_api(
@@ -5411,9 +5638,14 @@ service Greeter {
                 .await
                 .expect("malformed hop must return 502");
             assert_eq!(resp.status, 502, "bad X-SimMock-Hop `{bad_hop}` must fail closed");
+            let resp_json = resp.json().expect("json");
+            assert_eq!(resp_json["error"]["code"], json!(502));
             assert_eq!(
-                resp.json().expect("json")["error"]["code"],
-                json!("outbound.self_loop"),
+                resp.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+                    .map(|(_, v)| v.as_str()),
+                Some("outbound.self_loop"),
                 "bad X-SimMock-Hop `{bad_hop}` must trigger outbound.self_loop"
             );
         }
@@ -5657,7 +5889,14 @@ service Greeter {
             .expect("oversized asset returns 413 response");
         assert_eq!(resp.status, 413);
         let body: Value = serde_json::from_slice(&resp.body).expect("valid error JSON");
-        assert_eq!(body["error"]["code"], "runner.body_too_large");
+        assert_eq!(body["error"]["code"], json!(413));
+        assert_eq!(
+            resp.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+                .map(|(_, v)| v.as_str()),
+            Some("runner.body_too_large")
+        );
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&temp_base);
@@ -5936,7 +6175,18 @@ service Greeter {
         let miss_resp = client.execute(miss_req).await.expect("stub miss request");
         assert_eq!(miss_resp.status, 406);
         let miss_json: Value = serde_json::from_slice(&miss_resp.body).expect("miss json");
-        assert_eq!(miss_json["error"]["code"], "mock.stub_not_matched");
+        let miss_err = miss_json["error"].as_object().expect("error object");
+        assert_eq!(miss_err.len(), 2);
+        assert_eq!(miss_err["code"], json!(406));
+        assert!(miss_err["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
+        assert_eq!(
+            miss_resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+                .map(|(_, v)| v.as_str()),
+            Some("mock.stub_not_matched")
+        );
 
         let mut saw_406_with_key = false;
         while let Ok(evt) = rx.try_recv() {

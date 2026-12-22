@@ -525,6 +525,70 @@ pub struct SseMatchResult {
     pub diagnostics: MatchDiagnostics,
 }
 
+/// Resolution plan for SSE `Last-Event-ID` reconnection resume.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SseResumePlan {
+    /// Zero-based index into the ordered event slice where streaming should begin.
+    pub start_index: usize,
+    /// Whether a valid `Last-Event-ID` matched an event and activated resume slicing.
+    pub resumed: bool,
+    /// Trimmed `Last-Event-ID` value that matched an event, when `resumed` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_last_event_id: Option<String>,
+}
+
+/// Normalizes an SSE event `id:` value by stripping CR/LF characters.
+///
+/// Returns `None` when the cleaned ID is empty or contains a NUL byte (`\0`).
+#[must_use]
+pub fn normalize_sse_event_id(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let cleaned = raw.replace(['\r', '\n'], "");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Resolves the starting event index for an SSE stream from the `Last-Event-ID` header.
+///
+/// Searches `event_ids` from back to front (`rposition`) so duplicate IDs advance past the
+/// last occurrence and never loop. Missing, blank, malformed (containing `\0`/`\r`/`\n`),
+/// or unmatched headers gracefully fall back to starting from index `0` (`resumed = false`).
+#[must_use]
+pub fn resolve_sse_resume<'a, I>(headers: &BTreeMap<String, String>, event_ids: I) -> SseResumePlan
+where
+    I: IntoIterator<Item = Option<&'a str>>,
+    I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
+{
+    let Some(raw_header) = lookup_case_insensitive(headers, "last-event-id") else {
+        return SseResumePlan::default();
+    };
+    if raw_header.contains(['\0', '\r', '\n']) {
+        return SseResumePlan::default();
+    }
+    let target = raw_header.trim();
+    if target.is_empty() {
+        return SseResumePlan::default();
+    }
+
+    let Some(idx) = event_ids
+        .into_iter()
+        .rposition(|opt| opt.and_then(normalize_sse_event_id).as_deref() == Some(target))
+    else {
+        return SseResumePlan::default();
+    };
+
+    SseResumePlan {
+        start_index: idx.saturating_add(1),
+        resumed: true,
+        matched_last_event_id: Some(target.to_owned()),
+    }
+}
+
 /// Matches an [`SseRequest`] against an [`SseStubRule`].
 #[must_use]
 pub fn match_sse(request: &SseRequest, rule: &SseStubRule) -> SseMatchResult {
@@ -606,9 +670,28 @@ pub fn match_sse(request: &SseRequest, rule: &SseStubRule) -> SseMatchResult {
     diagnostics.score =
         1_000_u32.saturating_add(u32::try_from(passed.saturating_add(1)).unwrap_or(1) * 10);
 
+    let resume_plan = resolve_sse_resume(
+        &request.headers,
+        rule.events.iter().map(|ev| ev.id.as_deref()),
+    );
+    let events = if resume_plan.resumed {
+        diagnostics.reasons.push(format!(
+            "sse Last-Event-ID {:?} resumed at index {} of {}",
+            resume_plan.matched_last_event_id,
+            resume_plan.start_index,
+            rule.events.len()
+        ));
+        rule.events
+            .get(resume_plan.start_index..)
+            .map(<[SseEventRule]>::to_vec)
+            .unwrap_or_default()
+    } else {
+        rule.events.clone()
+    };
+
     SseMatchResult {
         matched: true,
-        events: rule.events.clone(),
+        events,
         diagnostics,
     }
 }
@@ -1282,6 +1365,152 @@ mod tests {
         );
         assert!(!rejected.matched);
         assert!(rejected.events.is_empty());
+    }
+
+    #[test]
+    fn sse_resume_resolves_edge_cases_and_slices_events() {
+        let ids_basic = [Some("1"), Some("2"), Some("3")];
+
+        // Missing header
+        assert_eq!(
+            resolve_sse_resume(&BTreeMap::new(), ids_basic),
+            SseResumePlan::default()
+        );
+
+        // Blank / whitespace header
+        let mut h = BTreeMap::new();
+        h.insert("Last-Event-ID".to_owned(), "   ".to_owned());
+        assert_eq!(resolve_sse_resume(&h, ids_basic), SseResumePlan::default());
+
+        // Control chars / NUL in header
+        for bad in ["1\0", "1\r\n", "1\n2", "1\r"] {
+            h.insert("Last-Event-ID".to_owned(), bad.to_owned());
+            assert_eq!(resolve_sse_resume(&h, ids_basic), SseResumePlan::default());
+        }
+
+        // Case-insensitive header + trim
+        h.clear();
+        h.insert("last-event-id".to_owned(), "  1 ".to_owned());
+        assert_eq!(
+            resolve_sse_resume(&h, ids_basic),
+            SseResumePlan {
+                start_index: 1,
+                resumed: true,
+                matched_last_event_id: Some("1".to_owned()),
+            }
+        );
+
+        h.clear();
+        h.insert("LAST-EVENT-ID".to_owned(), "2".to_owned());
+        assert_eq!(
+            resolve_sse_resume(&h, ids_basic),
+            SseResumePlan {
+                start_index: 2,
+                resumed: true,
+                matched_last_event_id: Some("2".to_owned()),
+            }
+        );
+
+        // Tail hit yields start_index == len
+        h.clear();
+        h.insert("Last-Event-ID".to_owned(), "3".to_owned());
+        assert_eq!(
+            resolve_sse_resume(&h, ids_basic),
+            SseResumePlan {
+                start_index: 3,
+                resumed: true,
+                matched_last_event_id: Some("3".to_owned()),
+            }
+        );
+
+        // Unknown ID gracefully falls back
+        h.insert("Last-Event-ID".to_owned(), "999".to_owned());
+        assert_eq!(resolve_sse_resume(&h, ids_basic), SseResumePlan::default());
+
+        // Duplicate IDs pick the last occurrence to avoid loops
+        let ids_dup = [Some("1"), Some("2"), Some("2"), Some("3")];
+        h.insert("Last-Event-ID".to_owned(), "2".to_owned());
+        assert_eq!(
+            resolve_sse_resume(&h, ids_dup),
+            SseResumePlan {
+                start_index: 3,
+                resumed: true,
+                matched_last_event_id: Some("2".to_owned()),
+            }
+        );
+
+        // Unidentified events after matched frame are preserved in order
+        let ids_sparse = [Some("1"), None, Some("2")];
+        h.insert("Last-Event-ID".to_owned(), "1".to_owned());
+        assert_eq!(
+            resolve_sse_resume(&h, ids_sparse),
+            SseResumePlan {
+                start_index: 1,
+                resumed: true,
+                matched_last_event_id: Some("1".to_owned()),
+            }
+        );
+
+        // CRLF cleaned in event IDs; NUL / empty ignored
+        let ids_dirty = [Some("a\r\nb"), Some("\0bad"), Some("  \r\n")];
+        h.insert("Last-Event-ID".to_owned(), "ab".to_owned());
+        assert_eq!(
+            resolve_sse_resume(&h, ids_dirty),
+            SseResumePlan {
+                start_index: 1,
+                resumed: true,
+                matched_last_event_id: Some("ab".to_owned()),
+            }
+        );
+        h.insert("Last-Event-ID".to_owned(), "bad".to_owned());
+        assert_eq!(resolve_sse_resume(&h, ids_dirty), SseResumePlan::default());
+        assert_eq!(normalize_sse_event_id("\r\n"), None);
+        assert_eq!(normalize_sse_event_id("ok\0no"), None);
+        assert_eq!(normalize_sse_event_id("ev\r\n-1"), Some("ev-1".to_owned()));
+
+        // match_sse integrates resume slicing directly
+        let mut req_headers = BTreeMap::new();
+        req_headers.insert("Accept".to_owned(), "text/event-stream".to_owned());
+        req_headers.insert("Last-Event-ID".to_owned(), "1".to_owned());
+        let res = match_sse(
+            &SseRequest {
+                method: "GET".to_owned(),
+                path: "/streams/orders".to_owned(),
+                headers: req_headers,
+                ..SseRequest::default()
+            },
+            &SseStubRule {
+                path: "/streams/orders".to_owned(),
+                method: Some("GET".to_owned()),
+                events: vec![
+                    SseEventRule {
+                        event: Some("a".to_owned()),
+                        id: Some("1".to_owned()),
+                        ..SseEventRule::default()
+                    },
+                    SseEventRule {
+                        event: Some("b".to_owned()),
+                        id: None,
+                        ..SseEventRule::default()
+                    },
+                    SseEventRule {
+                        event: Some("c".to_owned()),
+                        id: Some("2".to_owned()),
+                        ..SseEventRule::default()
+                    },
+                ],
+                ..SseStubRule::default()
+            },
+        );
+        assert!(res.matched);
+        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.events[0].event.as_deref(), Some("b"));
+        assert_eq!(res.events[1].event.as_deref(), Some("c"));
+        assert!(res
+            .diagnostics
+            .reasons
+            .iter()
+            .any(|r| r.contains("resumed at index 1 of 3")));
     }
 
     #[test]

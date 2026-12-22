@@ -83,9 +83,12 @@ pub use sql_connector::{
 };
 pub use sse::{
     SseClient, SseClientRequest, SseEventParser, SseReceivedEvent, SseStreamResult,
-    DEFAULT_SSE_MAX_EVENTS, DEFAULT_SSE_TIMEOUT_MS,
+    DEFAULT_SSE_MAX_EVENTS, DEFAULT_SSE_TIMEOUT_MS, MAX_UNLIMITED_SSE_RETAINED_EVENTS,
 };
-pub use websocket::{WsClient, WsClientRequest, WsSessionResult, DEFAULT_WS_TIMEOUT_MS};
+pub use websocket::{
+    WsClient, WsClientRequest, WsConnectRequest, WsHandshakeInfo, WsLiveEvent, WsLiveHandle,
+    WsSessionResult, DEFAULT_WS_TIMEOUT_MS,
+};
 pub use worker::{FinalWorkerReport, LoadWorker, MetricsTick, ScenarioPhase, WorkSlice};
 
 /// Returns the crate identifier for diagnostic smoke checks.
