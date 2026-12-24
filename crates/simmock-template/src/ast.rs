@@ -580,13 +580,37 @@ fn eval_object(
             continue;
         }
         tracker.check_timeout()?;
-        let structural = k
+        let out_key = if k.contains("${") || k.contains("$${") {
+            let ctx = scope.to_jinja_value();
+            let remaining_bytes = tracker
+                .budget
+                .max_output_bytes
+                .saturating_sub(tracker.used_bytes);
+            let rendered_k = evaluator.eval_string_template_with_jinja_ctx_budget(
+                k,
+                &ctx,
+                tracker.deadline(),
+                tracker.budget.timeout_ms,
+                remaining_bytes,
+            )?;
+            tracker.check_timeout()?;
+            match rendered_k {
+                JsonValue::String(s) => s,
+                JsonValue::Null => "null".to_owned(),
+                JsonValue::Bool(b) => b.to_string(),
+                JsonValue::Number(n) => n.to_string(),
+                other => other.to_string(),
+            }
+        } else {
+            k.clone()
+        };
+        let structural = out_key
             .len()
             .saturating_add(3)
             .saturating_add(usize::from(emitted_idx > 0));
         tracker.add_bytes(structural)?;
         let rendered_v = eval_node(evaluator, v, &effective_scope, depth + 1, tracker)?;
-        out.insert(k.clone(), rendered_v);
+        out.insert(out_key, rendered_v);
         emitted_idx += 1;
     }
 
@@ -596,6 +620,9 @@ fn eval_object(
 fn validate_object_directive_keys(map: &Map<String, JsonValue>) -> Result<(), BilingualError> {
     for key in map.keys() {
         if !key.starts_with('$') {
+            continue;
+        }
+        if key.starts_with("${") || key.starts_with("$${") {
             continue;
         }
         if key == "$repeat" {
@@ -1530,6 +1557,28 @@ mod tests {
                 .unwrap_err()
                 .code,
             "template.unknown_directive"
+        );
+    }
+
+    #[test]
+    fn dynamic_template_object_keys_render_without_unknown_directive_error() {
+        let ev = eval();
+        let budget = RenderBudget::default();
+        let tpl = json!({
+            "${random_int(1, 1)}": "one",
+            "prefix_${vars.global.name}": 2,
+            "$${literal_key}": 3
+        });
+        let ctx = json!({ "vars": { "global": { "name": "dyn" } } });
+        let out = evaluate_json_ast(&ev, &tpl, &ctx, budget)
+            .expect("dynamic ${...} object keys must render cleanly");
+        assert_eq!(
+            out,
+            json!({
+                "1": "one",
+                "prefix_dyn": 2,
+                "${literal_key}": 3
+            })
         );
     }
 

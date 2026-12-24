@@ -755,8 +755,30 @@ fn resolve_expected(
 ) -> Result<Option<Value>, FailedConditionKind> {
     match expected {
         Some(Value::String(raw)) if raw.contains("${") => {
+            let form_value = if request.allows_stringly_scalars() {
+                request
+                    .body
+                    .as_ref()
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            let request_obj = json!({
+                "method": &request.method,
+                "path": &request.path,
+                "headers": &request.headers,
+                "query": &request.query,
+                "path_params": &request.path_params,
+                "metadata": &request.metadata,
+                "body": &request.body,
+                "raw_body": request.raw_body.as_deref().unwrap_or(""),
+                "form": form_value,
+            });
             let ctx = json!({
                 "vars": &request.vars,
+                "request": request_obj,
                 "headers": &request.headers,
                 "query": &request.query,
                 "path_params": &request.path_params,
@@ -1823,5 +1845,125 @@ mod tests {
         assert!(!serde_json::to_string(&detailed)
             .expect("json")
             .contains("secret-actual"));
+    }
+
+    #[test]
+    fn match_conditions_support_cross_field_request_and_deterministic_functions() {
+        let req = MatchRequest {
+            method: "POST".to_owned(),
+            path: "/orders".to_owned(),
+            headers: BTreeMap::from([
+                ("X-Order-Id".to_owned(), "ord-42".to_owned()),
+                (
+                    "X-Sign".to_owned(),
+                    "06e5f5a5719843462520e374010c3df8".to_owned(),
+                ),
+            ]),
+            body: Some(json!({ "orderId": "ord-42", "id": "42" })),
+            vars: BTreeMap::from([(
+                "global".to_owned(),
+                json!({ "secret": "k1" }),
+            )]),
+            ..MatchRequest::default()
+        };
+
+        let expected_md5 = TemplateEngine::new()
+            .render_text(
+                "${md5(request.body.id + vars.global.secret)}",
+                &json!({
+                    "request": { "body": { "id": "42" } },
+                    "vars": { "global": { "secret": "k1" } }
+                }),
+            )
+            .expect("md5");
+        let mut req = req;
+        req.headers.insert("X-Sign".to_owned(), expected_md5);
+
+        let stub_ok = StubCandidate::from_maps(
+            "cross-field-hit",
+            MatchMode::All,
+            false,
+            0,
+            Some(&BTreeMap::from([
+                (
+                    "X-Order-Id".to_owned(),
+                    json!({"operator": "equalTo", "value": "${request.body.orderId}"}),
+                ),
+                (
+                    "X-Sign".to_owned(),
+                    json!({"operator": "equalTo", "value": "${md5(request.body.id + vars.global.secret)}"}),
+                ),
+            ])),
+            None,
+            None,
+            None,
+        );
+        assert!(match_stub(&[stub_ok], &req).matched);
+
+        let mut req_mismatch = req.clone();
+        req_mismatch
+            .headers
+            .insert("X-Order-Id".to_owned(), "ord-99".to_owned());
+        let stub_mismatch = StubCandidate::from_maps(
+            "cross-field-miss",
+            MatchMode::All,
+            false,
+            0,
+            Some(&BTreeMap::from([(
+                "X-Order-Id".to_owned(),
+                json!({"operator": "equalTo", "value": "${request.body.orderId}"}),
+            )])),
+            None,
+            None,
+            None,
+        );
+        assert!(!match_stub(&[stub_mismatch], &req_mismatch).matched);
+
+        let stub_undef = StubCandidate::from_maps(
+            "req-undef",
+            MatchMode::All,
+            false,
+            0,
+            Some(&BTreeMap::from([(
+                "X-Order-Id".to_owned(),
+                json!({"operator": "equalTo", "value": "${request.body.missing}"}),
+            )])),
+            None,
+            None,
+            None,
+        );
+        let detailed_undef = match_stub_detailed(&[stub_undef], &req);
+        assert!(!detailed_undef.matched);
+        let cond_undef = &detailed_undef.failed_examples[0].failed[0];
+        assert_eq!(cond_undef.kind, FailedConditionKind::VariableUndefined);
+        assert!(
+            detailed_undef
+                .diagnostics
+                .errors
+                .iter()
+                .any(|e| e.en.contains("request.body.missing")),
+            "expected request.body.missing in diagnostics: {:?}",
+            detailed_undef.diagnostics.errors
+        );
+
+        let stub_http = StubCandidate::from_maps(
+            "http-disallowed",
+            MatchMode::All,
+            false,
+            0,
+            Some(&BTreeMap::from([(
+                "X-Order-Id".to_owned(),
+                json!({"operator": "equalTo", "value": "${http_get('https://example.com')}"}),
+            )])),
+            None,
+            None,
+            None,
+        );
+        let detailed_http = match_stub_detailed(&[stub_http], &req);
+        assert!(!detailed_http.matched);
+        assert_eq!(
+            detailed_http.failed_examples[0].failed[0].kind,
+            FailedConditionKind::BadExpr
+        );
     }
 }

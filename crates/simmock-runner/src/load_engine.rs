@@ -33,6 +33,7 @@ use simmock_protocol::{
 };
 use simmock_template::{
     BilingualError, OutboundCaller, OutboundContext, OutboundPolicy, TemplateEngine,
+    VarExpandOptions,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -3452,6 +3453,7 @@ fn compile_main_steps(
         .collect()
 }
 
+#[derive(Debug)]
 struct RenderedFastHttp {
     url: String,
     headers: BTreeMap<String, String>,
@@ -3469,6 +3471,8 @@ fn render_fast_http_request(
     tmpl_ctx: &Value,
     engine: &mut TemplateEngine,
 ) -> Result<RenderedFastHttp, BilingualError> {
+    let expanded_ctx = engine.expand_context_vars(tmpl_ctx, VarExpandOptions::default())?;
+    let tmpl_ctx = &expanded_ctx;
     let rendered_path = if raw_path.contains("${") {
         engine.render_text(raw_path, tmpl_ctx)?
     } else {
@@ -3478,12 +3482,20 @@ fn render_fast_http_request(
 
     let mut headers = BTreeMap::new();
     for (k, v) in global_headers {
+        let rendered_key = if k.contains("${") {
+            engine.render_text(k, tmpl_ctx)?
+        } else {
+            k.clone()
+        };
+        if rendered_key.trim().is_empty() {
+            continue;
+        }
         let rendered_val = if v.contains("${") {
             engine.render_text(v, tmpl_ctx)?
         } else {
             v.clone()
         };
-        headers.insert(k.clone(), rendered_val);
+        headers.insert(rendered_key, rendered_val);
     }
 
     let rendered_body = match override_body {
@@ -5717,5 +5729,62 @@ mod tests {
         );
 
         let _ = stop_srv.send(true);
+    }
+
+    #[test]
+    fn render_fast_http_request_expands_vars_renders_dynamic_keys_and_rejects_cycles() {
+        let mut engine = TemplateEngine::new();
+        let mut global_headers = BTreeMap::new();
+        global_headers.insert(
+            "X-${vars.global.hdr_key}".to_owned(),
+            "${vars.global.hdr_val}".to_owned(),
+        );
+        let vars = BTreeMap::new();
+        let tmpl_ctx = serde_json::json!({
+            "vars": {
+                "global": {
+                    "hdr_key": "Req-Id",
+                    "prefix": "fast",
+                    "hdr_val": "${vars.global.prefix}-42"
+                }
+            }
+        });
+        let rendered = render_fast_http_request(
+            "http://127.0.0.1:9000/api/${vars.global.hdr_val}",
+            "",
+            &global_headers,
+            None,
+            &vars,
+            None,
+            &tmpl_ctx,
+            &mut engine,
+        )
+        .expect("render_fast_http_request succeeds");
+        assert_eq!(rendered.url, "http://127.0.0.1:9000/api/fast-42");
+        assert_eq!(
+            rendered.headers.get("X-Req-Id").map(String::as_str),
+            Some("fast-42")
+        );
+
+        let cycle_ctx = serde_json::json!({
+            "vars": {
+                "global": {
+                    "a": "${vars.global.b}",
+                    "b": "${vars.global.a}"
+                }
+            }
+        });
+        let err = render_fast_http_request(
+            "http://127.0.0.1:9000/api/test",
+            "",
+            &BTreeMap::new(),
+            None,
+            &vars,
+            None,
+            &cycle_ctx,
+            &mut engine,
+        )
+        .expect_err("var cycle must return error");
+        assert_eq!(err.code, "template.var_cycle_detected");
     }
 }

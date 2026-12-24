@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use simmock_matcher::{eval_jsonpath, JsonPathResult};
 use simmock_protocol::{BankOperationSpec, BankOperationType, DataSourceSpec, DataSourceType};
-use simmock_template::{OutboundCaller, OutboundContext, OutboundPolicy, TemplateEngine};
+use simmock_template::{
+    OutboundCaller, OutboundContext, OutboundPolicy, TemplateEngine, VarExpandOptions,
+};
 use tokio::sync::RwLock;
 
 use crate::bank_guard::{validate_redis_command, validate_sql_access_for_dialect, SqlDialect};
@@ -600,11 +602,13 @@ impl BankConnectorManager {
                 let sql_text = op.sql_text.as_deref().unwrap_or("");
                 let _pre_analysis = validate_sql_access_for_dialect(sql_text, dialect, op.is_write)?;
                 let mut engine = TemplateEngine::new();
+                let expanded_ctx =
+                    engine.expand_context_vars(template_ctx, VarExpandOptions::default())?;
                 let compiled = compile_parameterized_sql(
                     sql_text,
                     dialect,
                     &mut engine,
-                    template_ctx,
+                    &expanded_ctx,
                     explicit_params,
                 )?;
                 let post_analysis =
@@ -618,10 +622,12 @@ impl BankConnectorManager {
                 let raw_cmd = op.redis_command.as_deref().unwrap_or("");
                 let raw_args = op.redis_args.as_deref().unwrap_or(&[]);
                 let mut engine = TemplateEngine::new();
+                let expanded_ctx =
+                    engine.expand_context_vars(template_ctx, VarExpandOptions::default())?;
                 let mut rendered_args = Vec::with_capacity(raw_args.len());
                 for arg in raw_args {
                     if arg.contains("${") {
-                        let rendered = engine.render_text(arg, template_ctx)?;
+                        let rendered = engine.render_text(arg, &expanded_ctx)?;
                         rendered_args.push(rendered);
                     } else {
                         rendered_args.push(arg.clone());
@@ -1587,5 +1593,96 @@ mod tests {
 
         manager.close_all().await;
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_operation_expands_chained_vars_and_rejects_cycles() {
+        let ds = sqlite_ds("ds_expand");
+        let secrets = Arc::new(TrackingSecretProvider::new(&[]));
+        let policy = Arc::new(DesktopLocalPolicy::new());
+        let cfg = BankConnectorConfig::new(policy, secrets);
+        let manager = BankConnectorManager::new(cfg);
+
+        let create_op = sql_op(
+            "create_items",
+            &ds.key,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
+            true,
+            vec![],
+        );
+        manager
+            .execute_operation(&ds, &create_op, &json!({}), &[])
+            .await
+            .expect("create table");
+
+        let insert_op = sql_op(
+            "insert_item",
+            &ds.key,
+            "INSERT INTO items (name) VALUES (${vars.global.full_name})",
+            true,
+            vec![],
+        );
+        let chained_ctx = json!({
+            "vars": {
+                "global": {
+                    "base": "alpha",
+                    "full_name": "${vars.global.base}-beta"
+                }
+            }
+        });
+        manager
+            .execute_operation(&ds, &insert_op, &chained_ctx, &[])
+            .await
+            .expect("chained var expanded in sql");
+
+        let select_op = sql_op(
+            "select_items",
+            &ds.key,
+            "SELECT name FROM items",
+            false,
+            vec![],
+        );
+        let res = manager
+            .execute_operation(&ds, &select_op, &json!({}), &[])
+            .await
+            .expect("select inserted row");
+        assert_eq!(res.result_json["rows"][0]["name"], json!("alpha-beta"));
+
+        let cycle_ctx = json!({
+            "vars": {
+                "global": {
+                    "a": "${vars.global.b}",
+                    "b": "${vars.global.a}"
+                }
+            }
+        });
+        let err = manager
+            .execute_operation(&ds, &select_op, &cycle_ctx, &[])
+            .await
+            .expect_err("var cycle must fail");
+        assert_eq!(err.code, "template.var_cycle_detected");
+
+        // Redis branch also expands chained vars and rejects cycles before connecting
+        let rds = redis_ds("redis_expand", 6399, "0", None);
+        let redis_op = BankOperationSpec {
+            key: "get_key".to_owned(),
+            name: "Get Key".to_owned(),
+            datasource_key: rds.key.clone(),
+            op_type: BankOperationType::RedisCmd,
+            sql_text: None,
+            redis_command: Some("GET".to_owned()),
+            redis_args: Some(vec!["${vars.global.full_name}".to_owned()]),
+            is_write: false,
+            max_rows: None,
+            timeout_ms: 1000,
+            capture_rules: vec![],
+        };
+        let redis_err = manager
+            .execute_operation(&rds, &redis_op, &cycle_ctx, &[])
+            .await
+            .expect_err("redis var cycle must fail before connect");
+        assert_eq!(redis_err.code, "template.var_cycle_detected");
+
+        manager.close_all().await;
     }
 }

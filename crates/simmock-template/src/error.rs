@@ -35,6 +35,17 @@ impl BilingualError {
         }
     }
 
+    /// Creates a `"template.var_cycle_detected"` error when variable definitions form a reference cycle.
+    #[must_use]
+    pub fn template_var_cycle(chain: impl AsRef<str>) -> Self {
+        let chain = chain.as_ref();
+        Self::new(
+            "template.var_cycle_detected",
+            format!("检测到变量循环引用：{chain}"),
+            format!("Detected variable reference cycle: {chain}"),
+        )
+    }
+
     /// Creates a `"template.undefined_variable"` error.
     #[must_use]
     pub fn template_undefined_variable(
@@ -161,8 +172,8 @@ impl BilingualError {
         let func = func.as_ref();
         Self::new(
             "template.http_disabled",
-            format!("当前模板引擎未注入 HttpTransport，无法调用 `{func}`"),
-            format!("Cannot call `{func}` because no HttpTransport is configured for this template engine"),
+            format!("当前场景不支持调用出站函数 `{func}`（仅在 Mock 响应、模板预览、主动请求与场景主步骤中可用）"),
+            format!("Outbound HTTP function `{func}` is not available in this context (only enabled in Mock responses, template previews, outbound requests, and scenario main steps)"),
         )
     }
 
@@ -388,6 +399,10 @@ mod tests {
             (
                 BilingualError::template_http_failed(502, "bad gateway"),
                 "template.http_failed",
+            ),
+            (
+                BilingualError::template_var_cycle("vars.global.a -> vars.global.a"),
+                "template.var_cycle_detected",
             ),
         ];
 

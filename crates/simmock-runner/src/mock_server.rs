@@ -43,7 +43,8 @@ use simmock_protocol::{
 use simmock_template::{
     build_template_context, extract_client_ip_from_headers, mock_error_json, parse_request_body,
     resolve_error_locale_from_headers, BilingualError, GuardedHttpClient, OutboundCaller,
-    OutboundPolicy, TemplateEngine, TemplateRequestContext, SIMMOCK_ERROR_CODE_HEADER,
+    OutboundPolicy, TemplateEngine, TemplateRequestContext, VarExpandOptions,
+    SIMMOCK_ERROR_CODE_HEADER,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
@@ -3452,6 +3453,7 @@ async fn render_text_async(
     }
     tokio::task::spawn_blocking(move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy, port);
+        let ctx = engine.expand_context_vars(&ctx, VarExpandOptions::default())?;
         engine.render_text(&template, &ctx)
     })
     .await
@@ -3473,6 +3475,7 @@ async fn render_json_value_async(
 ) -> Result<Value, BilingualError> {
     tokio::task::spawn_blocking(move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy, port);
+        let ctx = engine.expand_context_vars(&ctx, VarExpandOptions::default())?;
         if let Ok(parsed) = serde_json::from_str::<Value>(&template) {
             engine.render_json(&parsed, &ctx)
         } else {
@@ -3512,6 +3515,7 @@ async fn render_stub_body_async(
     }
     tokio::task::spawn_blocking(move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy, port);
+        let ctx = engine.expand_context_vars(&ctx, VarExpandOptions::default())?;
         let prefer_json = response_format.is_empty() || response_format.eq_ignore_ascii_case("json");
         if prefer_json {
             if let Ok(parsed) = serde_json::from_str::<Value>(&response_body) {
@@ -3551,20 +3555,33 @@ async fn render_response_headers_async(
     outbound_policy: Arc<dyn OutboundPolicy>,
     port: u16,
 ) -> BTreeMap<String, String> {
-    let has_templates = headers.values().any(|v| v.contains("${"));
+    let has_templates = headers
+        .iter()
+        .any(|(k, v)| k.contains("${") || v.contains("${"));
     if !has_templates {
         return headers;
     }
     tokio::task::spawn_blocking(move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy, port);
+        let ctx = engine
+            .expand_context_vars(&ctx, VarExpandOptions::default())
+            .unwrap_or(ctx);
         let mut out = BTreeMap::new();
         for (k, v) in headers {
+            let rendered_key = if k.contains("${") {
+                engine.render_text(&k, &ctx).unwrap_or(k)
+            } else {
+                k
+            };
+            if rendered_key.trim().is_empty() {
+                continue;
+            }
             let rendered = if v.contains("${") {
                 engine.render_text(&v, &ctx).unwrap_or(v)
             } else {
                 v
             };
-            out.insert(k, rendered);
+            out.insert(rendered_key, rendered);
         }
         out
     })
@@ -6197,5 +6214,35 @@ service Greeter {
         assert!(saw_406_with_key, "406 traffic event must preserve matched_api_key");
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn render_response_headers_async_expands_vars_and_renders_dynamic_keys() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-${vars.global.hdr_name}".to_owned(),
+            "Bearer ${vars.global.token}".to_owned(),
+        );
+        let ctx = json!({
+            "vars": {
+                "global": {
+                    "hdr_name": "Trace",
+                    "prefix": "tok",
+                    "token": "${vars.global.prefix}-123"
+                }
+            }
+        });
+        let rendered = render_response_headers_async(
+            headers,
+            ctx,
+            None,
+            Arc::new(DesktopLocalPolicy::default()),
+            0,
+        )
+        .await;
+        assert_eq!(
+            rendered.get("X-Trace").map(String::as_str),
+            Some("Bearer tok-123")
+        );
     }
 }

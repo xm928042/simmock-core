@@ -12,6 +12,7 @@ pub mod http;
 pub mod locale;
 pub mod outbound;
 pub mod sandbox;
+pub mod vars_expand;
 
 pub use ast::{evaluate_json_ast, evaluate_string_with_budget, evaluate_text_with_budget};
 pub use body_parser::{
@@ -52,6 +53,10 @@ pub use outbound::{
 pub use sandbox::{
     jinja_to_json, json_to_jinja, DeferredFakerErrorObject, FakerCallFactory, FakerObject,
     ReadOnlyMap, ReadOnlySeq, SandboxEvaluator,
+};
+pub use vars_expand::{
+    contains_unescaped_placeholder, expand_context_vars, VarExpandOptions,
+    DEFAULT_MAX_VAR_EXPAND_DEPTH,
 };
 
 /// Returns the crate identifier for diagnostic smoke checks.

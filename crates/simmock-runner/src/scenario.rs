@@ -18,6 +18,7 @@ use simmock_protocol::{
 };
 use simmock_template::{
     BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine,
+    VarExpandOptions,
 };
 use tokio::sync::watch;
 
@@ -871,7 +872,9 @@ impl ScenarioExecutor {
             let ctx_owned = ctx.clone();
             return tokio::task::spawn_blocking(move || {
                 let mut engine = engine;
-                engine.render_text(&raw_owned, &ctx_owned)
+                let expanded_ctx =
+                    engine.expand_context_vars(&ctx_owned, VarExpandOptions::default())?;
+                engine.render_text(&raw_owned, &expanded_ctx)
             })
             .await
             .map_err(|err| {
@@ -886,7 +889,8 @@ impl ScenarioExecutor {
             })?;
         }
         let mut engine = TemplateEngine::new().with_locale(self.faker_locale());
-        engine.render_text(raw, ctx)
+        let expanded_ctx = engine.expand_context_vars(ctx, VarExpandOptions::default())?;
+        engine.render_text(raw, &expanded_ctx)
     }
 
     async fn render_json_ctx(&self, template: &Value, ctx: &Value) -> Result<Value, BilingualError> {
@@ -896,7 +900,9 @@ impl ScenarioExecutor {
             let ctx_owned = ctx.clone();
             return tokio::task::spawn_blocking(move || {
                 let mut engine = engine;
-                engine.render_json(&tmpl_owned, &ctx_owned)
+                let expanded_ctx =
+                    engine.expand_context_vars(&ctx_owned, VarExpandOptions::default())?;
+                engine.render_json(&tmpl_owned, &expanded_ctx)
             })
             .await
             .map_err(|err| {
@@ -911,7 +917,8 @@ impl ScenarioExecutor {
             })?;
         }
         let mut engine = TemplateEngine::new().with_locale(self.faker_locale());
-        engine.render_json(template, ctx)
+        let expanded_ctx = engine.expand_context_vars(ctx, VarExpandOptions::default())?;
+        engine.render_json(template, &expanded_ctx)
     }
 
     async fn render_body_template(
@@ -1138,6 +1145,27 @@ impl ScenarioExecutor {
         combined_specs.extend(step.assertions.iter().cloned());
 
         let mut engine = TemplateEngine::new().with_locale(self.faker_locale());
+        let assert_ctx = match engine.expand_context_vars(&assert_ctx, VarExpandOptions::default())
+        {
+            Ok(expanded) => expanded,
+            Err(err) => {
+                return StepExecutionOutcome {
+                    step_id: step.id.clone(),
+                    phase,
+                    kind: step.kind,
+                    target,
+                    passed: false,
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    status_code: view.status_code,
+                    grpc_status: view.grpc_status,
+                    bytes_sent,
+                    bytes_received,
+                    assertions: Vec::new(),
+                    extracted_vars: safe_extracted,
+                    error: Some(tracker.scrub_error(err)),
+                };
+            }
+        };
         let mut assertions = match evaluate_assertions(&combined_specs, &view, &mut engine, &assert_ctx)
         {
             Ok(outcomes) => outcomes,
@@ -1212,8 +1240,12 @@ impl ScenarioExecutor {
     async fn render_headers(&self, ctx: &Value) -> Result<BTreeMap<String, String>, BilingualError> {
         let mut headers = BTreeMap::new();
         for (k, v) in &self.config.project.project.global_headers {
+            let rendered_key = self.render_text_ctx(k, ctx).await?;
+            if rendered_key.trim().is_empty() {
+                continue;
+            }
             let rendered_val = self.render_text_ctx(v, ctx).await?;
-            headers.insert(k.clone(), rendered_val);
+            headers.insert(rendered_key, rendered_val);
         }
         Ok(headers)
     }
@@ -1579,6 +1611,27 @@ impl ScenarioExecutor {
         let safe_extracted = tracker.filter_extracted(merged_extracted);
         let assert_ctx = build_template_context(vars, extra_namespaces);
         let mut engine = TemplateEngine::new().with_locale(self.faker_locale());
+        let assert_ctx = match engine.expand_context_vars(&assert_ctx, VarExpandOptions::default())
+        {
+            Ok(expanded) => expanded,
+            Err(err) => {
+                return StepExecutionOutcome {
+                    step_id: step.id.clone(),
+                    phase,
+                    kind: step.kind,
+                    target: op_key,
+                    passed: false,
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    status_code: None,
+                    grpc_status: None,
+                    bytes_sent: 0,
+                    bytes_received,
+                    assertions: Vec::new(),
+                    extracted_vars: safe_extracted,
+                    error: Some(tracker.scrub_error(err)),
+                };
+            }
+        };
         let mut assertions =
             match evaluate_assertions(&step.assertions, &view, &mut engine, &assert_ctx) {
                 Ok(outcomes) => outcomes,
@@ -1680,6 +1733,27 @@ impl ScenarioExecutor {
             };
             let assert_ctx = build_template_context(vars, extra_namespaces);
             let mut engine = TemplateEngine::new().with_locale(self.faker_locale());
+            let assert_ctx =
+                match engine.expand_context_vars(&assert_ctx, VarExpandOptions::default()) {
+                    Ok(expanded) => expanded,
+                    Err(err) => {
+                        return StepExecutionOutcome {
+                            step_id: step.id.clone(),
+                            phase,
+                            kind: step.kind,
+                            target: var_name,
+                            passed: false,
+                            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            status_code: None,
+                            grpc_status: None,
+                            bytes_sent: 0,
+                            bytes_received: 0,
+                            assertions: Vec::new(),
+                            extracted_vars: safe_extracted,
+                            error: Some(tracker.scrub_error(err)),
+                        };
+                    }
+                };
             match evaluate_assertions(&step.assertions, &view, &mut engine, &assert_ctx) {
                 Ok(mut evaluated) => {
                     tracker.scrub_assertions(&mut evaluated);

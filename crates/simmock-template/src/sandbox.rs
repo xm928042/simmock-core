@@ -1230,17 +1230,16 @@ impl SandboxEvaluator {
         let compiled = self
             .env
             .compile_expression_owned(expr.to_owned())
-            .map_err(|e| extract_bilingual_error(&e))?;
-        let val = compiled.eval(ctx).map_err(|e| extract_bilingual_error(&e))?;
+            .map_err(|e| attach_expr_context(extract_bilingual_error(&e), expr, ctx))?;
+        let val = compiled
+            .eval(ctx)
+            .map_err(|e| attach_expr_context(extract_bilingual_error(&e), expr, ctx))?;
 
         if let Some(deferred) = val.downcast_object_ref::<DeferredFakerErrorObject>() {
             return Err(deferred.error().clone());
         }
         if val.is_undefined() {
-            return Err(BilingualError::template_undefined_variable(
-                format!("未定义的模板变量或表达式：`{expr}`"),
-                format!("Undefined template variable or expression: `{expr}`"),
-            ));
+            return Err(undefined_expr_error(expr, ctx));
         }
         if val.kind() == ValueKind::Invalid {
             let rendered = val.to_string();
@@ -1426,6 +1425,75 @@ impl SandboxEvaluator {
         let jinja_ctx = context_to_jinja(ctx);
         self.eval_string_template_with_jinja_ctx(template, &jinja_ctx)
     }
+}
+
+fn expr_references_request(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed == "request" {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let needle = b"request";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let left_ok = i == 0 || {
+                let ch = bytes[i - 1];
+                !(ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'.')
+            };
+            let right_ok = if i + needle.len() == bytes.len() {
+                true
+            } else {
+                let ch = bytes[i + needle.len()];
+                ch == b'.' || ch == b'[' || !(ch.is_ascii_alphanumeric() || ch == b'_')
+            };
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn undefined_expr_error(expr: &str, ctx: &Value) -> BilingualError {
+    let missing_request = expr_references_request(expr)
+        && ctx.get_attr("request").map_or(true, |v| v.is_undefined());
+    if missing_request {
+        BilingualError::template_undefined_variable(
+            format!(
+                "未定义的模板变量或表达式：`{expr}`（当前上下文不存在 `request` 对象；`request.*` 仅在 Mock 响应、匹配条件、模板预览及接口前后置步骤中可用）"
+            ),
+            format!(
+                "Undefined template variable or expression: `{expr}` (`request` is not available in this context; `request.*` is only available in Mock responses, match conditions, template previews, and API pre/post steps)"
+            ),
+        )
+    } else {
+        BilingualError::template_undefined_variable(
+            format!(
+                "未定义的模板变量或表达式：`{expr}`（请检查变量名是否存在，或使用 `default(..., '兜底值')` 兜底）"
+            ),
+            format!(
+                "Undefined template variable or expression: `{expr}` (check that the variable exists or wrap it with `default(..., 'fallback')`)"
+            ),
+        )
+    }
+}
+
+fn attach_expr_context(err: BilingualError, expr: &str, ctx: &Value) -> BilingualError {
+    if err.code == "template.undefined_variable" {
+        return undefined_expr_error(expr, ctx);
+    }
+    if (err.code == "template.syntax_error" || err.code == "template.invalid_argument")
+        && !err.zh.contains(expr)
+    {
+        return BilingualError::new(
+            err.code,
+            format!("{}（表达式：`{expr}`）", err.zh),
+            format!("{} (expression: `{expr}`)", err.en),
+        );
+    }
+    err
 }
 
 #[cfg(test)]
@@ -2024,5 +2092,30 @@ mod tests {
             engine.render_text("${vars.global.items}", &ctx).unwrap(),
             "var_named_items"
         );
+    }
+
+    #[test]
+    fn undefined_variable_errors_include_expr_and_request_hint() {
+        let mut engine = crate::TemplateEngine::new();
+        let ctx_without_request = json!({
+            "vars": {
+                "global": {}
+            }
+        });
+        let req_err = engine
+            .render_text("${request.method}", &ctx_without_request)
+            .expect_err("request.method without request context must fail");
+        assert_eq!(req_err.code, "template.undefined_variable");
+        assert!(req_err.zh.contains("`request.method`"), "zh={}", req_err.zh);
+        assert!(req_err.zh.contains("request.*"), "zh={}", req_err.zh);
+        assert!(req_err.en.contains("`request.method`"), "en={}", req_err.en);
+        assert!(req_err.en.contains("request.*"), "en={}", req_err.en);
+
+        let var_err = engine
+            .render_text("${vars.global.missing}", &ctx_without_request)
+            .expect_err("missing global var must fail");
+        assert_eq!(var_err.code, "template.undefined_variable");
+        assert!(var_err.zh.contains("`vars.global.missing`"), "zh={}", var_err.zh);
+        assert!(var_err.en.contains("`vars.global.missing`"), "en={}", var_err.en);
     }
 }

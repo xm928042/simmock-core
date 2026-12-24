@@ -825,3 +825,63 @@ fn guarded_http_client_and_template_engine_integration() {
         .expect("DesktopLocalPolicy should allow TemplateHttpFn to local mock port");
     assert_eq!(local_status, json!(201));
 }
+
+#[test]
+fn vars_expand_golden_suite_executes_every_case() {
+    let (raw, cases) = load_fixture_array("vars_expand.json");
+    assert_no_version_markers("vars_expand.json", &raw);
+    assert!(!cases.is_empty(), "vars_expand.json must not be empty");
+
+    let uuid_re = compile_golden_regex(
+        "vars_expand_uuid",
+        r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    );
+
+    for case in &cases {
+        let case_id = case["id"].as_str().expect("case id");
+        let ctx = &case["context"];
+        let strict = case["strict"].as_bool().unwrap_or(false);
+        let mut engine = TemplateEngine::new().with_seed(42);
+        let res = engine.expand_context_vars(
+            ctx,
+            simmock_template::VarExpandOptions {
+                max_depth: simmock_template::DEFAULT_MAX_VAR_EXPAND_DEPTH,
+                strict,
+            },
+        );
+
+        if let Some(expected_err) = case.get("expected_error").and_then(Value::as_str) {
+            let err = res.expect_err(&format!("{case_id}: expected error `{expected_err}`"));
+            assert_eq!(err.code, expected_err, "{case_id}: error code mismatch");
+            assert_bilingual_non_empty(case_id, &err);
+            continue;
+        }
+
+        let actual = res.unwrap_or_else(|err| panic!("{case_id}: unexpected error {err}"));
+        let expected = &case["expected"];
+        if let Some(exact) = expected.get("exact") {
+            assert_eq!(&actual, exact, "{case_id}: exact expanded context mismatch");
+        }
+        if let Some(eq_paths) = expected.get("equal_paths").and_then(Value::as_array) {
+            let mut vals: Vec<&Value> = Vec::new();
+            for path in eq_paths {
+                let mut cur = &actual;
+                for seg in path.as_array().expect("path array") {
+                    cur = &cur[seg.as_str().expect("segment string")];
+                }
+                vals.push(cur);
+            }
+            for pair in vals.windows(2) {
+                assert_eq!(pair[0], pair[1], "{case_id}: mirrored paths must be equal");
+            }
+        }
+        if let Some(uuid_path) = expected.get("uuid_path").and_then(Value::as_array) {
+            let mut cur = &actual;
+            for seg in uuid_path {
+                cur = &cur[seg.as_str().expect("segment string")];
+            }
+            let s = cur.as_str().expect("uuid must be string");
+            assert!(uuid_re.is_match(s), "{case_id}: invalid UUID `{s}`");
+        }
+    }
+}

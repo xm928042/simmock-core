@@ -1,0 +1,98 @@
+[
+  {
+    "id": "vars_expand_faker_and_mirror",
+    "category": "vars_expand",
+    "description": "Expands faker expression in global var and mirrors value to flat vars slot without regenerating UUID",
+    "context": {
+      "vars": {
+        "req_id": "${faker.uuid()}",
+        "global": {
+          "req_id": "${faker.uuid()}",
+          "copied": "${vars.global.req_id}"
+        }
+      }
+    },
+    "strict": false,
+    "expected": {
+      "equal_paths": [
+        ["vars", "req_id"],
+        ["vars", "global", "req_id"],
+        ["vars", "global", "copied"]
+      ],
+      "uuid_path": ["vars", "global", "req_id"]
+    }
+  },
+  {
+    "id": "vars_expand_depth_limit",
+    "category": "vars_expand",
+    "description": "Expands chained variable references up to 3 hops and stops cleanly at depth 4",
+    "context": {
+      "vars": {
+        "global": {
+          "d0": "root",
+          "d1": "${vars.global.d0}-1",
+          "d2": "${vars.global.d1}-2",
+          "d3": "${vars.global.d2}-3",
+          "d4": "${vars.global.d3}-4"
+        }
+      }
+    },
+    "strict": false,
+    "expected": {
+      "exact": {
+        "vars": {
+          "global": {
+            "d0": "root",
+            "d1": "root-1",
+            "d2": "root-1-2",
+            "d3": "root-1-2-3",
+            "d4": "${vars.global.d3}-4"
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "vars_expand_cycle_detected",
+    "category": "vars_expand",
+    "description": "Detects mutual cycle between global variables and returns template.var_cycle_detected",
+    "context": {
+      "vars": {
+        "global": {
+          "a": "${vars.global.b}",
+          "b": "${vars.global.a}"
+        }
+      }
+    },
+    "strict": false,
+    "expected_error": "template.var_cycle_detected"
+  },
+  {
+    "id": "vars_expand_non_strict_undefined",
+    "category": "vars_expand",
+    "description": "Leaves unrelated variables referencing runtime-only fields untouched when strict is false",
+    "context": {
+      "vars": {
+        "global": {
+          "escaped": "$${vars.global.base}",
+          "base": "ok",
+          "derived": "${vars.global.base}-done",
+          "runtime_only": "${request.headers.x_trace}"
+        }
+      }
+    },
+    "strict": false,
+    "expected": {
+      "exact": {
+        "vars": {
+          "global": {
+            "escaped": "$${vars.global.base}",
+            "base": "ok",
+            "derived": "ok-done",
+            "runtime_only": "${request.headers.x_trace}"
+          }
+        }
+      }
+    }
+  }
+]

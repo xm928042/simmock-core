@@ -9,6 +9,7 @@ use crate::error::BilingualError;
 use crate::functions::TemplateRuntimeState;
 use crate::http::GuardedHttpClient;
 use crate::sandbox::SandboxEvaluator;
+use crate::vars_expand::{expand_context_vars, VarExpandOptions};
 
 /// Stateful SimMock template engine executing sandboxed `${...}` expressions and JSON AST directives.
 #[derive(Debug)]
@@ -143,6 +144,20 @@ impl TemplateEngine {
         context: &serde_json::Value,
     ) -> Result<String, BilingualError> {
         evaluate_text_with_budget(&self.evaluator, template, context, self.budget)
+    }
+
+    /// Expands `${...}` expressions inside `context["vars"]` with cycle detection and bounded depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] on reference cycles (`"template.var_cycle_detected"`) or strict
+    /// evaluation errors.
+    pub fn expand_context_vars(
+        &mut self,
+        context: &serde_json::Value,
+        options: VarExpandOptions,
+    ) -> Result<serde_json::Value, BilingualError> {
+        expand_context_vars(self, context, options)
     }
 }
 
