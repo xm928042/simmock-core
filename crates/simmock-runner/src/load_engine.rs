@@ -1600,6 +1600,7 @@ impl LoadWorker for LocalLoadWorker {
         .with_proto_sources(self.config.proto_sources.clone())
         .with_max_bank_connections(clamped_conns)
         .with_default_timeout_ms(self.config.request_timeout_ms)
+        .with_allow_persistent_writeback(false)
         .with_cancel_rx(cancel_rx.clone());
         if !slice.target_env_slug.trim().is_empty() {
             exec_cfg = exec_cfg.with_env_slug(slice.target_env_slug.clone());
@@ -2986,7 +2987,8 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
     .with_local_mock_port(config.local_mock_port)
     .with_proto_sources(config.proto_sources.clone())
     .with_max_bank_connections(clamped_bank_conns)
-    .with_default_timeout_ms(config.request_timeout_ms);
+    .with_default_timeout_ms(config.request_timeout_ms)
+    .with_allow_persistent_writeback(false);
     if !plan.target_env_slug.trim().is_empty() {
         exec_cfg = exec_cfg.with_env_slug(plan.target_env_slug.clone());
     }
@@ -3803,6 +3805,13 @@ fn collect_secret_values(
     for key in secret_keys {
         if let Some(val) = vars.get(key) {
             collect_strings_recursive(val, &mut vals);
+        }
+        for top_val in vars.values() {
+            if let Value::Object(set_map) = top_val {
+                if let Some(nested_val) = set_map.get(key) {
+                    collect_strings_recursive(nested_val, &mut vals);
+                }
+            }
         }
     }
     vals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -5842,5 +5851,32 @@ mod tests {
         )
         .expect_err("var cycle must return error");
         assert_eq!(err.code, "template.var_cycle_detected");
+    }
+
+    #[test]
+    fn non_global_bank_set_secret_is_scrubbed_from_load_errors() {
+        let secret = "uat-bank-set-secret-123456";
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "uat_auth".to_owned(),
+            serde_json::json!({
+                "api_secret": secret,
+                "public_label": "ok"
+            }),
+        );
+        let secret_keys = HashSet::from(["api_secret".to_owned()]);
+        let collected = collect_secret_values(&vars, &secret_keys);
+        assert_eq!(collected, vec![secret.to_owned()]);
+
+        let raw_err = BilingualError::new(
+            "runner.protocol_error",
+            format!("请求携带敏感值 {secret} 失败"),
+            format!("request failed with {secret}"),
+        );
+        let scrubbed = scrub_error_with_secrets(raw_err, &collected);
+        assert!(!scrubbed.zh.contains(secret));
+        assert!(!scrubbed.en.contains(secret));
+        assert!(scrubbed.zh.contains("[REDACTED]"));
+        assert!(scrubbed.en.contains("[REDACTED]"));
     }
 }

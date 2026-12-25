@@ -2066,6 +2066,53 @@ async fn multi_project_gateway_hot_swaps_and_routes_http_and_grpc_metadata() {
         vec![json!({"greeting": "alpha-hi:alice"})]
     );
 
+    // Prefixed gRPC routing via `/mock/{project_code}/{base_path}/{pkg}.{Service}/{Method}`.
+    let method_desc = registry
+        .resolve_method("hot.Greeter", Some("Hello"))
+        .expect("resolve Greeter.Hello");
+    let proto_req = registry
+        .encode_json_to_protobuf(&method_desc.input(), &json!({"who": "prefixed"}))
+        .expect("encode protobuf");
+    let mut prefixed_grpc_req = RunnerHttpRequest::new(
+        "POST",
+        format!("{base}/mock/alpha/api/hot.Greeter/Hello"),
+    );
+    prefixed_grpc_req
+        .headers
+        .insert("content-type".to_owned(), "application/grpc".to_owned());
+    prefixed_grpc_req
+        .headers
+        .insert("te".to_owned(), "trailers".to_owned());
+    prefixed_grpc_req.body = Some(simmock_runner::encode_grpc_frame(&proto_req));
+    let prefixed_grpc_resp = http_client
+        .execute(prefixed_grpc_req)
+        .await
+        .expect("prefixed gRPC alpha");
+    assert_eq!(prefixed_grpc_resp.status, 200);
+    let resp_frames = simmock_runner::decode_grpc_frames(&prefixed_grpc_resp.body)
+        .expect("decode grpc response frames");
+    assert_eq!(resp_frames.len(), 1);
+    let decoded_reply = registry
+        .decode_protobuf_to_json(&method_desc.output(), &resp_frames[0])
+        .expect("decode protobuf reply");
+    assert_eq!(decoded_reply, json!({"greeting": "alpha-hi:prefixed"}));
+
+    // `application/grpc-web` must NOT be classified as native gRPC (routes as HTTP).
+    let mut grpc_web_req =
+        RunnerHttpRequest::new("GET", format!("{base}/mock/alpha/api/ping"));
+    grpc_web_req
+        .headers
+        .insert("content-type".to_owned(), "application/grpc-web".to_owned());
+    let grpc_web_resp = http_client
+        .execute(grpc_web_req)
+        .await
+        .expect("grpc-web routed as HTTP");
+    assert_eq!(grpc_web_resp.status, 200);
+    assert_eq!(
+        grpc_web_resp.json(),
+        Some(json!({"project": "alpha", "rev": "first", "env": "env-alpha"}))
+    );
+
     let grpc_resp_b = grpc_client
         .invoke(
             &registry,

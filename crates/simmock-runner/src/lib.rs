@@ -30,8 +30,8 @@ pub use bank_guard::{
     SqlStatementKind,
 };
 pub use bank_manager::{
-    BankConnectorConfig, BankConnectorManager, BankHttpExecutionResult, BankOperationResult,
-    CapturedVarMutation, DataSourceHealthReport,
+    apply_mutations_to_sets, BankConnectorConfig, BankConnectorManager, BankHttpExecutionResult,
+    BankOperationResult, CapturedVarMutation, DataSourceHealthReport,
 };
 pub use dataset::{CsvDataset, DatasetPartition, MAX_CSV_DATASET_BYTES};
 pub use graphql::{

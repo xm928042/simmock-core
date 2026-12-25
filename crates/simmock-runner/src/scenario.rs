@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use crate::assertion::{
     evaluate_assertions, evaluate_extract_rules, AssertionOutcome, StepResponseView,
 };
-use crate::bank_manager::{BankConnectorConfig, BankConnectorManager};
+use crate::bank_manager::{BankConnectorConfig, BankConnectorManager, CapturedVarMutation};
 use crate::error;
 use crate::graphql::{GraphQlClient, GraphQlClientRequest};
 use crate::grpc::{DynamicProtoRegistry, GrpcClient, GrpcClientRequest};
@@ -215,6 +215,9 @@ pub struct StepExecutionOutcome {
     /// Non-secret variables extracted or assigned during this step.
     #[serde(default)]
     pub extracted_vars: BTreeMap<String, Value>,
+    /// Persistent variable mutations collected when `allow_persistent_writeback` is enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_mutations: Vec<CapturedVarMutation>,
     /// Scrubbed bilingual error if step execution failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<BilingualError>,
@@ -254,6 +257,10 @@ pub struct ScenarioExecutionReport {
     /// Deduplicated sorted `BankOp` keys present in `main_steps` and referenced API pre/post steps.
     #[serde(default)]
     pub main_bank_ops: Vec<String>,
+    /// Non-secret persistent mutations collected when `ScenarioRunConfig::allow_persistent_writeback`
+    /// is enabled in a single-run non-load context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persistent_mutations: Vec<CapturedVarMutation>,
 }
 
 #[derive(Debug, Default)]
@@ -274,8 +281,8 @@ impl SecretTracker {
             tracker.keys.extend(extra.iter().cloned());
         }
 
-        if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
-            for bank_var in &global_set.variables {
+        for set in &project.bank.sets {
+            for bank_var in &set.variables {
                 if bank_var.is_secret {
                     let symbol = bank_variable_symbol(bank_var);
                     tracker.keys.insert(symbol.to_owned());
@@ -411,15 +418,42 @@ impl SecretTracker {
         safe
     }
 
+    fn strip_secret_value(&self, val: &Value) -> Option<Value> {
+        match val {
+            Value::Object(map) => {
+                let mut clean = Map::new();
+                for (k, v) in map {
+                    if self.keys.contains(k) || self.values.iter().any(|s| k.contains(s)) {
+                        continue;
+                    }
+                    if let Some(filtered) = self.strip_secret_value(v) {
+                        clean.insert(k.clone(), filtered);
+                    }
+                }
+                Some(Value::Object(clean))
+            }
+            other => (!self.value_contains_secret(other)).then(|| other.clone()),
+        }
+    }
+
     fn strip_final_vars(&self, vars: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
         let mut safe = BTreeMap::new();
         for (k, v) in vars {
-            if self.keys.contains(k) || self.value_contains_secret(v) {
+            if self.keys.contains(k) || self.values.iter().any(|s| k.contains(s)) {
                 continue;
             }
-            safe.insert(k.clone(), v.clone());
+            if let Some(filtered) = self.strip_secret_value(v) {
+                safe.insert(k.clone(), filtered);
+            }
         }
         safe
+    }
+
+    fn filter_mutations(&self, mutations: Vec<CapturedVarMutation>) -> Vec<CapturedVarMutation> {
+        mutations
+            .into_iter()
+            .filter(|m| !self.keys.contains(&m.key) && !self.value_contains_secret(&m.value))
+            .collect()
     }
 }
 
@@ -886,6 +920,12 @@ impl ScenarioExecutor {
 
         let passed = all_steps_passed && failed_assertions == 0 && top_error.is_none();
         let final_vars = tracker.strip_final_vars(&vars);
+        let persistent_mutations = setup_results
+            .iter()
+            .chain(main_results.iter())
+            .chain(teardown_results.iter())
+            .flat_map(|s| s.captured_mutations.iter().cloned())
+            .collect();
 
         Ok(ScenarioExecutionReport {
             scenario_id: scenario.id,
@@ -900,6 +940,7 @@ impl ScenarioExecutor {
             failed_assertions,
             error: top_error,
             main_bank_ops,
+            persistent_mutations,
         })
     }
 
@@ -1210,7 +1251,10 @@ impl ScenarioExecutor {
         };
 
         // 4. Evaluate variable extractions (honoring `target_set_slug`; `None` stays scenario-local).
+        let effective_writeback = self.config.allow_persistent_writeback
+            && self.config.caller != OutboundCaller::LoadWorker;
         let mut raw_extracted = BTreeMap::new();
+        let mut step_mutations = Vec::new();
         for rule in &step.extract {
             let ext = match evaluate_extract_rules(std::slice::from_ref(rule), &view) {
                 Ok(ext) => ext,
@@ -1228,16 +1272,32 @@ impl ScenarioExecutor {
                         bytes_received,
                         assertions: Vec::new(),
                         extracted_vars: BTreeMap::new(),
+                        captured_mutations: Vec::new(),
                         error: Some(tracker.scrub_error(err)),
                     };
                 }
             };
             for (k, v) in ext {
                 apply_var_mutation(vars, rule.target_set_slug.as_deref(), &k, v.clone());
-                raw_extracted.insert(k, v);
+                raw_extracted.insert(k.clone(), v.clone());
+                if effective_writeback {
+                    if let Some(slug) = rule
+                        .target_set_slug
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        step_mutations.push(CapturedVarMutation {
+                            target_set_slug: slug.to_owned(),
+                            key: k,
+                            value: v,
+                        });
+                    }
+                }
             }
         }
         let safe_extracted = tracker.filter_extracted(raw_extracted);
+        let safe_mutations = tracker.filter_mutations(step_mutations);
 
         // 5. Evaluate declarative assertions (api.assertions + step.assertions)
         let assert_ctx = build_template_context(vars, extra_namespaces);
@@ -1263,6 +1323,7 @@ impl ScenarioExecutor {
                     bytes_received,
                     assertions: Vec::new(),
                     extracted_vars: safe_extracted,
+                    captured_mutations: safe_mutations,
                     error: Some(tracker.scrub_error(err)),
                 };
             }
@@ -1284,6 +1345,7 @@ impl ScenarioExecutor {
                     bytes_received,
                     assertions: Vec::new(),
                     extracted_vars: safe_extracted,
+                    captured_mutations: safe_mutations,
                     error: Some(tracker.scrub_error(err)),
                 };
             }
@@ -1292,6 +1354,7 @@ impl ScenarioExecutor {
 
         let mut passed = assertions.iter().all(|a| a.passed);
         let mut step_error = None;
+        let mut all_mutations = safe_mutations;
 
         // 6. Run api.post_steps
         if !api.post_steps.is_empty() {
@@ -1306,6 +1369,9 @@ impl ScenarioExecutor {
                     depth + 1,
                 )
                 .await;
+            for po in &post_outcomes {
+                all_mutations.extend(po.captured_mutations.iter().cloned());
+            }
             if let Some(failed_post) = post_outcomes.into_iter().find(|o| !o.passed) {
                 passed = false;
                 step_error = Some(tracker.scrub_error(failed_post.error.unwrap_or_else(|| {
@@ -1334,6 +1400,7 @@ impl ScenarioExecutor {
             bytes_received,
             assertions,
             extracted_vars: safe_extracted,
+            captured_mutations: all_mutations,
             error: step_error,
         }
     }
@@ -1665,6 +1732,13 @@ impl ScenarioExecutor {
             Some(found)
         };
 
+        let effective_writeback = self.config.allow_persistent_writeback
+            && self.config.caller != OutboundCaller::LoadWorker;
+        let mut working_sets = if effective_writeback {
+            Some(self.config.project.bank.sets.clone())
+        } else {
+            None
+        };
         let ctx = build_template_context(vars, extra_namespaces);
         let runtime_env = extra_namespaces.get("env").and_then(Value::as_object);
         let bank_res = match self
@@ -1677,8 +1751,8 @@ impl ScenarioExecutor {
                     &ctx,
                     &[],
                     runtime_env,
-                    None,
-                    false,
+                    working_sets.as_deref_mut(),
+                    effective_writeback,
                 ),
             )
             .await
@@ -1690,6 +1764,7 @@ impl ScenarioExecutor {
         };
 
         let mut merged_extracted = BTreeMap::new();
+        let mut step_mutations = Vec::new();
         for mutation in bank_res.captured_mutations {
             apply_var_mutation(
                 vars,
@@ -1697,7 +1772,10 @@ impl ScenarioExecutor {
                 &mutation.key,
                 mutation.value.clone(),
             );
-            merged_extracted.insert(mutation.key, mutation.value);
+            merged_extracted.insert(mutation.key.clone(), mutation.value.clone());
+            if bank_res.persistent_writeback_applied {
+                step_mutations.push(mutation);
+            }
         }
 
         let body_text = bank_res.result_json.to_string();
@@ -1720,11 +1798,26 @@ impl ScenarioExecutor {
                 Ok(extra) => {
                     for (k, v) in extra {
                         apply_var_mutation(vars, rule.target_set_slug.as_deref(), &k, v.clone());
-                        merged_extracted.insert(k, v);
+                        merged_extracted.insert(k.clone(), v.clone());
+                        if effective_writeback {
+                            if let Some(slug) = rule
+                                .target_set_slug
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                step_mutations.push(CapturedVarMutation {
+                                    target_set_slug: slug.to_owned(),
+                                    key: k,
+                                    value: v,
+                                });
+                            }
+                        }
                     }
                 }
                 Err(err) => {
                     let safe_extracted = tracker.filter_extracted(merged_extracted);
+                    let safe_mutations = tracker.filter_mutations(step_mutations);
                     return StepExecutionOutcome {
                         step_id: step.id.clone(),
                         phase,
@@ -1738,6 +1831,7 @@ impl ScenarioExecutor {
                         bytes_received,
                         assertions: Vec::new(),
                         extracted_vars: safe_extracted,
+                        captured_mutations: safe_mutations,
                         error: Some(tracker.scrub_error(err)),
                     };
                 }
@@ -1745,6 +1839,7 @@ impl ScenarioExecutor {
         }
 
         let safe_extracted = tracker.filter_extracted(merged_extracted);
+        let safe_mutations = tracker.filter_mutations(step_mutations);
         let assert_ctx = build_template_context(vars, extra_namespaces);
         let mut engine = TemplateEngine::new().with_locale(self.faker_locale());
         let assert_ctx = match engine.expand_context_vars(&assert_ctx, VarExpandOptions::default())
@@ -1758,12 +1853,13 @@ impl ScenarioExecutor {
                     target: op_key,
                     passed: false,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    status_code: None,
+                    status_code: view.status_code,
                     grpc_status: None,
                     bytes_sent: 0,
                     bytes_received,
                     assertions: Vec::new(),
                     extracted_vars: safe_extracted,
+                    captured_mutations: safe_mutations,
                     error: Some(tracker.scrub_error(err)),
                 };
             }
@@ -1779,12 +1875,13 @@ impl ScenarioExecutor {
                         target: op_key,
                         passed: false,
                         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                        status_code: None,
+                        status_code: view.status_code,
                         grpc_status: None,
                         bytes_sent: 0,
                         bytes_received,
                         assertions: Vec::new(),
                         extracted_vars: safe_extracted,
+                        captured_mutations: safe_mutations,
                         error: Some(tracker.scrub_error(err)),
                     };
                 }
@@ -1799,12 +1896,13 @@ impl ScenarioExecutor {
             target: op_key,
             passed,
             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-            status_code: None,
+            status_code: view.status_code,
             grpc_status: None,
             bytes_sent: 0,
             bytes_received,
             assertions,
             extracted_vars: safe_extracted,
+            captured_mutations: safe_mutations,
             error: None,
         }
     }
@@ -1860,6 +1958,26 @@ impl ScenarioExecutor {
         let mut single_extracted = BTreeMap::new();
         single_extracted.insert(var_name.clone(), rendered.clone());
         let safe_extracted = tracker.filter_extracted(single_extracted);
+        let effective_writeback = self.config.allow_persistent_writeback
+            && self.config.caller != OutboundCaller::LoadWorker;
+        let safe_mutations = if effective_writeback {
+            if let Some(slug) = step
+                .target_set_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tracker.filter_mutations(vec![CapturedVarMutation {
+                    target_set_slug: slug.to_owned(),
+                    key: var_name.clone(),
+                    value: rendered.clone(),
+                }])
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
         let mut assertions = Vec::new();
         if !step.assertions.is_empty() {
@@ -1891,6 +2009,7 @@ impl ScenarioExecutor {
                             bytes_received: 0,
                             assertions: Vec::new(),
                             extracted_vars: safe_extracted,
+                            captured_mutations: safe_mutations,
                             error: Some(tracker.scrub_error(err)),
                         };
                     }
@@ -1914,6 +2033,7 @@ impl ScenarioExecutor {
                         bytes_received: 0,
                         assertions: Vec::new(),
                         extracted_vars: safe_extracted,
+                        captured_mutations: safe_mutations,
                         error: Some(tracker.scrub_error(err)),
                     };
                 }
@@ -1934,6 +2054,7 @@ impl ScenarioExecutor {
             bytes_received: 0,
             assertions,
             extracted_vars: safe_extracted,
+            captured_mutations: safe_mutations,
             error: None,
         }
     }
@@ -1968,6 +2089,7 @@ impl ScenarioExecutor {
             bytes_received: 0,
             assertions: Vec::new(),
             extracted_vars: BTreeMap::new(),
+            captured_mutations: Vec::new(),
             error: None,
         }
     }
@@ -2214,8 +2336,8 @@ fn apply_var_mutation(
         if let Value::Object(map) = entry {
             map.insert(key.to_owned(), value.clone());
         }
-        // Mirror `"global"` into the flat runtime slot for compatibility with existing Golden Tests.
-        if slug == "global" {
+        // Mirror `"global"` into the flat runtime slot only when it does not shadow a set object.
+        if slug == "global" && !vars.get(key).is_some_and(Value::is_object) {
             vars.insert(key.to_owned(), value);
         }
     } else {
@@ -2606,6 +2728,7 @@ fn failed_step_outcome(
         bytes_received: 0,
         assertions: Vec::new(),
         extracted_vars: BTreeMap::new(),
+        captured_mutations: Vec::new(),
         error: Some(err),
     }
 }
@@ -2634,6 +2757,7 @@ fn aborted_step_outcome(
         bytes_received: 0,
         assertions: Vec::new(),
         extracted_vars: BTreeMap::new(),
+        captured_mutations: Vec::new(),
         error: Some(error::load_aborted(
             "步骤执行前已被取消",
             "step cancelled before execution",
@@ -3509,6 +3633,7 @@ service Commerce {
                 bytes_received: 0,
                 assertions: Vec::new(),
                 extracted_vars: BTreeMap::new(),
+                captured_mutations: Vec::new(),
                 error: None,
             }],
             main_results: vec![StepExecutionOutcome {
@@ -3532,6 +3657,7 @@ service Commerce {
                     message_en: "Assertion failed: <500> & \"err\" 'x'".to_owned(),
                 }],
                 extracted_vars: BTreeMap::new(),
+                captured_mutations: Vec::new(),
                 error: None,
             }],
             teardown_results: Vec::new(),
@@ -3539,6 +3665,7 @@ service Commerce {
             failed_assertions: 1,
             error: None,
             main_bank_ops: Vec::new(),
+            persistent_mutations: Vec::new(),
         };
 
         let xml = scenario_report_to_junit_xml(&report);
@@ -3576,6 +3703,7 @@ service Commerce {
                 bytes_received: 0,
                 assertions: Vec::new(),
                 extracted_vars: BTreeMap::new(),
+                captured_mutations: Vec::new(),
                 error: None,
             }],
             main_results: Vec::new(),
@@ -3592,6 +3720,7 @@ service Commerce {
                 bytes_received: 0,
                 assertions: Vec::new(),
                 extracted_vars: BTreeMap::new(),
+                captured_mutations: Vec::new(),
                 error: None,
             }],
             final_vars: BTreeMap::new(),
@@ -3601,6 +3730,7 @@ service Commerce {
                 "scenario execution cancelled",
             )),
             main_bank_ops: Vec::new(),
+            persistent_mutations: Vec::new(),
         };
 
         let xml = scenario_report_to_junit_xml(&report);
@@ -4063,5 +4193,243 @@ service Commerce {
         );
         assert!(late_report.error.is_none());
         late_exec.close().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_writeback_status_code_and_global_shadow_guard() {
+        use simmock_protocol::BankHttpConfigSpec;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let port = listener.local_addr().expect("addr").port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"token":"tok-fresh","shadow":"must-not-clobber"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let http_op = BankOperationSpec {
+            key: "issue_token".to_owned(),
+            name: "Issue Token".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "POST".to_owned(),
+                url: format!("http://127.0.0.1:{port}/issue"),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(2_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 3_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: vec![
+                CaptureRuleSpec {
+                    var: "token".to_owned(),
+                    path: "$.body.token".to_owned(),
+                    regex: None,
+                    target_set_slug: Some("uat_auth".to_owned()),
+                },
+                CaptureRuleSpec {
+                    var: "uat_auth".to_owned(),
+                    path: "$.body.shadow".to_owned(),
+                    regex: None,
+                    target_set_slug: Some("global".to_owned()),
+                },
+            ],
+        };
+
+        let bank = BankSpec {
+            datasources: Vec::new(),
+            sets: vec![
+                BankVariableSetSpec {
+                    slug: "global".to_owned(),
+                    name: "Global".to_owned(),
+                    description: String::new(),
+                    is_builtin: true,
+                    variables: Vec::new(),
+                    operations: vec![http_op],
+                },
+                BankVariableSetSpec {
+                    slug: "uat_auth".to_owned(),
+                    name: "UAT Auth".to_owned(),
+                    description: String::new(),
+                    is_builtin: false,
+                    variables: vec![BankVariableSpec {
+                        key: "existing_secret".to_owned(),
+                        name: "existing_secret".to_owned(),
+                        value: None,
+                        is_secret: true,
+                        source: "manual".to_owned(),
+                    }],
+                    operations: Vec::new(),
+                },
+            ],
+        };
+
+        let scenario = ScenarioSpec {
+            id: "scn-writeback".to_owned(),
+            name: "Writeback Test".to_owned(),
+            description: String::new(),
+            variables: BTreeMap::new(),
+            setup_steps: Vec::new(),
+            main_steps: vec![ScenarioStepSpec {
+                operation_key: Some("issue_token".to_owned()),
+                assertions: vec![AssertionSpec {
+                    target: "status".to_owned(),
+                    operator: MatchOperator::EqualTo,
+                    expected: Some(json!(201)),
+                }],
+                ..make_step("call-issue", ScenarioStepKind::BankOp)
+            }],
+            teardown_steps: Vec::new(),
+        };
+
+        let err_scenario = ScenarioSpec {
+            id: "scn-writeback-err".to_owned(),
+            name: "Writeback Assert Error".to_owned(),
+            description: String::new(),
+            variables: BTreeMap::new(),
+            setup_steps: Vec::new(),
+            main_steps: vec![ScenarioStepSpec {
+                operation_key: Some("issue_token".to_owned()),
+                assertions: vec![AssertionSpec {
+                    target: "status".to_owned(),
+                    operator: MatchOperator::Matches,
+                    expected: Some(json!("[invalid-regex")),
+                }],
+                ..make_step("call-issue-err", ScenarioStepKind::BankOp)
+            }],
+            teardown_steps: Vec::new(),
+        };
+
+        let secret_val = "nested-set-super-secret-xyz";
+        let project = base_project(
+            &format!("http://127.0.0.1:{port}"),
+            Vec::new(),
+            bank.clone(),
+            vec![scenario, err_scenario],
+        );
+        let secrets = Arc::new(MemorySecretProvider::new(&[(
+            "bank/uat_auth/existing_secret",
+            secret_val,
+        )]));
+
+        // 1. allow_persistent_writeback == false: no persistent_mutations, status_code preserved,
+        // non-global set object NOT clobbered by global capture named "uat_auth", nested secret stripped.
+        let mut caller_sets_ro = bank.sets.clone();
+        let ro_exec = ScenarioExecutor::build(ScenarioRunConfig::new(
+            project.clone(),
+            Arc::new(DesktopLocalPolicy::default()),
+            secrets.clone(),
+        ))
+        .await
+        .expect("build ro exec");
+        let ro_report = ro_exec
+            .run_scenario("scn-writeback")
+            .await
+            .expect("run ro scenario");
+        assert!(ro_report.passed, "ro report failed: {:?}", ro_report.error);
+        assert_eq!(ro_report.main_results[0].status_code, Some(201));
+        assert!(ro_report.persistent_mutations.is_empty());
+        assert_eq!(
+            ro_report.final_vars["uat_auth"],
+            json!({ "token": "tok-fresh" }),
+            "global mirror must not clobber uat_auth set object, and nested secret must be stripped"
+        );
+        assert_eq!(
+            ro_report.final_vars["global"]["uat_auth"],
+            json!("must-not-clobber")
+        );
+        assert!(
+            !serde_json::to_string(&ro_report)
+                .expect("serialize")
+                .contains(secret_val)
+        );
+        assert!(!crate::bank_manager::apply_mutations_to_sets(
+            &mut caller_sets_ro,
+            &ro_report.persistent_mutations
+        ));
+        assert_eq!(caller_sets_ro, bank.sets);
+
+        // Assertion evaluation error also preserves HttpCall status_code.
+        let err_report = ro_exec
+            .run_scenario("scn-writeback-err")
+            .await
+            .expect("run err scenario");
+        assert!(!err_report.passed);
+        assert_eq!(err_report.main_results[0].status_code, Some(201));
+
+        // 2. allow_persistent_writeback == true (non-load): surfaces persistent_mutations to persist.
+        let mut caller_sets_rw = bank.sets.clone();
+        let rw_exec = ScenarioExecutor::build(
+            ScenarioRunConfig::new(
+                project.clone(),
+                Arc::new(DesktopLocalPolicy::default()),
+                secrets.clone(),
+            )
+            .with_allow_persistent_writeback(true),
+        )
+        .await
+        .expect("build rw exec");
+        let rw_report = rw_exec
+            .run_scenario("scn-writeback")
+            .await
+            .expect("run rw scenario");
+        assert!(rw_report.passed);
+        assert!(!rw_report.persistent_mutations.is_empty());
+        assert!(crate::bank_manager::apply_mutations_to_sets(
+            &mut caller_sets_rw,
+            &rw_report.persistent_mutations
+        ));
+        assert_eq!(
+            caller_sets_rw[1]
+                .variables
+                .iter()
+                .find(|v| v.name == "token")
+                .and_then(|v| v.value.as_deref()),
+            Some("tok-fresh")
+        );
+
+        // 3. LoadWorker caller forces allow_persistent_writeback off even when flag is true.
+        let load_exec = ScenarioExecutor::build(
+            ScenarioRunConfig::new(
+                project,
+                Arc::new(DesktopLocalPolicy::default()),
+                secrets,
+            )
+            .with_caller(OutboundCaller::LoadWorker)
+            .with_allow_persistent_writeback(true),
+        )
+        .await
+        .expect("build load exec");
+        let load_report = load_exec
+            .run_scenario("scn-writeback")
+            .await
+            .expect("run load scenario");
+        assert!(load_report.passed);
+        assert!(load_report.persistent_mutations.is_empty());
+
+        server_task.abort();
     }
 }

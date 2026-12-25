@@ -566,7 +566,7 @@ async fn handle_gateway_request(
 
     let snapshot = Arc::clone(&*mounted.state.snapshot.read().await);
 
-    if method == "POST" && is_grpc_request(&headers) && looks_like_grpc_path(&sub_path) {
+    if method == "POST" && is_grpc_request(&headers) {
         let Some(effective_path) = strip_base_path(&snapshot.normalized_base_path, &sub_path)
             .filter(|p| looks_like_grpc_path(p))
         else {

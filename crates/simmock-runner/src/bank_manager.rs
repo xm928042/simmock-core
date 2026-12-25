@@ -639,9 +639,17 @@ impl BankConnectorManager {
             clamp_bank_timeout_ms(op.timeout_ms, self.config.default_timeout_ms);
 
         let (sql, redis, http, datasource_key) = if op.op_type == BankOperationType::HttpCall {
-            let http_res = self
+            let http_res = match self
                 .execute_http_operation(op, &effective_ctx, effective_timeout)
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let secrets =
+                        collect_http_secrets(self.config.secret_provider.as_ref(), op, &effective_ctx, var_sets.as_deref()).await;
+                    return Err(scrub_error_secrets(err, &secrets));
+                }
+            };
             (None, None, Some(http_res), String::new())
         } else {
             let ds = ds.ok_or_else(|| {
@@ -928,26 +936,22 @@ impl BankConnectorManager {
                         {
                             headers.insert("content-type".to_owned(), "application/json".to_owned());
                         }
-                        if raw_body.contains("${") {
-                            let val = engine.render_json(&parsed, &expanded_ctx)?;
-                            serde_json::to_string(&val).map_err(|err| {
-                                error::protocol_error(
-                                    format!("序列化 HTTP 操作请求体失败：{err}"),
-                                    format!(
-                                        "failed to serialize HTTP operation body: {}",
-                                        error::sanitize_ascii(&err.to_string())
-                                    ),
-                                )
-                            })?
-                        } else {
-                            raw_body.to_owned()
-                        }
-                    } else if raw_body.contains("${") {
+                        let val = engine.render_json(&parsed, &expanded_ctx)?;
+                        serde_json::to_string(&val).map_err(|err| {
+                            error::protocol_error(
+                                format!("序列化 HTTP 操作请求体失败：{err}"),
+                                format!(
+                                    "failed to serialize HTTP operation body: {}",
+                                    error::sanitize_ascii(&err.to_string())
+                                ),
+                            )
+                        })?
+                    } else if raw_body.contains("${") || raw_body.contains("$${") {
                         engine.render_text(raw_body, &expanded_ctx)?
                     } else {
                         raw_body.to_owned()
                     }
-                } else if raw_body.contains("${") {
+                } else if raw_body.contains("${") || raw_body.contains("$${") {
                     engine.render_text(raw_body, &expanded_ctx)?
                 } else {
                     raw_body.to_owned()
@@ -1199,7 +1203,8 @@ fn value_to_bank_string(val: &Value) -> String {
     }
 }
 
-fn apply_mutations_to_sets(
+/// Applies captured variable mutations onto mutable `sets`, skipping any variable marked `is_secret`.
+pub fn apply_mutations_to_sets(
     sets: &mut [BankVariableSetSpec],
     mutations: &[CapturedVarMutation],
 ) -> bool {
@@ -1232,6 +1237,130 @@ fn apply_mutations_to_sets(
         }
     }
     wrote_any
+}
+
+fn looks_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("credential")
+        || lower.contains("auth")
+        || lower.contains("private")
+}
+
+async fn collect_http_secrets(
+    secret_provider: &dyn SecretProvider,
+    op: &BankOperationSpec,
+    effective_ctx: &Value,
+    var_sets: Option<&[BankVariableSetSpec]>,
+) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let mut push_secret = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            secrets.push(trimmed.to_owned());
+        }
+    };
+
+    if let Some(sets) = var_sets {
+        for set in sets {
+            for var in &set.variables {
+                if !var.is_secret {
+                    continue;
+                }
+                if let Some(val) = &var.value {
+                    push_secret(val);
+                }
+                let sym = {
+                    let name = var.name.trim();
+                    if name.is_empty() {
+                        var.key.trim()
+                    } else {
+                        name
+                    }
+                };
+                if let Some(Value::String(val)) = effective_ctx
+                    .get("vars")
+                    .and_then(|v| v.get(&set.slug))
+                    .and_then(|s| s.get(sym))
+                {
+                    push_secret(val);
+                }
+                let refs = [
+                    format!("bank/{}/{}", set.slug, var.key),
+                    format!("bank/{}", var.key),
+                    format!("bank/{sym}"),
+                ];
+                for key_ref in refs {
+                    if let Ok(Some(resolved)) = secret_provider.get_secret(&key_ref).await {
+                        push_secret(&resolved);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(env_obj) = effective_ctx.get("env").and_then(Value::as_object) {
+        for (k, v) in env_obj {
+            if looks_secret_key(k) {
+                if let Some(s) = v.as_str() {
+                    push_secret(s);
+                }
+            }
+        }
+    }
+
+    if let Some(vars_obj) = effective_ctx.get("vars").and_then(Value::as_object) {
+        for (k, v) in vars_obj {
+            if let Some(s) = v.as_str() {
+                if looks_secret_key(k) {
+                    push_secret(s);
+                }
+            } else if let Some(set_map) = v.as_object() {
+                for (inner_k, inner_v) in set_map {
+                    if looks_secret_key(inner_k) {
+                        if let Some(s) = inner_v.as_str() {
+                            push_secret(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(http_cfg) = &op.http_config {
+        for (k, v) in &http_cfg.headers {
+            if k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("proxy-authorization")
+                || k.eq_ignore_ascii_case("x-api-key")
+                || k.eq_ignore_ascii_case("cookie")
+            {
+                push_secret(v);
+                if let Some(rest) = v
+                    .strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+                {
+                    push_secret(rest);
+                }
+            }
+        }
+    }
+
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
+}
+
+fn scrub_error_secrets(mut err: BilingualError, secrets: &[String]) -> BilingualError {
+    for secret in secrets {
+        err.zh = error::scrub_secret(&err.zh, Some(secret));
+        err.en = error::sanitize_ascii(&error::scrub_secret(&err.en, Some(secret)));
+    }
+    err
 }
 
 #[cfg(test)]
@@ -2462,5 +2591,178 @@ mod tests {
         assert_eq!(base_sets, snapshot_before);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_call_renders_json_directives_escaped_templates_and_scrubs_secrets_in_errors() {
+        use simmock_protocol::{BankHttpConfigSpec, BankVariableSetSpec, BankVariableSpec};
+        use simmock_template::{OutboundBlockedError, OutboundContext, OutboundPolicy};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo server");
+        let port = listener.local_addr().expect("addr").port();
+        let captured_body = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_body_clone = Arc::clone(&captured_body);
+        let server_task = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if let Some((_, body)) = raw.split_once("\r\n\r\n") {
+                *captured_body_clone.lock().await = body.to_owned();
+            }
+            let resp_body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let directive_op = BankOperationSpec {
+            key: "send_directive".to_owned(),
+            name: "Send Directive".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "POST".to_owned(),
+                url: format!("http://127.0.0.1:{port}/echo"),
+                headers: BTreeMap::new(),
+                // Intentionally no `${` anywhere in raw JSON: tests JSON AST `$set`/`$if` and `$${...}`!
+                body: Some(
+                    r#"{"$set":{"mode":"fast"},"enabled":{"$if":"mode == 'fast'","$then":true,"$else":false},"literal":"$${keep}"}"#
+                        .to_owned(),
+                ),
+                timeout_ms: Some(2_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 3_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: Vec::new(),
+        };
+
+        let mgr = BankConnectorManager::new(BankConnectorConfig::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            Arc::new(TrackingSecretProvider::new(&[])),
+        ));
+        let res = mgr
+            .execute_operation_with_sets(
+                None,
+                &directive_op,
+                "global",
+                &json!({}),
+                &[],
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect("directive body renders cleanly");
+        assert_eq!(res.http.as_ref().map(|h| h.status_code), Some(200));
+        let sent_json: Value =
+            serde_json::from_str(&captured_body.lock().await).expect("valid echoed JSON");
+        assert_eq!(sent_json, json!({ "enabled": true, "literal": "${keep}" }));
+        server_task.abort();
+
+        // Verify secrets in env, var_sets (via SecretProvider), and Authorization header are scrubbed.
+        struct LeakyDenyPolicy;
+
+        #[async_trait::async_trait]
+        impl OutboundPolicy for LeakyDenyPolicy {
+            async fn check_url(
+                &self,
+                url: &url::Url,
+                _ctx: &OutboundContext,
+            ) -> Result<(), OutboundBlockedError> {
+                Err(OutboundBlockedError::new(
+                    url.to_string(),
+                    "test_leaky_block",
+                    BilingualError::new(
+                        "policy.outbound_blocked",
+                        format!("禁止访问 {url}"),
+                        format!("blocked {url}"),
+                    ),
+                ))
+            }
+        }
+
+        let env_secret = "env-super-secret-888";
+        let set_secret = "set-super-secret-999";
+        let hdr_secret = "hdr-super-secret-777";
+        let mut env_map = serde_json::Map::new();
+        env_map.insert("API_TOKEN".to_owned(), json!(env_secret));
+        let mut sets = vec![BankVariableSetSpec {
+            slug: "uat_auth".to_owned(),
+            name: "UAT Auth".to_owned(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![BankVariableSpec {
+                key: "client_secret".to_owned(),
+                name: "client_secret".to_owned(),
+                value: None,
+                is_secret: true,
+                source: "manual".to_owned(),
+            }],
+            operations: Vec::new(),
+        }];
+
+        let leaky_op = BankOperationSpec {
+            key: "leaky_call".to_owned(),
+            name: "Leaky Call".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "GET".to_owned(),
+                url: format!("http://127.0.0.1:9999/?e=${{env.API_TOKEN}}&s={set_secret}&h={hdr_secret}"),
+                headers: BTreeMap::from([(
+                    "Authorization".to_owned(),
+                    format!("Bearer {hdr_secret}"),
+                )]),
+                body: None,
+                timeout_ms: Some(1_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 2_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: Vec::new(),
+        };
+
+        let secret_mgr = BankConnectorManager::new(BankConnectorConfig::new(
+            Arc::new(LeakyDenyPolicy),
+            Arc::new(TrackingSecretProvider::new(&[(
+                "bank/uat_auth/client_secret",
+                set_secret,
+            )])),
+        ));
+        let err = secret_mgr
+            .execute_operation_with_sets(
+                None,
+                &leaky_op,
+                "uat_auth",
+                &json!({}),
+                &[],
+                Some(&env_map),
+                Some(&mut sets),
+                false,
+            )
+            .await
+            .expect_err("policy blocks leaky request");
+        assert!(!err.zh.contains(env_secret) && !err.en.contains(env_secret));
+        assert!(!err.zh.contains(set_secret) && !err.en.contains(set_secret));
+        assert!(!err.zh.contains(hdr_secret) && !err.en.contains(hdr_secret));
     }
 }

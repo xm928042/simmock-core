@@ -3989,9 +3989,10 @@ fn is_websocket_upgrade(headers: &BTreeMap<String, String>) -> bool {
 
 pub(crate) fn is_grpc_request(headers: &BTreeMap<String, String>) -> bool {
     lookup_case_insensitive(headers, "content-type").is_some_and(|ct| {
-        ct.trim()
-            .to_ascii_lowercase()
-            .starts_with("application/grpc")
+        let lower = ct.trim().to_ascii_lowercase();
+        lower
+            .strip_prefix("application/grpc")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(';') || rest.starts_with('+'))
     })
 }
 
