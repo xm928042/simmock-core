@@ -233,11 +233,12 @@ fn process_har_entry(entry: &Value, ctx: &mut HarImportContext) {
         .filter(|&code| code > 0)
         .unwrap_or(200);
 
-    let response_headers = extract_sanitized_headers(
+    let mut response_headers = extract_sanitized_headers(
         resp_obj.get("headers").and_then(Value::as_array),
         &format!("{method} {path}.response.header"),
         &mut ctx.diagnostics,
     );
+    response_headers.retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
 
     let response_body = decode_har_response_body(
         content_obj,
@@ -785,6 +786,47 @@ mod tests {
                 .unwrap_err()
                 .code,
             "protocol.invalid_har"
+        );
+    }
+
+    #[test]
+    fn strips_content_encoding_from_imported_har_response_headers() {
+        let har = json!({
+            "log": {
+                "entries": [
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": "https://api.example.com/page"
+                        },
+                        "response": {
+                            "status": 200,
+                            "headers": [
+                                { "name": "Content-Encoding", "value": "gzip" },
+                                { "name": "Content-Type", "value": "text/html; charset=utf-8" }
+                            ],
+                            "content": {
+                                "mimeType": "text/html",
+                                "text": "<html>ok</html>"
+                            }
+                        }
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let report = import_har(&har, &ImportOptions::default()).expect("import_har should succeed");
+        let headers = &report.project.apis[0].examples[0].response_headers;
+        assert!(
+            !headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-encoding")),
+            "HAR importer must strip content-encoding when storing decoded text body"
+        );
+        assert_eq!(
+            headers.get("Content-Type").map(String::as_str),
+            Some("text/html; charset=utf-8")
         );
     }
 }

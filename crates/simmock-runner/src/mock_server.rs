@@ -2365,6 +2365,7 @@ async fn handle_graphql_request(
         state.port,
     )
     .await;
+    strip_inline_framing_headers(&mut resp_headers);
     if !resp_headers.contains_key("content-type") {
         resp_headers.insert("content-type".to_owned(), "application/json".to_owned());
     }
@@ -2803,6 +2804,7 @@ async fn handle_http_request(
                 }
             };
 
+            strip_inline_framing_headers(&mut resp_headers);
             if !resp_headers.contains_key("content-type") {
                 let default_ct = if stub.response_format.eq_ignore_ascii_case("json")
                     || rendered.trim_start().starts_with('{')
@@ -3012,9 +3014,13 @@ async fn handle_upstream_proxy(
         }
     };
 
+    let drop_content_encoding = upstream_resp.decompressed_from.is_some();
     let mut clean_resp_headers = BTreeMap::new();
     for (k, v) in &upstream_resp.headers {
-        if !is_hop_by_hop_header(k) && !k.eq_ignore_ascii_case("content-length") {
+        if !is_hop_by_hop_header(k)
+            && !k.eq_ignore_ascii_case("content-length")
+            && !(drop_content_encoding && k.eq_ignore_ascii_case("content-encoding"))
+        {
             clean_resp_headers.insert(k.clone(), v.clone());
         }
     }
@@ -4023,6 +4029,14 @@ fn truncate_preview(raw: &str) -> String {
     } else {
         raw.chars().take(TRAFFIC_PREVIEW_MAX_CHARS).collect()
     }
+}
+
+fn strip_inline_framing_headers(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|k, _| {
+        !is_hop_by_hop_header(k)
+            && !k.eq_ignore_ascii_case("content-length")
+            && !k.eq_ignore_ascii_case("content-encoding")
+    });
 }
 
 fn is_hop_by_hop_header(name: &str) -> bool {
@@ -6244,5 +6258,235 @@ service Greeter {
             rendered.get("X-Trace").map(String::as_str),
             Some("Bearer tok-123")
         );
+    }
+
+    #[tokio::test]
+    async fn inline_http_and_graphql_stubs_strip_stale_content_encoding_header() {
+        let http_api = ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_owned(),
+            path: "/plain-html".to_owned(),
+            match_type: MatchType::Exact,
+            priority: 10,
+            name: "Plain HTML".to_owned(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![ExampleStub {
+                name: "Recorded 200".to_owned(),
+                match_headers: BTreeMap::new(),
+                match_query: BTreeMap::new(),
+                match_body: BTreeMap::new(),
+                match_mode: MatchMode::All,
+                match_path_params: BTreeMap::new(),
+                pre_steps: Vec::new(),
+                status_code: 200,
+                response_headers: BTreeMap::from([
+                    ("content-encoding".to_owned(), "gzip".to_owned()),
+                    ("content-length".to_owned(), "9999".to_owned()),
+                    ("content-type".to_owned(), "text/html; charset=utf-8".to_owned()),
+                ]),
+                response_body: "<html>ok</html>".to_owned(),
+                response_format: "text".to_owned(),
+                response_delay: 0,
+                delay_strategy: "fixed".to_owned(),
+                delay_min: 0,
+                delay_max: 0,
+                asset_delivery: "inline".to_owned(),
+                is_recorded: true,
+                sort_order: 0,
+                is_default: true,
+                sse_events: None,
+                ws_rules: None,
+            }],
+        };
+
+        let gql_api = ApiSpec {
+            protocol: ProtocolKind::Graphql,
+            directory_path: String::new(),
+            method: "POST".to_owned(),
+            path: "/graphql".to_owned(),
+            match_type: MatchType::Exact,
+            priority: 10,
+            name: "GraphQL".to_owned(),
+            description: String::new(),
+            sort_order: 1,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![ExampleStub {
+                name: "GQL 200".to_owned(),
+                match_headers: BTreeMap::new(),
+                match_query: BTreeMap::new(),
+                match_body: BTreeMap::new(),
+                match_mode: MatchMode::All,
+                match_path_params: BTreeMap::new(),
+                pre_steps: Vec::new(),
+                status_code: 200,
+                response_headers: BTreeMap::from([
+                    ("Content-Encoding".to_owned(), "gzip".to_owned()),
+                    ("Content-Type".to_owned(), "application/json".to_owned()),
+                ]),
+                response_body: r#"{"data":{"ok":true}}"#.to_owned(),
+                response_format: "json".to_owned(),
+                response_delay: 0,
+                delay_strategy: "fixed".to_owned(),
+                delay_min: 0,
+                delay_max: 0,
+                asset_delivery: "inline".to_owned(),
+                is_recorded: true,
+                sort_order: 0,
+                is_default: true,
+                sse_events: None,
+                ws_rules: None,
+            }],
+        };
+
+        let policy = Arc::new(DesktopLocalPolicy::default());
+        let handle = MockServerHandle::start(MockServerConfig::new(
+            base_project(vec![http_api, gql_api]),
+            policy.clone(),
+        ))
+        .await
+        .expect("start mock server");
+
+        let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+            .with_local_mock_port(handle.port());
+
+        let http_resp = client
+            .execute(RunnerHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{}/plain-html", handle.port()),
+            ))
+            .await
+            .expect("inline HTTP stub with stale gzip header succeeds");
+        assert_eq!(http_resp.status, 200);
+        assert_eq!(http_resp.body_text(), "<html>ok</html>");
+        assert!(
+            !http_resp
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-encoding")),
+            "inline HTTP stub must strip content-encoding"
+        );
+
+        let mut gql_req = RunnerHttpRequest::new(
+            "POST",
+            format!("http://127.0.0.1:{}/graphql", handle.port()),
+        );
+        gql_req
+            .headers
+            .insert("content-type".to_owned(), "application/json".to_owned());
+        gql_req.body = Some(br#"{"query":"{ ok }"}"#.to_vec());
+        let gql_resp = client
+            .execute(gql_req)
+            .await
+            .expect("inline GraphQL stub with stale gzip header succeeds");
+        assert_eq!(gql_resp.status, 200);
+        assert_eq!(gql_resp.json(), Some(json!({"data": {"ok": true}})));
+        assert!(
+            !gql_resp
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-encoding")),
+            "inline GraphQL stub must strip content-encoding"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn upstream_proxy_strips_content_encoding_after_auto_decompress() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake gzip upstream");
+        let upstream_port = listener.local_addr().expect("local addr").port();
+
+        let payload = br#"{"source":"gzip-upstream"}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload).expect("gzip write");
+        let gz_bytes = encoder.finish().expect("gzip finish");
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz_bytes.len()
+            );
+            sock.write_all(head.as_bytes()).await.expect("write head");
+            sock.write_all(&gz_bytes).await.expect("write body");
+            sock.shutdown().await.expect("shutdown");
+        });
+
+        let mut front_project = base_project(Vec::new());
+        front_project.environments = vec![EnvironmentSpec {
+            slug: "gzip-upstream".to_owned(),
+            name: "Gzip Upstream".to_owned(),
+            scope: EnvironmentScope::Local,
+            is_default: true,
+            variables: vec![EnvVariableSpec {
+                key: "BASE_URL".to_owned(),
+                default_value: Some(format!("http://127.0.0.1:{upstream_port}")),
+                is_secret: false,
+                description: String::new(),
+            }],
+        }];
+        front_project.project.upstream_proxy = Some(UpstreamProxySpec {
+            enabled: true,
+            target_env_slug: "gzip-upstream".to_owned(),
+            record_on_miss: true,
+        });
+
+        let policy = Arc::new(DesktopLocalPolicy::default());
+        let front = MockServerHandle::start(MockServerConfig::new(front_project, policy.clone()))
+            .await
+            .expect("start front server");
+
+        let client = RunnerHttpClient::new(policy, OutboundCaller::RunnerStep)
+            .with_local_mock_port(front.port());
+        let resp = client
+            .execute(RunnerHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{}/gz-item", front.port()),
+            ))
+            .await
+            .expect("proxied gzip upstream succeeds");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.json(), Some(json!({"source": "gzip-upstream"})));
+        assert!(
+            !resp
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-encoding")),
+            "proxied response must strip content-encoding after auto-decompress"
+        );
+
+        let recorded = front.recorded_stubs().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].example.response_body, r#"{"source":"gzip-upstream"}"#);
+        assert!(
+            !recorded[0]
+                .example
+                .response_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-encoding")),
+            "recorded stub must strip content-encoding after auto-decompress"
+        );
+
+        front.shutdown().await;
+        server_task.await.expect("upstream task");
     }
 }
