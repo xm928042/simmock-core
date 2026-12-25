@@ -385,16 +385,46 @@ pub struct WsRulesSpec {
     pub interval_push: Option<WsIntervalPushSpec>,
 }
 
-/// Project data bank container for datasources, shared variables, and operations.
+/// Reserved variable set slugs that collide with top-level template namespaces.
+pub const BANK_SET_RESERVED_SLUGS: &[&str] = &[
+    "env",
+    "scenario",
+    "interface",
+    "api",
+    "mock",
+    "auth",
+    "request",
+    "req",
+];
+
+/// Project data bank container for datasources and named variable sets.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct BankSpec {
     /// Registered database and Redis datasources (credentials via `secret_ref` only).
     #[serde(default)]
     pub datasources: Vec<DataSourceSpec>,
-    /// Reusable bank variables.
+    /// Named variable sets owning scoped variables and operations (including built-in `"global"`).
+    #[serde(default)]
+    pub sets: Vec<BankVariableSetSpec>,
+}
+
+/// Named variable set inside a [`BankSpec`] owning variables and operations.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct BankVariableSetSpec {
+    /// Stable slug identifier used in templates (`${vars.<slug>.<name>}`).
+    pub slug: String,
+    /// Human-readable set display name.
+    pub name: String,
+    /// Optional variable set description.
+    #[serde(default)]
+    pub description: String,
+    /// Marks the built-in `"global"` set (cannot be deleted or duplicated).
+    #[serde(default)]
+    pub is_builtin: bool,
+    /// Variables owned by this set.
     #[serde(default)]
     pub variables: Vec<BankVariableSpec>,
-    /// Named SQL and Redis operations callable from scenario steps.
+    /// Named DB, Redis, and HTTP operations owned by this set.
     #[serde(default)]
     pub operations: Vec<BankOperationSpec>,
 }
@@ -450,30 +480,13 @@ pub struct DataSourceSpec {
     pub is_enabled: bool,
 }
 
-/// Visibility scope of a [`BankVariableSpec`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BankVariableScope {
-    /// Shared globally across the project.
-    Global,
-    /// Bound to a specific API key.
-    Api,
-    /// Bound to a scenario execution scope.
-    Scenario,
-}
-
-/// Reusable variable stored in the project data bank.
+/// Reusable variable owned by a [`BankVariableSetSpec`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct BankVariableSpec {
-    /// Unique bank variable key.
+    /// Unique bank variable key within its enclosing set.
     pub key: String,
-    /// Variable symbol name used in templates (`${vars.*}`).
+    /// Variable symbol name used in templates (`${vars.<set_slug>.<name>}`).
     pub name: String,
-    /// Variable visibility scope.
-    pub scope: BankVariableScope,
-    /// Optional API key binding when `scope == BankVariableScope::Api`.
-    #[serde(default)]
-    pub api_key: Option<String>,
     /// Variable value; MUST be `None` (`null`) whenever `is_secret == true`.
     #[serde(default)]
     pub value: Option<String>,
@@ -485,7 +498,7 @@ pub struct BankVariableSpec {
     pub source: String,
 }
 
-/// Kind of operation executed against a [`DataSourceSpec`].
+/// Kind of operation executed by a [`BankOperationSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BankOperationType {
@@ -493,27 +506,57 @@ pub enum BankOperationType {
     DbQuery,
     /// Redis command execution.
     RedisCmd,
+    /// Outbound HTTP request operation returning captured values.
+    HttpCall,
 }
 
-/// Variable extraction rule binding a query result path to a named variable.
+/// HTTP request configuration attached to a [`BankOperationSpec`] when `op_type == HttpCall`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct BankHttpConfigSpec {
+    /// HTTP method (`GET`, `POST`, etc.).
+    pub method: String,
+    /// Target URL template (may reference `${env.*}` or `${vars.*}`).
+    pub url: String,
+    /// Request headers template map.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Optional request body template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Optional HTTP-specific request timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Whether HTTP redirects should be followed automatically.
+    #[serde(default)]
+    pub follow_redirects: bool,
+}
+
+/// Variable extraction rule binding a query or HTTP result path to a named variable.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CaptureRuleSpec {
     /// Destination variable name.
     pub var: String,
     /// JSONPath / result selector expression.
     pub path: String,
+    /// Optional regex post-extraction pattern applied to the selected value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    /// Optional target variable set slug (defaults to owning set slug when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_set_slug: Option<String>,
 }
 
-/// Named database or Redis operation registered in the data bank.
+/// Named database, Redis, or HTTP operation registered inside a [`BankVariableSetSpec`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct BankOperationSpec {
     /// Unique operation key referenced by scenario steps.
     pub key: String,
     /// Human-readable operation name.
     pub name: String,
-    /// Execution engine kind (`"db_query"` or `"redis_cmd"`).
+    /// Execution engine kind (`"db_query"`, `"redis_cmd"`, or `"http_call"`).
     pub op_type: BankOperationType,
-    /// Target [`DataSourceSpec`] key.
+    /// Target [`DataSourceSpec`] key (unused/empty when `op_type == HttpCall`).
+    #[serde(default)]
     pub datasource_key: String,
     /// SQL query template when `op_type == BankOperationType::DbQuery`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -524,6 +567,9 @@ pub struct BankOperationSpec {
     /// Redis command arguments when `op_type == BankOperationType::RedisCmd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redis_args: Option<Vec<String>>,
+    /// HTTP request configuration when `op_type == BankOperationType::HttpCall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_config: Option<BankHttpConfigSpec>,
     /// Execution timeout in milliseconds.
     #[serde(default)]
     pub timeout_ms: u64,
@@ -533,7 +579,7 @@ pub struct BankOperationSpec {
     /// Explicit authorization flag required for write queries/commands.
     #[serde(default)]
     pub is_write: bool,
-    /// Rules capturing output columns/fields into scenario variables.
+    /// Rules capturing output columns/fields into scenario or bank set variables.
     #[serde(default)]
     pub capture_rules: Vec<CaptureRuleSpec>,
 }
@@ -576,7 +622,7 @@ pub enum ScenarioStepKind {
     Delay,
 }
 
-/// Extraction rule pulling a value from a step response into scenario state.
+/// Extraction rule pulling a value from a step response into scenario or bank set state.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ExtractRuleSpec {
     /// Destination variable name.
@@ -585,6 +631,9 @@ pub struct ExtractRuleSpec {
     pub source: String,
     /// Selector expression evaluated against the step output.
     pub expr: String,
+    /// Optional target variable set slug (writes to scenario scope when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_set_slug: Option<String>,
 }
 
 /// Single step in a scenario phase or pre/post step pipeline.
@@ -609,6 +658,9 @@ pub struct ScenarioStepSpec {
     /// Expression or literal value assigned when `kind == ScenarioStepKind::SetVar`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
+    /// Optional target variable set slug when `kind == ScenarioStepKind::SetVar` (defaults to `"global"` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_set_slug: Option<String>,
     /// Optional delay duration when `kind == ScenarioStepKind::Delay`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u64>,
@@ -891,4 +943,116 @@ pub struct LoadReportEnvelope {
     /// Base64-encoded deflate-compressed HdrHistogram snapshot for lossless merging.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_histogram_b64: Option<String>,
+}
+
+/// Authentication mode for a [`SavedRequestSpec`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestAuthKind {
+    /// No authentication attached.
+    #[default]
+    None,
+    /// Bearer token authentication (`Authorization: Bearer <token>`).
+    Bearer,
+    /// HTTP Basic authentication (`username` + `password`).
+    Basic,
+    /// API key sent in header or query parameter.
+    ApiKey,
+}
+
+/// Request authentication specification.
+///
+/// Credential fields (`token`, `password`, `api_key_value`) MUST remain empty/`None`
+/// or reference a secret template (`${env.*}` or `${vars.*}`) in persisted/synced payloads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct RequestAuthSpec {
+    /// Authentication scheme.
+    #[serde(default)]
+    pub kind: RequestAuthKind,
+    /// Bearer token template (`${env.*}` / `${vars.*}`) when `kind == RequestAuthKind::Bearer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Basic auth username when `kind == RequestAuthKind::Basic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Basic auth password template (`${env.*}` / `${vars.*}`) when `kind == RequestAuthKind::Basic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// API key header or query parameter name when `kind == RequestAuthKind::ApiKey`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_name: Option<String>,
+    /// API key value template (`${env.*}` / `${vars.*}`) when `kind == RequestAuthKind::ApiKey`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_value: Option<String>,
+    /// API key placement (`"header"` or `"query"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_in: Option<String>,
+}
+
+/// Saved standalone request in a user's personal workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct SavedRequestSpec {
+    /// Stable unique request identifier.
+    pub id: String,
+    /// Logical folder path within the personal workspace.
+    #[serde(default)]
+    pub folder_path: String,
+    /// Transport/wire protocol.
+    pub protocol: ProtocolKind,
+    /// Protocol method (`GET`, `POST`, etc.).
+    pub method: String,
+    /// Target URL template (may contain `${env.*}` or `${vars.*}`).
+    pub url: String,
+    /// Human-readable request name.
+    pub name: String,
+    /// Optional request description.
+    #[serde(default)]
+    pub description: String,
+    /// Request headers template map.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Query parameters template map.
+    #[serde(default)]
+    pub query: BTreeMap<String, String>,
+    /// Request body mode (`"none"`, `"raw"`, `"json"`, `"form"`, `"multipart"`, `"binary"`).
+    #[serde(default)]
+    pub body_mode: String,
+    /// Optional request body payload template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Local filesystem path for binary upload bodies (cleared before sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_file_path: Option<String>,
+    /// Authentication configuration (credentials must reference `${env.*}` or `${vars.*}`).
+    #[serde(default)]
+    pub auth: RequestAuthSpec,
+    /// Pre-request native step pipeline (zero-JS).
+    #[serde(default)]
+    pub pre_steps: Vec<ScenarioStepSpec>,
+    /// Post-response native step pipeline (zero-JS).
+    #[serde(default)]
+    pub post_steps: Vec<ScenarioStepSpec>,
+    /// Declarative response assertions.
+    #[serde(default)]
+    pub assertions: Vec<AssertionSpec>,
+    /// Optional display sort order.
+    #[serde(default)]
+    pub sort_order: i32,
+}
+
+/// Personal developer workspace envelope synced independently of team projects.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct PersonalSpaceEnvelope {
+    /// Saved standalone requests.
+    #[serde(default)]
+    pub requests: Vec<SavedRequestSpec>,
+    /// Personal environments (secret values must keep `default_value = None`).
+    #[serde(default)]
+    pub environments: Vec<EnvironmentSpec>,
+    /// Personal data bank (datasources and variable sets).
+    #[serde(default)]
+    pub bank: BankSpec,
+    /// ISO-8601 UTC last-updated timestamp.
+    #[serde(default)]
+    pub updated_at: String,
 }

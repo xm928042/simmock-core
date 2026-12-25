@@ -414,41 +414,49 @@ mod tests {
                 var: "order_no".to_owned(),
                 source: "jsonpath".to_owned(),
                 expr: "$.order_no".to_owned(),
+                target_set_slug: None,
             },
             ExtractRuleSpec {
                 var: "null_note".to_owned(),
                 source: "JSONPATH".to_owned(),
                 expr: "$.note".to_owned(),
+                target_set_slug: None,
             },
             ExtractRuleSpec {
                 var: "missing_field".to_owned(),
                 source: "jsonpath".to_owned(),
                 expr: "$.does_not_exist".to_owned(),
+                target_set_slug: None,
             },
             ExtractRuleSpec {
                 var: "trace".to_owned(),
                 source: "header".to_owned(),
                 expr: "x-trace-id".to_owned(),
+                target_set_slug: None,
             },
             ExtractRuleSpec {
                 var: "order_seq".to_owned(),
                 source: "regex".to_owned(),
                 expr: r"ORD-\d+-(\d+)".to_owned(),
+                target_set_slug: None,
             },
             ExtractRuleSpec {
                 var: "full_match".to_owned(),
                 source: "regex".to_owned(),
                 expr: r"ORD-\d+-\d+".to_owned(),
+                target_set_slug: None,
             },
             ExtractRuleSpec {
                 var: "http_status".to_owned(),
                 source: "status".to_owned(),
                 expr: String::new(),
+                target_set_slug: None,
             },
             ExtractRuleSpec {
                 var: "raw_body".to_owned(),
                 source: "body".to_owned(),
                 expr: String::new(),
+                target_set_slug: None,
             },
         ];
 
@@ -478,11 +486,13 @@ mod tests {
                 var: "count".to_owned(),
                 source: "jsonpath".to_owned(),
                 expr: "$.count".to_owned(),
+                target_set_slug: None,
             },
             ExtractRuleSpec {
                 var: "code".to_owned(),
                 source: "status".to_owned(),
                 expr: String::new(),
+                target_set_slug: None,
             },
         ];
 
@@ -500,6 +510,7 @@ mod tests {
                 var: "x".to_owned(),
                 source: "xpath".to_owned(),
                 expr: "//a".to_owned(),
+                target_set_slug: None,
             }],
             &resp,
         )
@@ -513,6 +524,7 @@ mod tests {
                 var: "x".to_owned(),
                 source: "regex".to_owned(),
                 expr: "[unclosed".to_owned(),
+                target_set_slug: None,
             }],
             &resp,
         )
@@ -524,6 +536,7 @@ mod tests {
                 var: "   ".to_owned(),
                 source: "status".to_owned(),
                 expr: String::new(),
+                target_set_slug: None,
             }],
             &resp,
         )

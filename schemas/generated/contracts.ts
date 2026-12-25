@@ -74,14 +74,16 @@ export type DataSourceType =
   | "sqlite"
   | "redis";
 
-export type BankVariableScope =
-  | "global"
-  | "api"
-  | "scenario";
-
 export type BankOperationType =
   | "db_query"
-  | "redis_cmd";
+  | "redis_cmd"
+  | "http_call";
+
+export type RequestAuthKind =
+  | "none"
+  | "bearer"
+  | "basic"
+  | "api_key";
 
 export type ScenarioStepKind =
   | "api_call"
@@ -254,16 +256,25 @@ export interface DataSourceSpec {
 export interface BankVariableSpec {
   key: string;
   name: string;
-  scope: BankVariableScope;
-  api_key: string | null;
   value: string | null;
   is_secret: boolean;
   source: string;
 }
 
+export interface BankHttpConfigSpec {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body?: string | null;
+  timeout_ms?: number | null;
+  follow_redirects: boolean;
+}
+
 export interface CaptureRuleSpec {
   var: string;
   path: string;
+  regex?: string | null;
+  target_set_slug?: string | null;
 }
 
 export interface BankOperationSpec {
@@ -274,22 +285,32 @@ export interface BankOperationSpec {
   sql_text?: string | null;
   redis_command?: string | null;
   redis_args?: string[] | null;
+  http_config?: BankHttpConfigSpec | null;
   timeout_ms: number;
   max_rows?: number | null;
   is_write: boolean;
   capture_rules: CaptureRuleSpec[];
 }
 
-export interface BankSpec {
-  datasources: DataSourceSpec[];
+export interface BankVariableSetSpec {
+  slug: string;
+  name: string;
+  description: string;
+  is_builtin: boolean;
   variables: BankVariableSpec[];
   operations: BankOperationSpec[];
+}
+
+export interface BankSpec {
+  datasources: DataSourceSpec[];
+  sets: BankVariableSetSpec[];
 }
 
 export interface ExtractRuleSpec {
   var: string;
   source: string;
   expr: string;
+  target_set_slug?: string | null;
 }
 
 export interface ScenarioStepSpec {
@@ -300,6 +321,7 @@ export interface ScenarioStepSpec {
   override_body?: string | null;
   var_name?: string | null;
   value?: JsonValue | null;
+  target_set_slug?: string | null;
   delay_ms?: number | null;
   extract?: ExtractRuleSpec[];
   assertions: AssertionSpec[];
@@ -429,6 +451,43 @@ export interface LoadReportEnvelope {
   hdr_histogram_b64?: string | null;
 }
 
+export interface RequestAuthSpec {
+  kind: RequestAuthKind;
+  token?: string | null;
+  username?: string | null;
+  password?: string | null;
+  api_key_name?: string | null;
+  api_key_value?: string | null;
+  api_key_in?: string | null;
+}
+
+export interface SavedRequestSpec {
+  id: string;
+  folder_path: string;
+  protocol: ProtocolKind;
+  method: string;
+  url: string;
+  name: string;
+  description: string;
+  headers: Record<string, string>;
+  query: Record<string, string>;
+  body_mode: string;
+  body?: string | null;
+  binary_file_path?: string | null;
+  auth: RequestAuthSpec;
+  pre_steps: ScenarioStepSpec[];
+  post_steps: ScenarioStepSpec[];
+  assertions: AssertionSpec[];
+  sort_order: number;
+}
+
+export interface PersonalSpaceEnvelope {
+  requests: SavedRequestSpec[];
+  environments: EnvironmentSpec[];
+  bank: BankSpec;
+  updated_at: string;
+}
+
 export type ImportFormat =
   | "native"
   | "postman_collection"
@@ -480,10 +539,12 @@ export type SyncEntityKind =
   | "directory"
   | "api"
   | "environment"
-  | "bank"
+  | "bank_datasource"
+  | "bank_set"
   | "scenario"
   | "load_plan"
-  | "asset";
+  | "asset"
+  | "request";
 
 export type SyncConflictStatus =
   | "unchanged"

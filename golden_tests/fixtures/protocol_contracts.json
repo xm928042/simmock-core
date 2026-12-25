@@ -191,7 +191,7 @@
           "examples": []
         }
       ],
-      "bank": { "datasources": [], "variables": [], "operations": [] },
+      "bank": { "datasources": [], "sets": [] },
       "scenarios": [],
       "load_plans": [],
       "assets_manifest": [
@@ -264,8 +264,7 @@
             "is_enabled": true
           }
         ],
-        "variables": [],
-        "operations": []
+        "sets": []
       }
     }
   },
@@ -472,18 +471,24 @@
       },
       "bank": {
         "datasources": [],
-        "variables": [
+        "sets": [
           {
-            "key": "bank-sec",
-            "name": "client_secret",
-            "scope": "global",
-            "api_key": null,
-            "value": "exposed",
-            "is_secret": true,
-            "source": "manual"
+            "slug": "global",
+            "name": "Global",
+            "description": "",
+            "is_builtin": true,
+            "variables": [
+              {
+                "key": "bank-sec",
+                "name": "client_secret",
+                "value": "exposed",
+                "is_secret": true,
+                "source": "manual"
+              }
+            ],
+            "operations": []
           }
-        ],
-        "operations": []
+        ]
       }
     }
   },

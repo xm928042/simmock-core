@@ -1,9 +1,17 @@
+use std::collections::BTreeMap;
+
 use simmock_protocol::{
-    canonical_sha256, project_canonical_sha256, render_project_schema_json,
-    render_typescript_contracts, validate_load_report, validate_project_json_secrets,
-    validate_project_secrets, BankVariableScope, BankVariableSpec, DataSourceSpec, DataSourceType,
-    EnvVariableSpec, EnvironmentScope, EnvironmentSpec, LoadReportEnvelope, ScenarioStepKind,
-    ScenarioStepSpec, SimMockProjectEnvelope, WsFrameType, WsIntervalPushSpec,
+    bank_datasource_canonical_sha256, bank_set_canonical_sha256, canonical_sha256,
+    compute_personal_sync_plan, compute_project_sync_plan, project_canonical_sha256,
+    render_project_schema_json, render_typescript_contracts, sanitize_personal_space_for_sync,
+    validate_bank_set_slug, validate_load_report, validate_personal_space_secrets,
+    validate_project_json_secrets, validate_project_secrets, BankHttpConfigSpec,
+    BankOperationSpec, BankOperationType, BankSpec, BankVariableSetSpec, BankVariableSpec,
+    CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvVariableSpec, EnvironmentScope,
+    EnvironmentSpec, ExtractRuleSpec, LoadReportEnvelope, PersonalSpaceEnvelope, ProtocolKind,
+    RequestAuthKind, RequestAuthSpec, SavedRequestSpec, ScenarioStepKind, ScenarioStepSpec,
+    SimMockProjectEnvelope, SyncAction, SyncConflictStatus, SyncEntityKind, WsFrameType,
+    WsIntervalPushSpec, BANK_SET_RESERVED_SLUGS,
 };
 
 const FULL_PROJECT_JSON: &str = r#"{
@@ -326,44 +334,50 @@ const FULL_PROJECT_JSON: &str = r#"{
         "is_enabled": true
       }
     ],
-    "variables": [
+    "sets": [
       {
-        "key": "global-currency",
-        "name": "currency",
-        "scope": "global",
-        "api_key": null,
-        "value": "CNY",
-        "is_secret": false,
-        "source": "manual"
-      }
-    ],
-    "operations": [
-      {
-        "key": "op-seed-redis-fixture",
-        "name": "Check Redis Order Lock",
-        "op_type": "redis_cmd",
-        "datasource_key": "ds-corp-preset-redis",
-        "redis_command": "GET",
-        "redis_args": [
-          "order:lock:${vars.scenario.order_no}"
-        ],
-        "timeout_ms": 1000,
-        "is_write": false,
-        "capture_rules": []
-      },
-      {
-        "key": "op-verify-order-row",
-        "name": "Verify Order In MySQL",
-        "op_type": "db_query",
-        "datasource_key": "ds-orders-mysql",
-        "sql_text": "SELECT status, amount FROM t_orders WHERE order_no = ${vars.scenario.order_no} LIMIT 1",
-        "timeout_ms": 3000,
-        "max_rows": 10,
-        "is_write": false,
-        "capture_rules": [
+        "slug": "global",
+        "name": "Global",
+        "description": "Built-in global variable set",
+        "is_builtin": true,
+        "variables": [
           {
-            "var": "db_status",
-            "path": "$[0].status"
+            "key": "global-currency",
+            "name": "currency",
+            "value": "CNY",
+            "is_secret": false,
+            "source": "manual"
+          }
+        ],
+        "operations": [
+          {
+            "key": "op-seed-redis-fixture",
+            "name": "Check Redis Order Lock",
+            "op_type": "redis_cmd",
+            "datasource_key": "ds-corp-preset-redis",
+            "redis_command": "GET",
+            "redis_args": [
+              "order:lock:${vars.scenario.order_no}"
+            ],
+            "timeout_ms": 1000,
+            "is_write": false,
+            "capture_rules": []
+          },
+          {
+            "key": "op-verify-order-row",
+            "name": "Verify Order In MySQL",
+            "op_type": "db_query",
+            "datasource_key": "ds-orders-mysql",
+            "sql_text": "SELECT status, amount FROM t_orders WHERE order_no = ${vars.scenario.order_no} LIMIT 1",
+            "timeout_ms": 3000,
+            "max_rows": 10,
+            "is_write": false,
+            "capture_rules": [
+              {
+                "var": "db_status",
+                "path": "$[0].status"
+              }
+            ]
           }
         ]
       }
@@ -628,11 +642,9 @@ fn reject_invalid_project_format() {
 fn reject_bank_secret_with_plaintext_value_and_invalid_datasource_scope() {
     let mut project: SimMockProjectEnvelope =
         serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize baseline project");
-    project.bank.variables.push(BankVariableSpec {
+    project.bank.sets[0].variables.push(BankVariableSpec {
         key: "bank-secret".to_string(),
         name: "api_key".to_string(),
-        scope: BankVariableScope::Global,
-        api_key: None,
         value: Some(String::new()),
         is_secret: true,
         source: "manual".to_string(),
@@ -869,15 +881,19 @@ fn nullable_option_fields_default_to_none_and_serialize_as_null() {
             "database_name": "./local.db"
           }
         ],
-        "variables": [
+        "sets": [
           {
-            "key": "bank-secret",
-            "name": "token",
-            "scope": "global",
-            "is_secret": true
+            "slug": "global",
+            "name": "Global",
+            "variables": [
+              {
+                "key": "bank-secret",
+                "name": "token",
+                "is_secret": true
+              }
+            ]
           }
-        ],
-        "operations": []
+        ]
       }
     }"#;
 
@@ -885,8 +901,7 @@ fn nullable_option_fields_default_to_none_and_serialize_as_null() {
         serde_json::from_str(omitted_fields_json).expect("omitted nullable fields must deserialize");
     assert_eq!(project.environments[0].variables[0].default_value, None);
     assert_eq!(project.bank.datasources[0].port, None);
-    assert_eq!(project.bank.variables[0].api_key, None);
-    assert_eq!(project.bank.variables[0].value, None);
+    assert_eq!(project.bank.sets[0].variables[0].value, None);
     validate_project_secrets(&project).expect("secret-free project with None defaults must pass");
 
     let serialized = serde_json::to_value(&project).expect("serialize project to JSON value");
@@ -903,10 +918,9 @@ fn nullable_option_fields_default_to_none_and_serialize_as_null() {
         .expect("datasource object");
     assert_eq!(ds.get("port"), Some(&serde_json::Value::Null));
 
-    let bank_var = serialized["bank"]["variables"][0]
+    let bank_var = serialized["bank"]["sets"][0]["variables"][0]
         .as_object()
         .expect("bank var object");
-    assert_eq!(bank_var.get("api_key"), Some(&serde_json::Value::Null));
     assert_eq!(bank_var.get("value"), Some(&serde_json::Value::Null));
 }
 
@@ -1013,4 +1027,338 @@ fn ws_interval_push_frame_type_defaults_to_text_and_supports_binary() {
     let decoded: WsIntervalPushSpec =
         serde_json::from_str(&roundtrip).expect("roundtrip binary interval_push");
     assert_eq!(decoded, binary);
+}
+
+#[test]
+fn validate_bank_set_slug_accepts_valid_and_rejects_reserved_or_malformed() {
+    assert_eq!(
+        BANK_SET_RESERVED_SLUGS,
+        &["env", "scenario", "interface", "api", "mock", "auth", "request", "req"]
+    );
+
+    for valid in ["global", "test", "uat_auth", "_private", "set_2"] {
+        validate_bank_set_slug(valid)
+            .unwrap_or_else(|err| panic!("expected slug `{valid}` to pass: {err}"));
+    }
+
+    for invalid in [
+        "",
+        "my-set",
+        "1abc",
+        "Global",
+        "has space",
+        "env",
+        "scenario",
+        "interface",
+        "api",
+        "mock",
+        "auth",
+        "request",
+        "req",
+    ] {
+        let err = validate_bank_set_slug(invalid)
+            .expect_err(&format!("expected slug `{invalid}` to be rejected"));
+        assert!(!err.zh.is_empty() && !err.en.is_empty());
+    }
+}
+
+#[test]
+fn bank_http_call_capture_extract_and_set_var_target_set_roundtrip() {
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".to_string(), "Bearer ${env.API_TOKEN}".to_string());
+    let op = BankOperationSpec {
+        key: "op-login".to_string(),
+        name: "Login".to_string(),
+        op_type: BankOperationType::HttpCall,
+        datasource_key: String::new(),
+        sql_text: None,
+        redis_command: None,
+        redis_args: None,
+        http_config: Some(BankHttpConfigSpec {
+            method: "POST".to_string(),
+            url: "https://auth.example.com/token".to_string(),
+            headers,
+            body: Some(r#"{"grant":"client_credentials"}"#.to_string()),
+            timeout_ms: Some(2500),
+            follow_redirects: false,
+        }),
+        timeout_ms: 3000,
+        max_rows: None,
+        is_write: true,
+        capture_rules: vec![CaptureRuleSpec {
+            var: "access_token".to_string(),
+            path: "$.data.header".to_string(),
+            regex: Some(r"^Bearer\s+(\S+)$".to_string()),
+            target_set_slug: Some("uat_auth".to_string()),
+        }],
+    };
+    let op_json = serde_json::to_string(&op).expect("serialize HttpCall op");
+    assert!(op_json.contains(r#""op_type":"http_call""#));
+    let op_back: BankOperationSpec = serde_json::from_str(&op_json).expect("deserialize HttpCall op");
+    assert_eq!(op_back, op);
+
+    let extract = ExtractRuleSpec {
+        var: "order_id".to_string(),
+        source: "jsonpath".to_string(),
+        expr: "$.id".to_string(),
+        target_set_slug: Some("test".to_string()),
+    };
+    let extract_back: ExtractRuleSpec =
+        serde_json::from_str(&serde_json::to_string(&extract).unwrap()).unwrap();
+    assert_eq!(extract_back, extract);
+
+    let step = ScenarioStepSpec {
+        id: "st-set-uat".to_string(),
+        kind: ScenarioStepKind::SetVar,
+        api_key: None,
+        operation_key: None,
+        override_body: None,
+        var_name: Some("token".to_string()),
+        value: Some(serde_json::json!("${uuid()}")),
+        target_set_slug: Some("uat_auth".to_string()),
+        delay_ms: None,
+        extract: vec![extract],
+        assertions: Vec::new(),
+    };
+    let step_back: ScenarioStepSpec =
+        serde_json::from_str(&serde_json::to_string(&step).unwrap()).unwrap();
+    assert_eq!(step_back, step);
+}
+
+fn sample_personal_space() -> PersonalSpaceEnvelope {
+    PersonalSpaceEnvelope {
+        requests: vec![SavedRequestSpec {
+            id: "req-1".to_string(),
+            folder_path: "/auth".to_string(),
+            protocol: ProtocolKind::Http,
+            method: "POST".to_string(),
+            url: "${env.BASE_URL}/upload".to_string(),
+            name: "Upload File".to_string(),
+            description: String::new(),
+            headers: BTreeMap::new(),
+            query: BTreeMap::new(),
+            body_mode: "binary".to_string(),
+            body: None,
+            binary_file_path: Some("/Users/dev/secret-local.bin".to_string()),
+            auth: RequestAuthSpec {
+                kind: RequestAuthKind::Bearer,
+                token: Some("${env.API_TOKEN}".to_string()),
+                ..RequestAuthSpec::default()
+            },
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            assertions: Vec::new(),
+            sort_order: 0,
+        }],
+        environments: vec![EnvironmentSpec {
+            slug: "personal-dev".to_string(),
+            name: "Personal Dev".to_string(),
+            scope: EnvironmentScope::Local,
+            is_default: true,
+            variables: vec![EnvVariableSpec {
+                key: "API_TOKEN".to_string(),
+                default_value: None,
+                is_secret: true,
+                description: String::new(),
+            }],
+        }],
+        bank: BankSpec {
+            datasources: vec![DataSourceSpec {
+                key: "ds-local".to_string(),
+                name: "Local DB".to_string(),
+                scope: EnvironmentScope::Local,
+                managed_by_server: false,
+                db_type: DataSourceType::Sqlite,
+                host: String::new(),
+                port: None,
+                database_name: "./dev.db".to_string(),
+                username: String::new(),
+                secret_ref: Some("keychain://simmock/personal/ds-local".to_string()),
+                is_enabled: true,
+            }],
+            sets: vec![BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: vec![BankVariableSpec {
+                    key: "token".to_string(),
+                    name: "token".to_string(),
+                    value: None,
+                    is_secret: true,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
+            }],
+        },
+        updated_at: "2026-12-26T00:00:00Z".to_string(),
+    }
+}
+
+#[test]
+fn personal_space_secret_validation_and_sanitization() {
+    let mut space = sample_personal_space();
+    validate_personal_space_secrets(&space).expect("valid template ref auth must pass");
+
+    space.requests[0].auth = RequestAuthSpec {
+        kind: RequestAuthKind::Bearer,
+        token: Some("eyJhbGciOiJIUzI1NiJ9.raw".to_string()),
+        ..RequestAuthSpec::default()
+    };
+    assert_eq!(
+        validate_personal_space_secrets(&space).unwrap_err().code,
+        "protocol.secret_plaintext_forbidden"
+    );
+
+    space.requests[0].auth = RequestAuthSpec {
+        kind: RequestAuthKind::Basic,
+        username: Some("alice".to_string()),
+        password: Some("hunter2".to_string()),
+        ..RequestAuthSpec::default()
+    };
+    assert_eq!(
+        validate_personal_space_secrets(&space).unwrap_err().code,
+        "protocol.secret_plaintext_forbidden"
+    );
+
+    space.requests[0].auth = RequestAuthSpec {
+        kind: RequestAuthKind::ApiKey,
+        api_key_name: Some("X-API-Key".to_string()),
+        api_key_value: Some("sk-live-12345".to_string()),
+        api_key_in: Some("header".to_string()),
+        ..RequestAuthSpec::default()
+    };
+    assert_eq!(
+        validate_personal_space_secrets(&space).unwrap_err().code,
+        "protocol.secret_plaintext_forbidden"
+    );
+
+    // Mixed plaintext + template must also be rejected
+    space.requests[0].auth.api_key_value = Some("sk-${env.API_TOKEN}".to_string());
+    assert_eq!(
+        validate_personal_space_secrets(&space).unwrap_err().code,
+        "protocol.secret_plaintext_forbidden"
+    );
+
+    // Valid vars template ref passes
+    space.requests[0].auth.api_key_value = Some("${vars.global.token}".to_string());
+    validate_personal_space_secrets(&space).expect("vars template ref must pass");
+
+    // Plaintext secret env/bank values rejected
+    space.environments[0].variables[0].default_value = Some("leaked".to_string());
+    assert_eq!(
+        validate_personal_space_secrets(&space).unwrap_err().code,
+        "protocol.secret_plaintext_forbidden"
+    );
+    space.environments[0].variables[0].default_value = None;
+    space.bank.sets[0].variables[0].value = Some("leaked".to_string());
+    assert_eq!(
+        validate_personal_space_secrets(&space).unwrap_err().code,
+        "protocol.secret_plaintext_forbidden"
+    );
+    space.bank.sets[0].variables[0].value = None;
+
+    // Sanitize clears binary_file_path
+    assert!(space.requests[0].binary_file_path.is_some());
+    sanitize_personal_space_for_sync(&mut space);
+    assert_eq!(space.requests[0].binary_file_path, None);
+}
+
+#[test]
+fn sync_plan_splits_bank_datasource_and_bank_set_and_diffs_personal_space() {
+    let base: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize baseline project");
+    let mut base_hashes = BTreeMap::new();
+    for ds in &base.bank.datasources {
+        base_hashes.insert(
+            format!("bank_ds:{}", ds.key),
+            bank_datasource_canonical_sha256(ds).unwrap(),
+        );
+    }
+    for set in &base.bank.sets {
+        base_hashes.insert(
+            format!("bank_set:{}", set.slug),
+            bank_set_canonical_sha256(set).unwrap(),
+        );
+    }
+
+    let mut local = base.clone();
+    local.bank.sets.push(BankVariableSetSpec {
+        slug: "uat_auth".to_string(),
+        name: "UAT Auth".to_string(),
+        description: String::new(),
+        is_builtin: false,
+        variables: Vec::new(),
+        operations: Vec::new(),
+    });
+    let mut remote = base.clone();
+    remote.bank.datasources[0].name = "Orders Read Replica Updated".to_string();
+
+    let plan = compute_project_sync_plan(&base_hashes, &local, &remote, false).unwrap();
+    let ds_local = plan
+        .items
+        .iter()
+        .find(|i| i.entity_key == "bank_ds:ds-orders-mysql")
+        .unwrap();
+    assert_eq!(ds_local.kind, SyncEntityKind::BankDatasource);
+    assert_eq!(ds_local.status, SyncConflictStatus::RemoteModified);
+    assert_eq!(ds_local.action, SyncAction::Pull);
+    assert!(!ds_local.readonly_server_managed);
+
+    let ds_preset = plan
+        .items
+        .iter()
+        .find(|i| i.entity_key == "bank_ds:ds-corp-preset-redis")
+        .unwrap();
+    assert_eq!(ds_preset.kind, SyncEntityKind::BankDatasource);
+    assert_eq!(ds_preset.status, SyncConflictStatus::Unchanged);
+    assert!(ds_preset.readonly_server_managed);
+
+    let global_set = plan
+        .items
+        .iter()
+        .find(|i| i.entity_key == "bank_set:global")
+        .unwrap();
+    assert_eq!(global_set.kind, SyncEntityKind::BankSet);
+    assert_eq!(global_set.status, SyncConflictStatus::Unchanged);
+    assert!(!global_set.readonly_server_managed);
+
+    let uat_set = plan
+        .items
+        .iter()
+        .find(|i| i.entity_key == "bank_set:uat_auth")
+        .unwrap();
+    assert_eq!(uat_set.kind, SyncEntityKind::BankSet);
+    assert_eq!(uat_set.status, SyncConflictStatus::LocalModified);
+    assert_eq!(uat_set.action, SyncAction::Push);
+
+    // Personal space sync plan ignores local binary_file_path differences
+    let p_base = sample_personal_space();
+    let mut p_remote = p_base.clone();
+    p_remote.requests[0].binary_file_path = Some("C:\\other\\path.bin".to_string());
+    p_remote.bank.sets.push(BankVariableSetSpec {
+        slug: "test".to_string(),
+        name: "Test".to_string(),
+        description: String::new(),
+        is_builtin: false,
+        variables: Vec::new(),
+        operations: Vec::new(),
+    });
+    let p_plan = compute_personal_sync_plan(&BTreeMap::new(), &p_base, &p_remote).unwrap();
+    let req_item = p_plan
+        .items
+        .iter()
+        .find(|i| i.entity_key == "request:req-1")
+        .unwrap();
+    assert_eq!(req_item.kind, SyncEntityKind::Request);
+    assert_eq!(req_item.status, SyncConflictStatus::Converged);
+    assert_eq!(
+        p_plan
+            .items
+            .iter()
+            .find(|i| i.entity_key == "bank_set:test")
+            .unwrap()
+            .action,
+        SyncAction::Pull
+    );
 }

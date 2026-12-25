@@ -18,7 +18,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use simmock_matcher::{MatchMode, MatchOperator, MatchType};
 use simmock_protocol::{
-    ApiSpec, AssertionSpec, BankOperationSpec, BankOperationType, BankSpec, CaptureRuleSpec,
+    ApiSpec, AssertionSpec, BankOperationSpec, BankOperationType, BankSpec, BankVariableSetSpec,
+    CaptureRuleSpec,
     DataSourceSpec, DataSourceType, DatasetBindingSpec, DatasetSharingMode, EnvVariableSpec,
     EnvironmentScope, EnvironmentSpec, ExampleStub, ExtractRuleSpec, GrpcCallType, GrpcMethodSpec,
     LoadPlanSpec, LoadProfileMode, LoadProfileSpec, LoadReportSource, LoadStageSpec, ProjectMeta,
@@ -196,6 +197,7 @@ fn sql_op(
         sql_text: Some(sql_text.to_owned()),
         redis_command: None,
         redis_args: None,
+        http_config: None,
         timeout_ms: 5_000,
         max_rows: None,
         is_write,
@@ -216,6 +218,7 @@ fn bank_step(
         override_body: None,
         var_name: None,
         value: None,
+        target_set_slug: None,
         delay_ms: None,
         extract: Vec::new(),
         assertions,
@@ -237,6 +240,7 @@ fn api_step(
         override_body: override_body.map(str::to_owned),
         var_name: None,
         value: None,
+        target_set_slug: None,
         delay_ms: None,
         extract,
         assertions,
@@ -252,6 +256,7 @@ fn set_var_step(id: &str, var_name: &str, value: Value) -> ScenarioStepSpec {
         override_body: None,
         var_name: Some(var_name.to_owned()),
         value: Some(value),
+        target_set_slug: None,
         delay_ms: None,
         extract: Vec::new(),
         assertions: Vec::new(),
@@ -564,56 +569,68 @@ async fn three_phase_multiproto_sqlite_scenario_e2e_and_junit_xml() {
     // 2. Configure SQLite :memory: Data Bank operations + 3-phase scenarios.
     let bank = BankSpec {
         datasources: vec![sqlite_ds("mem_db", ":memory:")],
-        variables: Vec::new(),
-        operations: vec![
-            sql_op(
-                "create_orders_table",
-                "mem_db",
-                "CREATE TABLE IF NOT EXISTS test_orders (id TEXT PRIMARY KEY, sku TEXT NOT NULL, note TEXT NOT NULL)",
-                true,
-                Vec::new(),
-            ),
-            sql_op(
-                "insert_seed_order",
-                "mem_db",
-                "INSERT INTO test_orders (id, sku, note) VALUES (${vars.seed_order_id}, ${vars.seed_sku}, 'seeded-by-setup')",
-                true,
-                Vec::new(),
-            ),
-            sql_op(
-                "read_seed_order",
-                "mem_db",
-                "SELECT id, sku, note FROM test_orders WHERE id = ${vars.seed_order_id}",
-                false,
-                vec![
-                    CaptureRuleSpec {
-                        var: "captured_sku".to_owned(),
-                        path: "$.rows[0].sku".to_owned(),
-                    },
-                    CaptureRuleSpec {
-                        var: "captured_note".to_owned(),
-                        path: "$.rows[0].note".to_owned(),
-                    },
-                ],
-            ),
-            sql_op(
-                "cleanup_seed_order",
-                "mem_db",
-                "DELETE FROM test_orders WHERE id = ${vars.seed_order_id}",
-                true,
-                Vec::new(),
-            ),
-            sql_op(
-                "count_orders",
-                "mem_db",
-                "SELECT COUNT(*) AS cnt FROM test_orders",
-                false,
-                vec![CaptureRuleSpec {
-                    var: "remaining_rows".to_owned(),
-                    path: "$.rows[0].cnt".to_owned(),
-                }],
-            ),
-        ],
+        sets: vec![BankVariableSetSpec {
+            slug: "global".to_owned(),
+            name: "Global".to_owned(),
+            description: String::new(),
+            is_builtin: true,
+            variables: Vec::new(),
+            operations: vec![
+                sql_op(
+                    "create_orders_table",
+                    "mem_db",
+                    "CREATE TABLE IF NOT EXISTS test_orders (id TEXT PRIMARY KEY, sku TEXT NOT NULL, note TEXT NOT NULL)",
+                    true,
+                    Vec::new(),
+                ),
+                sql_op(
+                    "insert_seed_order",
+                    "mem_db",
+                    "INSERT INTO test_orders (id, sku, note) VALUES (${vars.seed_order_id}, ${vars.seed_sku}, 'seeded-by-setup')",
+                    true,
+                    Vec::new(),
+                ),
+                sql_op(
+                    "read_seed_order",
+                    "mem_db",
+                    "SELECT id, sku, note FROM test_orders WHERE id = ${vars.seed_order_id}",
+                    false,
+                    vec![
+                        CaptureRuleSpec {
+                            var: "captured_sku".to_owned(),
+                            path: "$.rows[0].sku".to_owned(),
+                            regex: None,
+                            target_set_slug: None,
+                        },
+                        CaptureRuleSpec {
+                            var: "captured_note".to_owned(),
+                            path: "$.rows[0].note".to_owned(),
+                            regex: None,
+                            target_set_slug: None,
+                        },
+                    ],
+                ),
+                sql_op(
+                    "cleanup_seed_order",
+                    "mem_db",
+                    "DELETE FROM test_orders WHERE id = ${vars.seed_order_id}",
+                    true,
+                    Vec::new(),
+                ),
+                sql_op(
+                    "count_orders",
+                    "mem_db",
+                    "SELECT COUNT(*) AS cnt FROM test_orders",
+                    false,
+                    vec![CaptureRuleSpec {
+                        var: "remaining_rows".to_owned(),
+                        path: "$.rows[0].cnt".to_owned(),
+                        regex: None,
+                        target_set_slug: None,
+                    }],
+                ),
+            ],
+        }],
     };
 
     let mut scenario_vars = BTreeMap::new();
@@ -643,11 +660,13 @@ async fn three_phase_multiproto_sqlite_scenario_e2e_and_junit_xml() {
                         var: "http_order_id".to_owned(),
                         source: "jsonpath".to_owned(),
                         expr: "$.order_id".to_owned(),
+                        target_set_slug: None,
                     },
                     ExtractRuleSpec {
                         var: "http_handler".to_owned(),
                         source: "header".to_owned(),
                         expr: "x-order-handler".to_owned(),
+                        target_set_slug: None,
                     },
                 ],
                 vec![
@@ -874,8 +893,9 @@ async fn three_phase_multiproto_sqlite_scenario_e2e_and_junit_xml() {
     // Verify teardown_steps actually deleted the seeded SQLite row.
     let ds = &bank.datasources[0];
     let count_op = bank
-        .operations
+        .sets
         .iter()
+        .flat_map(|s| s.operations.iter())
         .find(|op| op.key == "count_orders")
         .expect("count_orders op");
     let count_after_happy = executor
@@ -1468,35 +1488,43 @@ async fn sla_abort_on_breach_runs_sqlite_teardown_and_main_bank_pool_cap_guardra
         vec![CaptureRuleSpec {
             var: "cnt".to_owned(),
             path: "$.rows[0].cnt".to_owned(),
+            regex: None,
+            target_set_slug: None,
         }],
     );
     let abort_bank = BankSpec {
         datasources: vec![abort_ds.clone()],
-        variables: Vec::new(),
-        operations: vec![
-            sql_op(
-                "create_audit_table",
-                "audit_db",
-                "CREATE TABLE IF NOT EXISTS abort_audit (marker TEXT PRIMARY KEY)",
-                true,
-                Vec::new(),
-            ),
-            sql_op(
-                "insert_audit_marker",
-                "audit_db",
-                "INSERT INTO abort_audit (marker) VALUES ('active-run')",
-                true,
-                Vec::new(),
-            ),
-            sql_op(
-                "delete_audit_marker",
-                "audit_db",
-                "DELETE FROM abort_audit WHERE marker = 'active-run'",
-                true,
-                Vec::new(),
-            ),
-            count_audit_op.clone(),
-        ],
+        sets: vec![BankVariableSetSpec {
+            slug: "global".to_owned(),
+            name: "Global".to_owned(),
+            description: String::new(),
+            is_builtin: true,
+            variables: Vec::new(),
+            operations: vec![
+                sql_op(
+                    "create_audit_table",
+                    "audit_db",
+                    "CREATE TABLE IF NOT EXISTS abort_audit (marker TEXT PRIMARY KEY)",
+                    true,
+                    Vec::new(),
+                ),
+                sql_op(
+                    "insert_audit_marker",
+                    "audit_db",
+                    "INSERT INTO abort_audit (marker) VALUES ('active-run')",
+                    true,
+                    Vec::new(),
+                ),
+                sql_op(
+                    "delete_audit_marker",
+                    "audit_db",
+                    "DELETE FROM abort_audit WHERE marker = 'active-run'",
+                    true,
+                    Vec::new(),
+                ),
+                count_audit_op.clone(),
+            ],
+        }],
     };
 
     let abort_plan = LoadPlanSpec {
@@ -1597,40 +1625,48 @@ async fn sla_abort_on_breach_runs_sqlite_teardown_and_main_bank_pool_cap_guardra
     let main_bank_ds = sqlite_ds("main_db", "main_loop.sqlite");
     let main_bank = BankSpec {
         datasources: vec![main_bank_ds],
-        variables: Vec::new(),
-        operations: vec![
-            sql_op(
-                "setup_items_table",
-                "main_db",
-                "CREATE TABLE IF NOT EXISTS bench_items (id TEXT PRIMARY KEY, label TEXT NOT NULL)",
-                true,
-                Vec::new(),
-            ),
-            sql_op(
-                "seed_bench_item",
-                "main_db",
-                "INSERT INTO bench_items (id, label) VALUES ('item-a', 'alpha')",
-                true,
-                Vec::new(),
-            ),
-            sql_op(
-                "read_bench_item",
-                "main_db",
-                "SELECT id, label FROM bench_items WHERE id = 'item-a'",
-                false,
-                vec![CaptureRuleSpec {
-                    var: "item_label".to_owned(),
-                    path: "$.rows[0].label".to_owned(),
-                }],
-            ),
-            sql_op(
-                "cleanup_bench_item",
-                "main_db",
-                "DELETE FROM bench_items WHERE id = 'item-a'",
-                true,
-                Vec::new(),
-            ),
-        ],
+        sets: vec![BankVariableSetSpec {
+            slug: "global".to_owned(),
+            name: "Global".to_owned(),
+            description: String::new(),
+            is_builtin: true,
+            variables: Vec::new(),
+            operations: vec![
+                sql_op(
+                    "setup_items_table",
+                    "main_db",
+                    "CREATE TABLE IF NOT EXISTS bench_items (id TEXT PRIMARY KEY, label TEXT NOT NULL)",
+                    true,
+                    Vec::new(),
+                ),
+                sql_op(
+                    "seed_bench_item",
+                    "main_db",
+                    "INSERT INTO bench_items (id, label) VALUES ('item-a', 'alpha')",
+                    true,
+                    Vec::new(),
+                ),
+                sql_op(
+                    "read_bench_item",
+                    "main_db",
+                    "SELECT id, label FROM bench_items WHERE id = 'item-a'",
+                    false,
+                    vec![CaptureRuleSpec {
+                        var: "item_label".to_owned(),
+                        path: "$.rows[0].label".to_owned(),
+                        regex: None,
+                        target_set_slug: None,
+                    }],
+                ),
+                sql_op(
+                    "cleanup_bench_item",
+                    "main_db",
+                    "DELETE FROM bench_items WHERE id = 'item-a'",
+                    true,
+                    Vec::new(),
+                ),
+            ],
+        }],
     };
 
     let bank_plan = LoadPlanSpec {

@@ -1,11 +1,19 @@
 //! Contract and secret-hygiene validators for SimMock envelopes.
 
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+use regex::Regex;
 use serde_json::Value;
 use simmock_template::BilingualError;
 
 use crate::model::{
-    LoadReportEnvelope, SimMockProjectEnvelope, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
+    BankSpec, EnvironmentSpec, LoadReportEnvelope, PersonalSpaceEnvelope, SimMockProjectEnvelope,
+    BANK_SET_RESERVED_SLUGS, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
 };
+
+/// Canonical contract validation error type for `simmock-protocol`.
+pub type ProtocolError = BilingualError;
 
 const ALLOWED_SECRET_REF_SCHEMES: [&str; 4] = [
     "keychain://",
@@ -82,33 +90,53 @@ pub fn validate_project_json_secrets(raw: &Value) -> Result<(), BilingualError> 
     Ok(())
 }
 
-/// Validates that a [`SimMockProjectEnvelope`] uses the canonical `"simmock-project"`
-/// format marker and contains zero plaintext secrets in environment variables,
-/// bank variables, or datasource `secret_ref` entries.
+fn secret_template_ref_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^\$\{(?:env\.[A-Za-z_][A-Za-z0-9_]*|vars\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\}$",
+        )
+        .expect("secret template ref regex must compile")
+    })
+}
+
+/// Validates that a variable set slug matches `^[a-z_][a-z0-9_]*$` and is not a
+/// reserved top-level template namespace.
 ///
-/// Rejects any secret variable carrying `Some(...)` plaintext values and any datasource
-/// `secret_ref` that is blank, embeds inline `user:pass@` URI credentials, or lacks a
-/// recognized scheme (`keychain://`, `server-preset://`, `env://`, `vault://`) with
-/// [`BilingualError`] code `"protocol.secret_plaintext_forbidden"`.
-pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), BilingualError> {
-    if project.format != PROJECT_FORMAT {
-        return Err(BilingualError::new(
-            "protocol.invalid_format",
-            format!(
-                "项目契约 format 非法：期望 `{PROJECT_FORMAT}`，实际为 `{}`",
-                project.format
-            ),
-            format!(
-                "Invalid project contract format: expected `{PROJECT_FORMAT}`, got `{}`",
-                project.format
-            ),
+/// `"global"` is permitted here for built-in set validation; callers remain responsible
+/// for preventing duplicate `"global"` sets or deleting `is_builtin = true` sets.
+pub fn validate_bank_set_slug(slug: &str) -> Result<(), ProtocolError> {
+    let bytes = slug.as_bytes();
+    let valid_format = !bytes.is_empty()
+        && (bytes[0].is_ascii_lowercase() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_');
+
+    if !valid_format {
+        return Err(ProtocolError::new(
+            "protocol.invalid_bank_set_slug",
+            format!("变量集 slug `{slug}` 非法，仅允许匹配 ^[a-z_][a-z0-9_]*$"),
+            format!("Invalid bank variable set slug `{slug}`; must match ^[a-z_][a-z0-9_]*$"),
         ));
     }
 
-    for env in &project.environments {
+    if BANK_SET_RESERVED_SLUGS.contains(&slug) {
+        return Err(ProtocolError::new(
+            "protocol.invalid_bank_set_slug",
+            format!("变量集 slug `{slug}` 属于保留命名空间，禁止使用"),
+            format!("Bank variable set slug `{slug}` is a reserved namespace and cannot be used"),
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_environment_secrets(environments: &[EnvironmentSpec]) -> Result<(), ProtocolError> {
+    for env in environments {
         for var in &env.variables {
             if var.is_secret && var.default_value.is_some() {
-                return Err(BilingualError::new(
+                return Err(ProtocolError::new(
                     "protocol.secret_plaintext_forbidden",
                     format!(
                         "环境变量 `{}.{}` 标记为密钥，禁止包含明文 default_value",
@@ -122,27 +150,41 @@ pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), 
             }
         }
     }
+    Ok(())
+}
 
-    for var in &project.bank.variables {
-        if var.is_secret && var.value.is_some() {
-            return Err(BilingualError::new(
-                "protocol.secret_plaintext_forbidden",
-                format!(
-                    "数据银行变量 `{}` 标记为密钥，禁止包含明文 value",
-                    var.key
-                ),
-                format!(
-                    "Bank variable `{}` is marked as secret and must not carry a plaintext value",
-                    var.key
-                ),
+fn validate_bank_secrets(bank: &BankSpec) -> Result<(), ProtocolError> {
+    let mut seen_slugs = BTreeSet::new();
+    for set in &bank.sets {
+        validate_bank_set_slug(&set.slug)?;
+        if !seen_slugs.insert(set.slug.as_str()) {
+            return Err(ProtocolError::new(
+                "protocol.duplicate_bank_set_slug",
+                format!("检测到重复的变量集 slug：`{}`", set.slug),
+                format!("Duplicate bank variable set slug detected: `{}`", set.slug),
             ));
+        }
+        for var in &set.variables {
+            if var.is_secret && var.value.is_some() {
+                return Err(ProtocolError::new(
+                    "protocol.secret_plaintext_forbidden",
+                    format!(
+                        "数据银行变量 `{}.{}` 标记为密钥，禁止包含明文 value",
+                        set.slug, var.key
+                    ),
+                    format!(
+                        "Bank variable `{}.{}` is marked as secret and must not carry a plaintext value",
+                        set.slug, var.key
+                    ),
+                ));
+            }
         }
     }
 
-    for ds in &project.bank.datasources {
+    for ds in &bank.datasources {
         if let Some(raw_ref) = &ds.secret_ref {
             if raw_ref.trim().is_empty() {
-                return Err(BilingualError::new(
+                return Err(ProtocolError::new(
                     "protocol.secret_plaintext_forbidden",
                     format!("数据源 `{}` 的 secret_ref 不能为空白字符串", ds.key),
                     format!(
@@ -152,7 +194,7 @@ pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), 
                 ));
             }
             if has_inline_uri_credentials(raw_ref) {
-                return Err(BilingualError::new(
+                return Err(ProtocolError::new(
                     "protocol.secret_plaintext_forbidden",
                     format!(
                         "数据源 `{}` 的 secret_ref 禁止内联明文凭据 URI",
@@ -170,7 +212,7 @@ pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), 
             match matched_scheme {
                 Some(scheme) if !raw_ref[scheme.len()..].trim().is_empty() => {}
                 _ => {
-                    return Err(BilingualError::new(
+                    return Err(ProtocolError::new(
                         "protocol.secret_plaintext_forbidden",
                         format!(
                             "数据源 `{}` 的 secret_ref 必须以受支持的密钥引用协议前缀开头（keychain://、server-preset://、env://、vault://），禁止直接填写明文",
@@ -187,6 +229,81 @@ pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), 
     }
 
     Ok(())
+}
+
+fn validate_auth_credential_ref(
+    request_id: &str,
+    field: &str,
+    value: Option<&str>,
+) -> Result<(), ProtocolError> {
+    let Some(raw) = value else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if secret_template_ref_regex().is_match(trimmed) {
+        return Ok(());
+    }
+    Err(ProtocolError::new(
+        "protocol.secret_plaintext_forbidden",
+        format!(
+            "个人请求 `{request_id}` 的鉴权字段 `{field}` 禁止保存明文凭据，请改用 ${{env.*}} 或 ${{vars.*}} 引用"
+        ),
+        format!(
+            "Personal request `{request_id}` auth field `{field}` must not contain plaintext credentials; use ${{env.*}} or ${{vars.*}} references"
+        ),
+    ))
+}
+
+/// Validates that a [`SimMockProjectEnvelope`] uses the canonical `"simmock-project"`
+/// format marker, valid unique bank variable set slugs, and zero plaintext secrets in
+/// environment variables, bank variables, or datasource `secret_ref` entries.
+pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), ProtocolError> {
+    if project.format != PROJECT_FORMAT {
+        return Err(ProtocolError::new(
+            "protocol.invalid_format",
+            format!(
+                "项目契约 format 非法：期望 `{PROJECT_FORMAT}`，实际为 `{}`",
+                project.format
+            ),
+            format!(
+                "Invalid project contract format: expected `{PROJECT_FORMAT}`, got `{}`",
+                project.format
+            ),
+        ));
+    }
+
+    validate_environment_secrets(&project.environments)?;
+    validate_bank_secrets(&project.bank)?;
+    Ok(())
+}
+
+/// Validates that a [`PersonalSpaceEnvelope`] contains zero plaintext secrets in
+/// saved request authentication credentials, environment variables, bank variables,
+/// or datasource `secret_ref` entries, and that all bank variable set slugs are valid.
+pub fn validate_personal_space_secrets(space: &PersonalSpaceEnvelope) -> Result<(), ProtocolError> {
+    for req in &space.requests {
+        validate_auth_credential_ref(&req.id, "auth.token", req.auth.token.as_deref())?;
+        validate_auth_credential_ref(&req.id, "auth.password", req.auth.password.as_deref())?;
+        validate_auth_credential_ref(
+            &req.id,
+            "auth.api_key_value",
+            req.auth.api_key_value.as_deref(),
+        )?;
+    }
+
+    validate_environment_secrets(&space.environments)?;
+    validate_bank_secrets(&space.bank)?;
+    Ok(())
+}
+
+/// Strips device-local fields from a [`PersonalSpaceEnvelope`] before syncing across devices.
+pub fn sanitize_personal_space_for_sync(space: &mut PersonalSpaceEnvelope) {
+    for req in &mut space.requests {
+        req.binary_file_path = None;
+    }
 }
 
 /// Validates that a [`LoadReportEnvelope`] carries the canonical `"simmock-load-report"`

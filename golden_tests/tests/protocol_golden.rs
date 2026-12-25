@@ -5,16 +5,18 @@ use serde_json::{json, Value};
 use simmock_matcher::{MatchMode, MatchType};
 use simmock_protocol::codegen::contains_forbidden_version_token;
 use simmock_protocol::{
-    api_canonical_sha256, bank_canonical_sha256, canonical_sha256, classify_three_way,
-    compute_project_sync_plan, detect_import_format, environment_canonical_sha256,
-    export_api_to_curl, export_native_json, export_openapi_json, export_openapi_yaml,
-    export_postman_collection, export_proto, import_auto, import_curl, import_har,
-    import_native_json, import_openapi, import_postman_collection, import_postman_environment,
-    import_proto, load_plan_canonical_sha256, parse_curl, project_canonical_sha256,
-    scenario_canonical_sha256, validate_project_secrets, ApiSpec, AssetKind, BankSpec,
-    DataSourceSpec, DataSourceType, EnvVariableSpec, EnvironmentScope, EnvironmentSpec,
-    GrpcCallType, ImportFormat, ImportOptions, ImportWarningSeverity, LoadPlanSpec, LoadProfileMode, LoadProfileSpec, ProjectMeta, ProtocolKind, ScenarioSpec,
-    SimMockProjectEnvelope, SyncAction, SyncConflictStatus, SyncEntityKind, PROJECT_FORMAT,
+    api_canonical_sha256, bank_datasource_canonical_sha256, bank_set_canonical_sha256,
+    canonical_sha256, classify_three_way, compute_project_sync_plan, detect_import_format,
+    environment_canonical_sha256, export_api_to_curl, export_native_json, export_openapi_json,
+    export_openapi_yaml, export_postman_collection, export_proto, import_auto, import_curl,
+    import_har, import_native_json, import_openapi, import_postman_collection,
+    import_postman_environment, import_proto, load_plan_canonical_sha256, parse_curl,
+    project_canonical_sha256, scenario_canonical_sha256, validate_project_secrets, ApiSpec,
+    AssetKind, BankSpec, BankVariableSetSpec, DataSourceSpec, DataSourceType, EnvVariableSpec,
+    EnvironmentScope, EnvironmentSpec, GrpcCallType, ImportFormat, ImportOptions,
+    ImportWarningSeverity, LoadPlanSpec, LoadProfileMode, LoadProfileSpec, ProjectMeta,
+    ProtocolKind, ScenarioSpec, SimMockProjectEnvelope, SyncAction, SyncConflictStatus,
+    SyncEntityKind, PROJECT_FORMAT,
 };
 use simmock_template::BilingualError;
 
@@ -248,8 +250,14 @@ fn sync_base_project() -> SimMockProjectEnvelope {
                 secret_ref: Some("server-preset://qa-pg".to_string()),
                 is_enabled: true,
             }],
-            variables: Vec::new(),
-            operations: Vec::new(),
+            sets: vec![BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: Vec::new(),
+                operations: Vec::new(),
+            }],
         },
         scenarios: vec![ScenarioSpec {
             id: "scn-order".to_string(),
@@ -338,7 +346,14 @@ fn three_way_sync_matrix_and_dual_track_scoping_golden() {
         "env:staging".to_string(),
         environment_canonical_sha256(&base.environments[1]).unwrap(),
     );
-    base_hashes.insert("bank:bank".to_string(), bank_canonical_sha256(&base.bank).unwrap());
+    base_hashes.insert(
+        "bank_ds:ds-preset-pg".to_string(),
+        bank_datasource_canonical_sha256(&base.bank.datasources[0]).unwrap(),
+    );
+    base_hashes.insert(
+        "bank_set:global".to_string(),
+        bank_set_canonical_sha256(&base.bank.sets[0]).unwrap(),
+    );
     for api in &base.apis {
         let key = format!("api:http:{}:{}", api.method, api.path);
         base_hashes.insert(key, api_canonical_sha256(api).unwrap());
@@ -387,11 +402,17 @@ fn three_way_sync_matrix_and_dual_track_scoping_golden() {
     assert_eq!(staging_env.status, SyncConflictStatus::RemoteModified);
     assert_eq!(staging_env.action, SyncAction::Pull);
 
-    let bank_item = find_item("bank:bank");
-    assert_eq!(bank_item.kind, SyncEntityKind::Bank);
-    assert!(bank_item.readonly_server_managed);
-    assert_eq!(bank_item.status, SyncConflictStatus::Unchanged);
-    assert_eq!(bank_item.action, SyncAction::Skip);
+    let bank_ds_item = find_item("bank_ds:ds-preset-pg");
+    assert_eq!(bank_ds_item.kind, SyncEntityKind::BankDatasource);
+    assert!(bank_ds_item.readonly_server_managed);
+    assert_eq!(bank_ds_item.status, SyncConflictStatus::Unchanged);
+    assert_eq!(bank_ds_item.action, SyncAction::Skip);
+
+    let bank_set_item = find_item("bank_set:global");
+    assert_eq!(bank_set_item.kind, SyncEntityKind::BankSet);
+    assert!(!bank_set_item.readonly_server_managed);
+    assert_eq!(bank_set_item.status, SyncConflictStatus::Unchanged);
+    assert_eq!(bank_set_item.action, SyncAction::Skip);
 
     assert_eq!(
         (
@@ -426,7 +447,7 @@ fn three_way_sync_matrix_and_dual_track_scoping_golden() {
     assert_eq!(conflict_item.action, SyncAction::ResolveConflict);
     assert_ne!(conflict_item.local_hash, conflict_item.remote_hash);
 
-    assert_eq!(plan.unchanged_count, 5);
+    assert_eq!(plan.unchanged_count, 6);
     assert_eq!(plan.push_count, 1);
     assert_eq!(plan.pull_count, 2);
     assert_eq!(plan.converged_count, 1);

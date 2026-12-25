@@ -37,8 +37,8 @@ use simmock_matcher::{
     WsFrameMessage, WsHandshakeRequest, WsHandshakeRule, WsMessageRule, WsRulesConfig,
 };
 use simmock_protocol::{
-    ApiSpec, AssetKind, AssetManifestEntry, BankVariableScope, ExampleStub, GrpcCallType,
-    ProtocolKind, SimMockProjectEnvelope, SseEventSpec, WsFrameSpec, WsFrameType, WsRulesSpec,
+    ApiSpec, AssetKind, AssetManifestEntry, ExampleStub, GrpcCallType, ProtocolKind,
+    SimMockProjectEnvelope, SseEventSpec, WsFrameSpec, WsFrameType, WsRulesSpec,
 };
 use simmock_template::{
     build_template_context, extract_client_ip_from_headers, mock_error_json, parse_request_body,
@@ -3755,10 +3755,12 @@ fn resolve_active_env_vars(
 ) -> BTreeMap<String, Value> {
     let mut vars = BTreeMap::new();
 
-    for bank_var in &project.bank.variables {
-        if bank_var.scope == BankVariableScope::Global && !bank_var.is_secret {
-            if let Some(val) = &bank_var.value {
-                vars.insert(bank_var.name.clone(), Value::String(val.clone()));
+    if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
+        for bank_var in &global_set.variables {
+            if !bank_var.is_secret {
+                if let Some(val) = &bank_var.value {
+                    vars.insert(bank_var.name.clone(), Value::String(val.clone()));
+                }
             }
         }
     }

@@ -183,12 +183,14 @@ impl RemoteWorkerRuntimeContext {
         max_bank_connections: u32,
     ) -> Result<Self, BilingualError> {
         validate_project_secrets(&project)?;
-        for bank_var in &project.bank.variables {
-            if bank_var.is_secret {
-                initial_vars.remove(bank_var.key.trim());
-                let name = bank_var.name.trim();
-                if !name.is_empty() {
-                    initial_vars.remove(name);
+        for set in &project.bank.sets {
+            for bank_var in &set.variables {
+                if bank_var.is_secret {
+                    initial_vars.remove(bank_var.key.trim());
+                    let name = bank_var.name.trim();
+                    if !name.is_empty() {
+                        initial_vars.remove(name);
+                    }
                 }
             }
         }
@@ -1867,7 +1869,7 @@ mod tests {
     #[test]
     fn sanitized_context_strips_secret_variables_from_initial_vars() {
         use simmock_protocol::{
-            BankSpec, BankVariableScope, BankVariableSpec, EnvVariableSpec, EnvironmentScope,
+            BankSpec, BankVariableSetSpec, BankVariableSpec, EnvVariableSpec, EnvironmentScope,
             EnvironmentSpec, ProjectMeta, PROJECT_FORMAT,
         };
 
@@ -1907,14 +1909,19 @@ mod tests {
             }],
             apis: Vec::new(),
             bank: BankSpec {
-                variables: vec![BankVariableSpec {
-                    key: "db_pwd".to_owned(),
-                    name: "DB_PASS".to_owned(),
-                    scope: BankVariableScope::Global,
-                    api_key: None,
-                    value: None,
-                    is_secret: true,
-                    source: String::new(),
+                sets: vec![BankVariableSetSpec {
+                    slug: "global".to_owned(),
+                    name: "Global".to_owned(),
+                    description: String::new(),
+                    is_builtin: true,
+                    variables: vec![BankVariableSpec {
+                        key: "db_pwd".to_owned(),
+                        name: "DB_PASS".to_owned(),
+                        value: None,
+                        is_secret: true,
+                        source: String::new(),
+                    }],
+                    operations: Vec::new(),
                 }],
                 ..BankSpec::default()
             },

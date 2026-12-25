@@ -202,20 +202,79 @@
       ],
       "type": "object"
     },
+    "BankHttpConfigSpec": {
+      "description": "HTTP request configuration attached to a [`BankOperationSpec`] when `op_type == HttpCall`.",
+      "properties": {
+        "body": {
+          "description": "Optional request body template.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "follow_redirects": {
+          "default": false,
+          "description": "Whether HTTP redirects should be followed automatically.",
+          "type": "boolean"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Request headers template map.",
+          "type": "object"
+        },
+        "method": {
+          "description": "HTTP method (`GET`, `POST`, etc.).",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "description": "Optional HTTP-specific request timeout override in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "Target URL template (may reference `${env.*}` or `${vars.*}`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "url"
+      ],
+      "type": "object"
+    },
     "BankOperationSpec": {
-      "description": "Named database or Redis operation registered in the data bank.",
+      "description": "Named database, Redis, or HTTP operation registered inside a [`BankVariableSetSpec`].",
       "properties": {
         "capture_rules": {
           "default": [],
-          "description": "Rules capturing output columns/fields into scenario variables.",
+          "description": "Rules capturing output columns/fields into scenario or bank set variables.",
           "items": {
             "$ref": "#/definitions/CaptureRuleSpec"
           },
           "type": "array"
         },
         "datasource_key": {
-          "description": "Target [`DataSourceSpec`] key.",
+          "default": "",
+          "description": "Target [`DataSourceSpec`] key (unused/empty when `op_type == HttpCall`).",
           "type": "string"
+        },
+        "http_config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BankHttpConfigSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "HTTP request configuration when `op_type == BankOperationType::HttpCall`."
         },
         "is_write": {
           "default": false,
@@ -245,7 +304,7 @@
               "$ref": "#/definitions/BankOperationType"
             }
           ],
-          "description": "Execution engine kind (`\"db_query\"` or `\"redis_cmd\"`)."
+          "description": "Execution engine kind (`\"db_query\"`, `\"redis_cmd\"`, or `\"http_call\"`)."
         },
         "redis_args": {
           "description": "Redis command arguments when `op_type == BankOperationType::RedisCmd`.",
@@ -280,7 +339,6 @@
         }
       },
       "required": [
-        "datasource_key",
         "key",
         "name",
         "op_type"
@@ -288,7 +346,7 @@
       "type": "object"
     },
     "BankOperationType": {
-      "description": "Kind of operation executed against a [`DataSourceSpec`].",
+      "description": "Kind of operation executed by a [`BankOperationSpec`].",
       "oneOf": [
         {
           "description": "Parameterized SQL query executed against MySQL/PostgreSQL/SQLite.",
@@ -303,11 +361,18 @@
             "redis_cmd"
           ],
           "type": "string"
+        },
+        {
+          "description": "Outbound HTTP request operation returning captured values.",
+          "enum": [
+            "http_call"
+          ],
+          "type": "string"
         }
       ]
     },
     "BankSpec": {
-      "description": "Project data bank container for datasources, shared variables, and operations.",
+      "description": "Project data bank container for datasources and named variable sets.",
       "properties": {
         "datasources": {
           "default": [],
@@ -317,82 +382,76 @@
           },
           "type": "array"
         },
-        "operations": {
+        "sets": {
           "default": [],
-          "description": "Named SQL and Redis operations callable from scenario steps.",
+          "description": "Named variable sets owning scoped variables and operations (including built-in `\"global\"`).",
           "items": {
-            "$ref": "#/definitions/BankOperationSpec"
-          },
-          "type": "array"
-        },
-        "variables": {
-          "default": [],
-          "description": "Reusable bank variables.",
-          "items": {
-            "$ref": "#/definitions/BankVariableSpec"
+            "$ref": "#/definitions/BankVariableSetSpec"
           },
           "type": "array"
         }
       },
       "type": "object"
     },
-    "BankVariableScope": {
-      "description": "Visibility scope of a [`BankVariableSpec`].",
-      "oneOf": [
-        {
-          "description": "Shared globally across the project.",
-          "enum": [
-            "global"
-          ],
+    "BankVariableSetSpec": {
+      "description": "Named variable set inside a [`BankSpec`] owning variables and operations.",
+      "properties": {
+        "description": {
+          "default": "",
+          "description": "Optional variable set description.",
           "type": "string"
         },
-        {
-          "description": "Bound to a specific API key.",
-          "enum": [
-            "api"
-          ],
+        "is_builtin": {
+          "default": false,
+          "description": "Marks the built-in `\"global\"` set (cannot be deleted or duplicated).",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Human-readable set display name.",
           "type": "string"
         },
-        {
-          "description": "Bound to a scenario execution scope.",
-          "enum": [
-            "scenario"
-          ],
+        "operations": {
+          "default": [],
+          "description": "Named DB, Redis, and HTTP operations owned by this set.",
+          "items": {
+            "$ref": "#/definitions/BankOperationSpec"
+          },
+          "type": "array"
+        },
+        "slug": {
+          "description": "Stable slug identifier used in templates (`${vars.<slug>.<name>}`).",
           "type": "string"
+        },
+        "variables": {
+          "default": [],
+          "description": "Variables owned by this set.",
+          "items": {
+            "$ref": "#/definitions/BankVariableSpec"
+          },
+          "type": "array"
         }
-      ]
+      },
+      "required": [
+        "name",
+        "slug"
+      ],
+      "type": "object"
     },
     "BankVariableSpec": {
-      "description": "Reusable variable stored in the project data bank.",
+      "description": "Reusable variable owned by a [`BankVariableSetSpec`].",
       "properties": {
-        "api_key": {
-          "default": null,
-          "description": "Optional API key binding when `scope == BankVariableScope::Api`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "is_secret": {
           "default": false,
           "description": "Marks this bank variable as a secret.",
           "type": "boolean"
         },
         "key": {
-          "description": "Unique bank variable key.",
+          "description": "Unique bank variable key within its enclosing set.",
           "type": "string"
         },
         "name": {
-          "description": "Variable symbol name used in templates (`${vars.*}`).",
+          "description": "Variable symbol name used in templates (`${vars.<set_slug>.<name>}`).",
           "type": "string"
-        },
-        "scope": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/BankVariableScope"
-            }
-          ],
-          "description": "Variable visibility scope."
         },
         "source": {
           "default": "",
@@ -410,17 +469,30 @@
       },
       "required": [
         "key",
-        "name",
-        "scope"
+        "name"
       ],
       "type": "object"
     },
     "CaptureRuleSpec": {
-      "description": "Variable extraction rule binding a query result path to a named variable.",
+      "description": "Variable extraction rule binding a query or HTTP result path to a named variable.",
       "properties": {
         "path": {
           "description": "JSONPath / result selector expression.",
           "type": "string"
+        },
+        "regex": {
+          "description": "Optional regex post-extraction pattern applied to the selected value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_set_slug": {
+          "description": "Optional target variable set slug (defaults to owning set slug when `None`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "var": {
           "description": "Destination variable name.",
@@ -840,7 +912,7 @@
       "type": "object"
     },
     "ExtractRuleSpec": {
-      "description": "Extraction rule pulling a value from a step response into scenario state.",
+      "description": "Extraction rule pulling a value from a step response into scenario or bank set state.",
       "properties": {
         "expr": {
           "description": "Selector expression evaluated against the step output.",
@@ -849,6 +921,13 @@
         "source": {
           "description": "Extraction source (`\"jsonpath\"`, `\"header\"`, `\"regex\"`, etc.).",
           "type": "string"
+        },
+        "target_set_slug": {
+          "description": "Optional target variable set slug (writes to scenario scope when `None`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "var": {
           "description": "Destination variable name.",
@@ -1456,6 +1535,13 @@
             "null"
           ]
         },
+        "target_set_slug": {
+          "description": "Optional target variable set slug when `kind == ScenarioStepKind::SetVar` (defaults to `\"global\"` when `None`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "value": {
           "description": "Expression or literal value assigned when `kind == ScenarioStepKind::SetVar`."
         },
@@ -1768,8 +1854,7 @@
       ],
       "default": {
         "datasources": [],
-        "operations": [],
-        "variables": []
+        "sets": []
       },
       "description": "Shared data bank datasources, variables, and operations."
     },

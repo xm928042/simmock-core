@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use simmock_matcher::WsFrameMessage;
 use simmock_protocol::{
-    ApiSpec, BankVariableScope, EnvironmentSpec, GrpcCallType, ProtocolKind, ScenarioSpec,
-    ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
+    ApiSpec, EnvironmentSpec, GrpcCallType, ProtocolKind, ScenarioSpec, ScenarioStepKind,
+    ScenarioStepSpec, SimMockProjectEnvelope,
 };
 use simmock_template::{
     BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine,
@@ -262,11 +262,13 @@ impl SecretTracker {
             tracker.keys.extend(extra.iter().cloned());
         }
 
-        for bank_var in &project.bank.variables {
-            if bank_var.scope == BankVariableScope::Global && bank_var.is_secret {
-                let symbol = bank_variable_symbol(bank_var);
-                tracker.keys.insert(symbol.to_owned());
-                tracker.keys.insert(bank_var.key.clone());
+        if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
+            for bank_var in &global_set.variables {
+                if bank_var.is_secret {
+                    let symbol = bank_variable_symbol(bank_var);
+                    tracker.keys.insert(symbol.to_owned());
+                    tracker.keys.insert(bank_var.key.clone());
+                }
             }
         }
 
@@ -533,36 +535,36 @@ impl ScenarioExecutor {
         let mut tracker = SecretTracker::default();
 
         // 1. Global Data Bank variables (lowest precedence)
-        for bank_var in &self.config.project.bank.variables {
-            if bank_var.scope != BankVariableScope::Global {
-                continue;
-            }
-            let symbol = bank_variable_symbol(bank_var).to_owned();
-            if bank_var.is_secret {
-                tracker.register_secret_key(symbol.clone(), None);
-                tracker.register_secret_key(bank_var.key.clone(), None);
-                let primary_ref = format!("bank/{}", bank_var.key);
-                let mut resolved = self
-                    .config
-                    .secret_provider
-                    .get_secret(&primary_ref)
-                    .await
-                    .map_err(|err| tracker.scrub_error(err))?;
-                if resolved.is_none() && symbol != bank_var.key {
-                    let fallback_ref = format!("bank/{symbol}");
-                    resolved = self
+        if let Some(global_set) = self.config.project.bank.sets.iter().find(|s| s.slug == "global")
+        {
+            for bank_var in &global_set.variables {
+                let symbol = bank_variable_symbol(bank_var).to_owned();
+                if bank_var.is_secret {
+                    tracker.register_secret_key(symbol.clone(), None);
+                    tracker.register_secret_key(bank_var.key.clone(), None);
+                    let primary_ref = format!("bank/{}", bank_var.key);
+                    let mut resolved = self
                         .config
                         .secret_provider
-                        .get_secret(&fallback_ref)
+                        .get_secret(&primary_ref)
                         .await
                         .map_err(|err| tracker.scrub_error(err))?;
+                    if resolved.is_none() && symbol != bank_var.key {
+                        let fallback_ref = format!("bank/{symbol}");
+                        resolved = self
+                            .config
+                            .secret_provider
+                            .get_secret(&fallback_ref)
+                            .await
+                            .map_err(|err| tracker.scrub_error(err))?;
+                    }
+                    if let Some(secret) = resolved {
+                        tracker.register_secret_key(symbol.clone(), Some(&secret));
+                        vars.insert(symbol, Value::String(secret));
+                    }
+                } else if let Some(val) = &bank_var.value {
+                    vars.insert(symbol, Value::String(val.clone()));
                 }
-                if let Some(secret) = resolved {
-                    tracker.register_secret_key(symbol.clone(), Some(&secret));
-                    vars.insert(symbol, Value::String(secret));
-                }
-            } else if let Some(val) = &bank_var.value {
-                vars.insert(symbol, Value::String(val.clone()));
             }
         }
 
@@ -1514,8 +1516,9 @@ impl ScenarioExecutor {
             .config
             .project
             .bank
-            .operations
+            .sets
             .iter()
+            .flat_map(|s| s.operations.iter())
             .find(|o| o.key == op_key)
         else {
             let err = tracker.scrub_error(error::scenario_failed(
@@ -2470,11 +2473,11 @@ mod tests {
     use serde_json::json;
     use simmock_matcher::{MatchMode, MatchOperator, MatchType};
     use simmock_protocol::{
-        ApiSpec, AssertionSpec, BankOperationSpec, BankOperationType, BankSpec, BankVariableScope,
-        BankVariableSpec, CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvVariableSpec,
-        EnvironmentScope, EnvironmentSpec, ExampleStub, ExtractRuleSpec, GrpcCallType,
-        GrpcMethodSpec, ProjectMeta, ProtocolKind, SseEventSpec, WsFrameSpec, WsFrameType,
-        WsOnMessageRule, WsRulesSpec, PROJECT_FORMAT,
+        ApiSpec, AssertionSpec, BankOperationSpec, BankOperationType, BankSpec,
+        BankVariableSetSpec, BankVariableSpec, CaptureRuleSpec, DataSourceSpec, DataSourceType,
+        EnvVariableSpec, EnvironmentScope, EnvironmentSpec, ExampleStub, ExtractRuleSpec,
+        GrpcCallType, GrpcMethodSpec, ProjectMeta, ProtocolKind, SseEventSpec, WsFrameSpec,
+        WsFrameType, WsOnMessageRule, WsRulesSpec, PROJECT_FORMAT,
     };
     use simmock_template::DesktopLocalPolicy;
 
@@ -2579,6 +2582,7 @@ service Commerce {
             sql_text: Some(sql.to_owned()),
             redis_command: None,
             redis_args: None,
+            http_config: None,
             timeout_ms: 5_000,
             max_rows: Some(100),
             is_write,
@@ -2635,6 +2639,7 @@ service Commerce {
             override_body: None,
             var_name: None,
             value: None,
+            target_set_slug: None,
             delay_ms: None,
             extract: Vec::new(),
             assertions: Vec::new(),
@@ -2691,50 +2696,60 @@ service Commerce {
 
         let bank = BankSpec {
             datasources: vec![sqlite_ds("local_db")],
-            variables: Vec::new(),
-            operations: vec![
-                sql_op(
-                    "create_table",
-                    "local_db",
-                    "CREATE TABLE orders (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
-                    true,
-                    Vec::new(),
-                ),
-                sql_op(
-                    "seed_row",
-                    "local_db",
-                    "INSERT INTO orders (id, sku) VALUES (1, ${vars.seed_sku})",
-                    true,
-                    Vec::new(),
-                ),
-                sql_op(
-                    "read_row",
-                    "local_db",
-                    "SELECT sku FROM orders WHERE id = 1",
-                    false,
-                    vec![CaptureRuleSpec {
-                        var: "db_sku".to_owned(),
-                        path: "$.rows[0].sku".to_owned(),
-                    }],
-                ),
-                sql_op(
-                    "delete_row",
-                    "local_db",
-                    "DELETE FROM orders WHERE id = 1",
-                    true,
-                    Vec::new(),
-                ),
-                sql_op(
-                    "count_rows",
-                    "local_db",
-                    "SELECT COUNT(*) AS cnt FROM orders",
-                    false,
-                    vec![CaptureRuleSpec {
-                        var: "remaining_rows".to_owned(),
-                        path: "$.rows[0].cnt".to_owned(),
-                    }],
-                ),
-            ],
+            sets: vec![BankVariableSetSpec {
+                slug: "global".to_owned(),
+                name: "Global".to_owned(),
+                description: String::new(),
+                is_builtin: true,
+                variables: Vec::new(),
+                operations: vec![
+                    sql_op(
+                        "create_table",
+                        "local_db",
+                        "CREATE TABLE orders (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
+                        true,
+                        Vec::new(),
+                    ),
+                    sql_op(
+                        "seed_row",
+                        "local_db",
+                        "INSERT INTO orders (id, sku) VALUES (1, ${vars.seed_sku})",
+                        true,
+                        Vec::new(),
+                    ),
+                    sql_op(
+                        "read_row",
+                        "local_db",
+                        "SELECT sku FROM orders WHERE id = 1",
+                        false,
+                        vec![CaptureRuleSpec {
+                            var: "db_sku".to_owned(),
+                            path: "$.rows[0].sku".to_owned(),
+                            regex: None,
+                            target_set_slug: None,
+                        }],
+                    ),
+                    sql_op(
+                        "delete_row",
+                        "local_db",
+                        "DELETE FROM orders WHERE id = 1",
+                        true,
+                        Vec::new(),
+                    ),
+                    sql_op(
+                        "count_rows",
+                        "local_db",
+                        "SELECT COUNT(*) AS cnt FROM orders",
+                        false,
+                        vec![CaptureRuleSpec {
+                            var: "remaining_rows".to_owned(),
+                            path: "$.rows[0].cnt".to_owned(),
+                            regex: None,
+                            target_set_slug: None,
+                        }],
+                    ),
+                ],
+            }],
         };
 
         let scenario = ScenarioSpec {
@@ -2778,11 +2793,13 @@ service Commerce {
                             var: "order_id".to_owned(),
                             source: "jsonpath".to_owned(),
                             expr: "$.order_id".to_owned(),
+                            target_set_slug: None,
                         },
                         ExtractRuleSpec {
                             var: "trace_id".to_owned(),
                             source: "header".to_owned(),
                             expr: "x-trace-id".to_owned(),
+                            target_set_slug: None,
                         },
                     ],
                     assertions: vec![
@@ -2861,47 +2878,55 @@ service Commerce {
     async fn guaranteed_teardown_executes_after_main_assertion_failure() {
         let bank = BankSpec {
             datasources: vec![sqlite_ds("local_db")],
-            variables: Vec::new(),
-            operations: vec![
-                sql_op(
-                    "create_table",
-                    "local_db",
-                    "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
-                    true,
-                    Vec::new(),
-                ),
-                sql_op(
-                    "seed_item",
-                    "local_db",
-                    "INSERT INTO items (id, name) VALUES (1, 'fixture')",
-                    true,
-                    Vec::new(),
-                ),
-                sql_op(
-                    "check_item",
-                    "local_db",
-                    "SELECT name FROM items WHERE id = 1",
-                    false,
-                    Vec::new(),
-                ),
-                sql_op(
-                    "cleanup_item",
-                    "local_db",
-                    "DELETE FROM items WHERE id = 1",
-                    true,
-                    Vec::new(),
-                ),
-                sql_op(
-                    "count_items",
-                    "local_db",
-                    "SELECT COUNT(*) AS cnt FROM items",
-                    false,
-                    vec![CaptureRuleSpec {
-                        var: "cnt_after_teardown".to_owned(),
-                        path: "$.rows[0].cnt".to_owned(),
-                    }],
-                ),
-            ],
+            sets: vec![BankVariableSetSpec {
+                slug: "global".to_owned(),
+                name: "Global".to_owned(),
+                description: String::new(),
+                is_builtin: true,
+                variables: Vec::new(),
+                operations: vec![
+                    sql_op(
+                        "create_table",
+                        "local_db",
+                        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
+                        true,
+                        Vec::new(),
+                    ),
+                    sql_op(
+                        "seed_item",
+                        "local_db",
+                        "INSERT INTO items (id, name) VALUES (1, 'fixture')",
+                        true,
+                        Vec::new(),
+                    ),
+                    sql_op(
+                        "check_item",
+                        "local_db",
+                        "SELECT name FROM items WHERE id = 1",
+                        false,
+                        Vec::new(),
+                    ),
+                    sql_op(
+                        "cleanup_item",
+                        "local_db",
+                        "DELETE FROM items WHERE id = 1",
+                        true,
+                        Vec::new(),
+                    ),
+                    sql_op(
+                        "count_items",
+                        "local_db",
+                        "SELECT COUNT(*) AS cnt FROM items",
+                        false,
+                        vec![CaptureRuleSpec {
+                            var: "cnt_after_teardown".to_owned(),
+                            path: "$.rows[0].cnt".to_owned(),
+                            regex: None,
+                            target_set_slug: None,
+                        }],
+                    ),
+                ],
+            }],
         };
 
         let scenario = ScenarioSpec {
@@ -3140,16 +3165,20 @@ service Commerce {
             vec![api],
             BankSpec {
                 datasources: Vec::new(),
-                variables: vec![BankVariableSpec {
-                    key: "bank_key".to_owned(),
-                    name: "BANK_SECRET".to_owned(),
-                    scope: BankVariableScope::Global,
-                    api_key: None,
-                    value: None,
-                    is_secret: true,
-                    source: "manual".to_owned(),
+                sets: vec![BankVariableSetSpec {
+                    slug: "global".to_owned(),
+                    name: "Global".to_owned(),
+                    description: String::new(),
+                    is_builtin: true,
+                    variables: vec![BankVariableSpec {
+                        key: "bank_key".to_owned(),
+                        name: "BANK_SECRET".to_owned(),
+                        value: None,
+                        is_secret: true,
+                        source: "manual".to_owned(),
+                    }],
+                    operations: Vec::new(),
                 }],
-                operations: Vec::new(),
             },
             vec![scenario, fail_secret_scenario],
         );
@@ -3542,6 +3571,7 @@ service Commerce {
                         var: "gql_sku".to_owned(),
                         source: "jsonpath".to_owned(),
                         expr: "$.data.quote.sku".to_owned(),
+                        target_set_slug: None,
                     }],
                     assertions: vec![AssertionSpec {
                         target: "jsonpath:$.data.quote.price".to_owned(),

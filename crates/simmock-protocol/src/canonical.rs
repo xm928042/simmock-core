@@ -7,7 +7,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use simmock_template::BilingualError;
 
-use crate::model::SimMockProjectEnvelope;
+use crate::model::{PersonalSpaceEnvelope, SimMockProjectEnvelope};
 
 /// Computes a deterministic lowercase 64-character SHA-256 hex digest for any
 /// serializable contract value.
@@ -46,6 +46,20 @@ pub fn project_canonical_sha256(
 ) -> Result<String, BilingualError> {
     let mut normalized = envelope.clone();
     normalized.exported_at.clear();
+    canonical_sha256(&normalized)
+}
+
+/// Computes the deterministic canonical SHA-256 digest for a [`PersonalSpaceEnvelope`].
+///
+/// Clears transient `updated_at` and device-local `binary_file_path` fields before hashing.
+pub fn personal_space_canonical_sha256(
+    space: &PersonalSpaceEnvelope,
+) -> Result<String, BilingualError> {
+    let mut normalized = space.clone();
+    normalized.updated_at.clear();
+    for req in &mut normalized.requests {
+        req.binary_file_path = None;
+    }
     canonical_sha256(&normalized)
 }
 

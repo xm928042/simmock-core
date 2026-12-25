@@ -119,8 +119,16 @@ pub fn render_typescript_contracts() -> String {
         "DataSourceType",
         &["mysql", "postgres", "sqlite", "redis"],
     );
-    write_union(&mut out, "BankVariableScope", &["global", "api", "scenario"]);
-    write_union(&mut out, "BankOperationType", &["db_query", "redis_cmd"]);
+    write_union(
+        &mut out,
+        "BankOperationType",
+        &["db_query", "redis_cmd", "http_call"],
+    );
+    write_union(
+        &mut out,
+        "RequestAuthKind",
+        &["none", "bearer", "basic", "api_key"],
+    );
     write_union(
         &mut out,
         "ScenarioStepKind",
@@ -329,8 +337,6 @@ pub fn render_typescript_contracts() -> String {
         &[
             ("key", "string", false),
             ("name", "string", false),
-            ("scope", "BankVariableScope", false),
-            ("api_key", "string | null", false),
             ("value", "string | null", false),
             ("is_secret", "boolean", false),
             ("source", "string", false),
@@ -338,8 +344,25 @@ pub fn render_typescript_contracts() -> String {
     );
     write_interface(
         &mut out,
+        "BankHttpConfigSpec",
+        &[
+            ("method", "string", false),
+            ("url", "string", false),
+            ("headers", "Record<string, string>", false),
+            ("body", "string | null", true),
+            ("timeout_ms", "number | null", true),
+            ("follow_redirects", "boolean", false),
+        ],
+    );
+    write_interface(
+        &mut out,
         "CaptureRuleSpec",
-        &[("var", "string", false), ("path", "string", false)],
+        &[
+            ("var", "string", false),
+            ("path", "string", false),
+            ("regex", "string | null", true),
+            ("target_set_slug", "string | null", true),
+        ],
     );
     write_interface(
         &mut out,
@@ -352,6 +375,7 @@ pub fn render_typescript_contracts() -> String {
             ("sql_text", "string | null", true),
             ("redis_command", "string | null", true),
             ("redis_args", "string[] | null", true),
+            ("http_config", "BankHttpConfigSpec | null", true),
             ("timeout_ms", "number", false),
             ("max_rows", "number | null", true),
             ("is_write", "boolean", false),
@@ -360,11 +384,22 @@ pub fn render_typescript_contracts() -> String {
     );
     write_interface(
         &mut out,
+        "BankVariableSetSpec",
+        &[
+            ("slug", "string", false),
+            ("name", "string", false),
+            ("description", "string", false),
+            ("is_builtin", "boolean", false),
+            ("variables", "BankVariableSpec[]", false),
+            ("operations", "BankOperationSpec[]", false),
+        ],
+    );
+    write_interface(
+        &mut out,
         "BankSpec",
         &[
             ("datasources", "DataSourceSpec[]", false),
-            ("variables", "BankVariableSpec[]", false),
-            ("operations", "BankOperationSpec[]", false),
+            ("sets", "BankVariableSetSpec[]", false),
         ],
     );
     write_interface(
@@ -374,6 +409,7 @@ pub fn render_typescript_contracts() -> String {
             ("var", "string", false),
             ("source", "string", false),
             ("expr", "string", false),
+            ("target_set_slug", "string | null", true),
         ],
     );
     write_interface(
@@ -387,6 +423,7 @@ pub fn render_typescript_contracts() -> String {
             ("override_body", "string | null", true),
             ("var_name", "string | null", true),
             ("value", "JsonValue | null", true),
+            ("target_set_slug", "string | null", true),
             ("delay_ms", "number | null", true),
             ("extract", "ExtractRuleSpec[]", true),
             ("assertions", "AssertionSpec[]", false),
@@ -557,6 +594,52 @@ pub fn render_typescript_contracts() -> String {
             ("hdr_histogram_b64", "string | null", true),
         ],
     );
+    write_interface(
+        &mut out,
+        "RequestAuthSpec",
+        &[
+            ("kind", "RequestAuthKind", false),
+            ("token", "string | null", true),
+            ("username", "string | null", true),
+            ("password", "string | null", true),
+            ("api_key_name", "string | null", true),
+            ("api_key_value", "string | null", true),
+            ("api_key_in", "string | null", true),
+        ],
+    );
+    write_interface(
+        &mut out,
+        "SavedRequestSpec",
+        &[
+            ("id", "string", false),
+            ("folder_path", "string", false),
+            ("protocol", "ProtocolKind", false),
+            ("method", "string", false),
+            ("url", "string", false),
+            ("name", "string", false),
+            ("description", "string", false),
+            ("headers", "Record<string, string>", false),
+            ("query", "Record<string, string>", false),
+            ("body_mode", "string", false),
+            ("body", "string | null", true),
+            ("binary_file_path", "string | null", true),
+            ("auth", "RequestAuthSpec", false),
+            ("pre_steps", "ScenarioStepSpec[]", false),
+            ("post_steps", "ScenarioStepSpec[]", false),
+            ("assertions", "AssertionSpec[]", false),
+            ("sort_order", "number", false),
+        ],
+    );
+    write_interface(
+        &mut out,
+        "PersonalSpaceEnvelope",
+        &[
+            ("requests", "SavedRequestSpec[]", false),
+            ("environments", "EnvironmentSpec[]", false),
+            ("bank", "BankSpec", false),
+            ("updated_at", "string", false),
+        ],
+    );
 
     // Format exchange & import report contracts
     write_union(
@@ -628,10 +711,12 @@ pub fn render_typescript_contracts() -> String {
             "directory",
             "api",
             "environment",
-            "bank",
+            "bank_datasource",
+            "bank_set",
             "scenario",
             "load_plan",
             "asset",
+            "request",
         ],
     );
     write_union(
@@ -753,8 +838,8 @@ mod tests {
     use super::*;
     use crate::exchange::{ImportFormat, ImportWarningSeverity};
     use crate::model::{
-        AssetKind, BankOperationType, BankVariableScope, DataSourceType, DatasetSharingMode,
-        EnvironmentScope, GrpcCallType, LoadProfileMode, LoadReportSource, ProtocolKind,
+        AssetKind, BankOperationType, DataSourceType, DatasetSharingMode, EnvironmentScope,
+        GrpcCallType, LoadProfileMode, LoadReportSource, ProtocolKind, RequestAuthKind,
         ScenarioStepKind, SlaOperator, WsFrameType,
     };
     use crate::sync::{SyncAction, SyncConflictStatus, SyncEntityKind};
@@ -795,11 +880,13 @@ mod tests {
             serde_json::to_string(&DataSourceType::Postgres).unwrap(),
             serde_json::to_string(&DataSourceType::Sqlite).unwrap(),
             serde_json::to_string(&DataSourceType::Redis).unwrap(),
-            serde_json::to_string(&BankVariableScope::Global).unwrap(),
-            serde_json::to_string(&BankVariableScope::Api).unwrap(),
-            serde_json::to_string(&BankVariableScope::Scenario).unwrap(),
             serde_json::to_string(&BankOperationType::DbQuery).unwrap(),
             serde_json::to_string(&BankOperationType::RedisCmd).unwrap(),
+            serde_json::to_string(&BankOperationType::HttpCall).unwrap(),
+            serde_json::to_string(&RequestAuthKind::None).unwrap(),
+            serde_json::to_string(&RequestAuthKind::Bearer).unwrap(),
+            serde_json::to_string(&RequestAuthKind::Basic).unwrap(),
+            serde_json::to_string(&RequestAuthKind::ApiKey).unwrap(),
             serde_json::to_string(&ScenarioStepKind::ApiCall).unwrap(),
             serde_json::to_string(&ScenarioStepKind::BankOp).unwrap(),
             serde_json::to_string(&ScenarioStepKind::SetVar).unwrap(),
@@ -835,10 +922,12 @@ mod tests {
             serde_json::to_string(&SyncEntityKind::Directory).unwrap(),
             serde_json::to_string(&SyncEntityKind::Api).unwrap(),
             serde_json::to_string(&SyncEntityKind::Environment).unwrap(),
-            serde_json::to_string(&SyncEntityKind::Bank).unwrap(),
+            serde_json::to_string(&SyncEntityKind::BankDatasource).unwrap(),
+            serde_json::to_string(&SyncEntityKind::BankSet).unwrap(),
             serde_json::to_string(&SyncEntityKind::Scenario).unwrap(),
             serde_json::to_string(&SyncEntityKind::LoadPlan).unwrap(),
             serde_json::to_string(&SyncEntityKind::Asset).unwrap(),
+            serde_json::to_string(&SyncEntityKind::Request).unwrap(),
             serde_json::to_string(&SyncConflictStatus::Unchanged).unwrap(),
             serde_json::to_string(&SyncConflictStatus::LocalModified).unwrap(),
             serde_json::to_string(&SyncConflictStatus::RemoteModified).unwrap(),
@@ -858,6 +947,11 @@ mod tests {
             "export interface ImportReport",
             "export interface SyncItemDiff",
             "export interface SyncPlan",
+            "export interface BankHttpConfigSpec",
+            "export interface BankVariableSetSpec",
+            "export interface RequestAuthSpec",
+            "export interface SavedRequestSpec",
+            "export interface PersonalSpaceEnvelope",
         ] {
             assert!(
                 ts.contains(iface),

@@ -228,6 +228,7 @@ fn sql_op(
         sql_text: Some(sql_text.to_owned()),
         redis_command: None,
         redis_args: None,
+        http_config: None,
         timeout_ms: 5_000,
         max_rows,
         is_write,
@@ -251,6 +252,7 @@ fn redis_op(
         sql_text: None,
         redis_command: Some(command.to_owned()),
         redis_args: Some(args.iter().map(|s| (*s).to_owned()).collect()),
+        http_config: None,
         timeout_ms: 5_000,
         max_rows: None,
         is_write,
@@ -757,10 +759,14 @@ async fn sqlite_memory_crud_pool_reuse_isolation_capture_health_and_close() {
             CaptureRuleSpec {
                 var: "rows_written".to_owned(),
                 path: "$.affected_rows".to_owned(),
+                regex: None,
+                target_set_slug: None,
             },
             CaptureRuleSpec {
                 var: "inserted_id".to_owned(),
                 path: "$.last_insert_id".to_owned(),
+                regex: None,
+                target_set_slug: None,
             },
         ],
     );
@@ -805,10 +811,14 @@ async fn sqlite_memory_crud_pool_reuse_isolation_capture_health_and_close() {
             CaptureRuleSpec {
                 var: "order_status".to_owned(),
                 path: "$.rows[0].status".to_owned(),
+                regex: None,
+                target_set_slug: None,
             },
             CaptureRuleSpec {
                 var: "order_amount".to_owned(),
                 path: "$.rows[0].amount".to_owned(),
+                regex: None,
+                target_set_slug: None,
             },
         ],
     );
@@ -837,6 +847,8 @@ async fn sqlite_memory_crud_pool_reuse_isolation_capture_health_and_close() {
         vec![CaptureRuleSpec {
             var: "updated_rows".to_owned(),
             path: "$.affected_rows".to_owned(),
+            regex: None,
+            target_set_slug: None,
         }],
     );
     let update_res = manager
@@ -875,6 +887,8 @@ async fn sqlite_memory_crud_pool_reuse_isolation_capture_health_and_close() {
         vec![CaptureRuleSpec {
             var: "deleted_rows".to_owned(),
             path: "$.affected_rows".to_owned(),
+            regex: None,
+            target_set_slug: None,
         }],
     );
     let delete_res = manager
@@ -898,6 +912,8 @@ async fn sqlite_memory_crud_pool_reuse_isolation_capture_health_and_close() {
         vec![CaptureRuleSpec {
             var: "remaining_rows".to_owned(),
             path: "$.rows[0].cnt".to_owned(),
+            regex: None,
+            target_set_slug: None,
         }],
     );
     let count_res = manager
@@ -1056,6 +1072,8 @@ async fn sqlite_sql_injection_immunity_and_readonly_lexical_gates() {
         vec![CaptureRuleSpec {
             var: "total_orders".to_owned(),
             path: "$.rows[0].cnt".to_owned(),
+            regex: None,
+            target_set_slug: None,
         }],
     );
     let count_res = manager
@@ -1228,6 +1246,8 @@ async fn sqlite_disk_file_and_sqlite_root_containment_security() {
                 vec![CaptureRuleSpec {
                     var: "saved_body".to_owned(),
                     path: "$.rows[0].body".to_owned(),
+                    regex: None,
+                    target_set_slug: None,
                 }],
             ),
             &json!({ "vars": { "k": "greeting" } }),
@@ -1417,6 +1437,8 @@ async fn redis_inprocess_resp2_full_lifecycle_guards_binary_scrubbing_and_recove
         vec![CaptureRuleSpec {
             var: "order_state".to_owned(),
             path: "$.value".to_owned(),
+            regex: None,
+            target_set_slug: None,
         }],
     );
     let get_res = manager
@@ -1482,6 +1504,8 @@ async fn redis_inprocess_resp2_full_lifecycle_guards_binary_scrubbing_and_recove
                 vec![CaptureRuleSpec {
                     var: "second_event".to_owned(),
                     path: "$.value[1]".to_owned(),
+                    regex: None,
+                    target_set_slug: None,
                 }],
             ),
             &json!({}),
@@ -1510,6 +1534,8 @@ async fn redis_inprocess_resp2_full_lifecycle_guards_binary_scrubbing_and_recove
                 vec![CaptureRuleSpec {
                     var: "encoded_blob".to_owned(),
                     path: "$.value".to_owned(),
+                    regex: None,
+                    target_set_slug: None,
                 }],
             ),
             &json!({}),
@@ -1685,6 +1711,8 @@ async fn redis_optional_live_server_smoke_if_installed() {
                 vec![CaptureRuleSpec {
                     var: "live_val".to_owned(),
                     path: "$.value".to_owned(),
+                    regex: None,
+                    target_set_slug: None,
                 }],
             ),
             &json!({ "vars": { "item": "smoke" } }),

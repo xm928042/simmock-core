@@ -8,7 +8,7 @@ pub mod model;
 pub mod sync;
 pub mod validate;
 
-pub use canonical::{canonical_sha256, project_canonical_sha256};
+pub use canonical::{canonical_sha256, personal_space_canonical_sha256, project_canonical_sha256};
 pub use codegen::{render_project_schema_json, render_typescript_contracts};
 pub use exchange::{
     compute_stats, current_rfc3339, export_native_json, import_native_json,
@@ -22,24 +22,30 @@ pub use importers::{
     parse_curl, parse_websocat, ParsedCurlRequest, ParsedWebsocatCommand,
 };
 pub use sync::{
-    api_canonical_sha256, bank_canonical_sha256, classify_three_way, compute_project_sync_plan,
-    environment_canonical_sha256, load_plan_canonical_sha256, scenario_canonical_sha256, SyncAction,
-    SyncConflictStatus, SyncEntityKind, SyncItemDiff, SyncPlan,
+    api_canonical_sha256, bank_canonical_sha256, bank_datasource_canonical_sha256,
+    bank_set_canonical_sha256, classify_three_way, compute_personal_sync_plan,
+    compute_project_sync_plan, environment_canonical_sha256, load_plan_canonical_sha256,
+    saved_request_canonical_sha256, scenario_canonical_sha256, SyncAction, SyncConflictStatus,
+    SyncEntityKind, SyncItemDiff, SyncPlan,
 };
 
 pub use model::{
-    ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry, BankOperationSpec, BankOperationType,
-    BankSpec, BankVariableScope, BankVariableSpec, CaptureRuleSpec, DataSourceSpec, DataSourceType,
-    DatasetBindingSpec, DatasetSharingMode, EnvVariableSpec, EnvironmentScope, EnvironmentSpec,
-    ExampleStub, ExtractRuleSpec, GrpcCallType, GrpcMethodSpec, LatencySummaryMs, LoadPlanSpec,
-    LoadProfileMode, LoadProfileSpec, LoadReportEnvelope, LoadReportSource, LoadReportSummary,
-    LoadStageSpec, LoadTimeseriesPoint, ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepKind,
-    ScenarioStepSpec, SimMockProjectEnvelope, SlaOperator, SlaResultEntry, SlaRuleSpec,
-    SseEventSpec, UpstreamProxySpec, WsFrameSpec, WsFrameType, WsIntervalPushSpec,
-    WsOnMessageRule, WsRulesSpec, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
+    ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry, BankHttpConfigSpec, BankOperationSpec,
+    BankOperationType, BankSpec, BankVariableSetSpec, BankVariableSpec, CaptureRuleSpec,
+    DataSourceSpec, DataSourceType, DatasetBindingSpec, DatasetSharingMode, EnvVariableSpec,
+    EnvironmentScope, EnvironmentSpec, ExampleStub, ExtractRuleSpec, GrpcCallType, GrpcMethodSpec,
+    LatencySummaryMs, LoadPlanSpec, LoadProfileMode, LoadProfileSpec, LoadReportEnvelope,
+    LoadReportSource, LoadReportSummary, LoadStageSpec, LoadTimeseriesPoint,
+    PersonalSpaceEnvelope, ProjectMeta, ProtocolKind, RequestAuthKind, RequestAuthSpec,
+    SavedRequestSpec, ScenarioSpec, ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
+    SlaOperator, SlaResultEntry, SlaRuleSpec, SseEventSpec, UpstreamProxySpec, WsFrameSpec,
+    WsFrameType, WsIntervalPushSpec, WsOnMessageRule, WsRulesSpec, BANK_SET_RESERVED_SLUGS,
+    LOAD_REPORT_FORMAT, PROJECT_FORMAT,
 };
 pub use validate::{
-    validate_load_report, validate_project_json_secrets, validate_project_secrets,
+    sanitize_personal_space_for_sync, validate_bank_set_slug, validate_load_report,
+    validate_personal_space_secrets, validate_project_json_secrets, validate_project_secrets,
+    ProtocolError,
 };
 
 /// Returns the crate identifier for diagnostic smoke checks.

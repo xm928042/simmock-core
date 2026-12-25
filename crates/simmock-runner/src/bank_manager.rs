@@ -579,6 +579,16 @@ impl BankConnectorManager {
                     ),
                 ));
             }
+            (BankOperationType::HttpCall, _) => {
+                return Err(BilingualError::new(
+                    "runner.http_call_not_implemented",
+                    format!("操作 `{}` 为 http_call 类型，当前路径暂未启用 HTTP 执行器", op.key),
+                    format!(
+                        "Operation `{}` has op_type `http_call`, whose executor is not enabled on this path yet",
+                        error::sanitize_ascii(&op.key)
+                    ),
+                ));
+            }
         }
 
         let effective_timeout =
@@ -638,6 +648,16 @@ impl BankConnectorManager {
                     command: normalized_cmd,
                     args: rendered_args,
                 }
+            }
+            BankOperationType::HttpCall => {
+                return Err(BilingualError::new(
+                    "runner.http_call_not_implemented",
+                    format!("操作 `{}` 为 http_call 类型，当前路径暂未启用 HTTP 执行器", op.key),
+                    format!(
+                        "Operation `{}` has op_type `http_call`, whose executor is not enabled on this path yet",
+                        error::sanitize_ascii(&op.key)
+                    ),
+                ));
             }
         };
 
@@ -943,6 +963,7 @@ mod tests {
             sql_text: Some(sql.to_owned()),
             redis_command: None,
             redis_args: None,
+            http_config: None,
             timeout_ms: 5_000,
             max_rows: None,
             is_write,
@@ -966,6 +987,7 @@ mod tests {
             sql_text: None,
             redis_command: Some(cmd.to_owned()),
             redis_args: Some(args.iter().map(|s| (*s).to_owned()).collect()),
+            http_config: None,
             timeout_ms: 5_000,
             max_rows: None,
             is_write,
@@ -1019,6 +1041,8 @@ mod tests {
             vec![CaptureRuleSpec {
                 var: "inserted_count".to_owned(),
                 path: "$.affected_rows".to_owned(),
+                regex: None,
+                target_set_slug: None,
             }],
         );
         let insert_res = manager
@@ -1047,10 +1071,14 @@ mod tests {
                 CaptureRuleSpec {
                     var: "order_status".to_owned(),
                     path: "$.rows[0].status".to_owned(),
+                    regex: None,
+                    target_set_slug: None,
                 },
                 CaptureRuleSpec {
                     var: "missing_field".to_owned(),
                     path: "$.rows[0].nonexistent".to_owned(),
+                    regex: None,
+                    target_set_slug: None,
                 },
             ],
         );
@@ -1147,6 +1175,8 @@ mod tests {
             vec![CaptureRuleSpec {
                 var: "cached_status".to_owned(),
                 path: "$.value".to_owned(),
+                regex: None,
+                target_set_slug: None,
             }],
         );
         let get_res = manager
@@ -1252,6 +1282,8 @@ mod tests {
             vec![CaptureRuleSpec {
                 var: "x".to_owned(),
                 path: "$..recursive_unsupported".to_owned(),
+                regex: None,
+                target_set_slug: None,
             }],
         );
         let err = manager
@@ -1367,6 +1399,8 @@ mod tests {
             vec![CaptureRuleSpec {
                 var: "val".to_owned(),
                 path: "$.value".to_owned(),
+                regex: None,
+                target_set_slug: None,
             }],
         );
         let got = manager
@@ -1423,6 +1457,8 @@ mod tests {
             vec![CaptureRuleSpec {
                 var: "state".to_owned(),
                 path: "$.value".to_owned(),
+                regex: None,
+                target_set_slug: None,
             }],
         );
         let res = manager
@@ -1510,6 +1546,8 @@ mod tests {
             vec![CaptureRuleSpec {
                 var: "matched_id".to_owned(),
                 path: "$.rows[0].id".to_owned(),
+                regex: None,
+                target_set_slug: None,
             }],
         );
         sel_op.timeout_ms = u64::MAX;
@@ -1672,6 +1710,7 @@ mod tests {
             sql_text: None,
             redis_command: Some("GET".to_owned()),
             redis_args: Some(vec!["${vars.global.full_name}".to_owned()]),
+            http_config: None,
             is_write: false,
             max_rows: None,
             timeout_ms: 1000,

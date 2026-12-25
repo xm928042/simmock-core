@@ -20,7 +20,7 @@ use simmock_protocol::{
     import_curl, import_har, import_native_json, import_openapi, import_postman_collection,
     import_postman_environment, import_proto, import_websocat, project_canonical_sha256,
     validate_project_json_secrets, validate_project_secrets, ApiSpec, AssetKind, BankSpec,
-    BankVariableScope, EnvironmentScope, ImportFormat as ProtocolImportFormat, ImportOptions,
+    EnvironmentScope, ImportFormat as ProtocolImportFormat, ImportOptions,
     ImportReport, LoadReportSource, ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepKind,
     ScenarioStepSpec, SimMockProjectEnvelope, SyncAction, SyncEntityKind, SyncPlan, PROJECT_FORMAT,
 };
@@ -1453,24 +1453,26 @@ async fn execute_sync_push(args: &SyncPushArgs) -> Result<CliOutcome, BilingualE
             continue;
         }
         apply_entity_from_source(&mut payload, &ws.project, item.kind, &item.entity_key);
-        if item.kind == SyncEntityKind::Bank {
+        if item.kind == SyncEntityKind::BankDatasource {
             // Preserve read-only Server-managed preset datasources from remote.
-            for preset in remote_snap
-                .project
-                .bank
-                .datasources
-                .iter()
-                .filter(|ds| ds.managed_by_server)
-            {
-                if let Some(existing) = payload
+            if let Some(ds_key) = item.entity_key.strip_prefix("bank_ds:") {
+                if let Some(preset) = remote_snap
+                    .project
                     .bank
                     .datasources
-                    .iter_mut()
-                    .find(|ds| ds.key == preset.key)
+                    .iter()
+                    .find(|ds| ds.key == ds_key && ds.managed_by_server)
                 {
-                    *existing = preset.clone();
-                } else {
-                    payload.bank.datasources.push(preset.clone());
+                    if let Some(existing) = payload
+                        .bank
+                        .datasources
+                        .iter_mut()
+                        .find(|ds| ds.key == preset.key)
+                    {
+                        *existing = preset.clone();
+                    } else {
+                        payload.bank.datasources.push(preset.clone());
+                    }
                 }
             }
         }
@@ -1776,9 +1778,38 @@ fn apply_entity_from_source(
                 }
             }
         }
-        SyncEntityKind::Bank => {
-            dest.bank = source.bank.clone();
+        SyncEntityKind::BankDatasource => {
+            if let Some(key) = entity_key.strip_prefix("bank_ds:") {
+                if let Some(src_ds) = source.bank.datasources.iter().find(|d| d.key == key) {
+                    if let Some(dst_ds) = dest
+                        .bank
+                        .datasources
+                        .iter_mut()
+                        .find(|d| d.key == key)
+                    {
+                        *dst_ds = src_ds.clone();
+                    } else {
+                        dest.bank.datasources.push(src_ds.clone());
+                    }
+                } else {
+                    dest.bank.datasources.retain(|d| d.key != key);
+                }
+            }
         }
+        SyncEntityKind::BankSet => {
+            if let Some(slug) = entity_key.strip_prefix("bank_set:") {
+                if let Some(src_set) = source.bank.sets.iter().find(|s| s.slug == slug) {
+                    if let Some(dst_set) = dest.bank.sets.iter_mut().find(|s| s.slug == slug) {
+                        *dst_set = src_set.clone();
+                    } else {
+                        dest.bank.sets.push(src_set.clone());
+                    }
+                } else {
+                    dest.bank.sets.retain(|s| s.slug != slug);
+                }
+            }
+        }
+        SyncEntityKind::Request => {}
         SyncEntityKind::Api => {
             if let Some(src_api) = source.apis.iter().find(|api| api_sync_key(api) == entity_key) {
                 if let Some(dst_api) = dest
@@ -1915,21 +1946,23 @@ fn resolve_effective_load_base_url(
     let mut base_url: Option<String> = None;
 
     // 1. Global Data Bank variables (lowest precedence)
-    for bv in &project.bank.variables {
-        if bv.scope != BankVariableScope::Global || bv.is_secret {
-            continue;
-        }
-        let symbol = {
-            let name = bv.name.trim();
-            if name.is_empty() {
-                bv.key.trim()
-            } else {
-                name
+    if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
+        for bv in &global_set.variables {
+            if bv.is_secret {
+                continue;
             }
-        };
-        if symbol.eq_ignore_ascii_case("BASE_URL") {
-            if let Some(val) = bv.value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                base_url = Some(val.to_owned());
+            let symbol = {
+                let name = bv.name.trim();
+                if name.is_empty() {
+                    bv.key.trim()
+                } else {
+                    name
+                }
+            };
+            if symbol.eq_ignore_ascii_case("BASE_URL") {
+                if let Some(val) = bv.value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    base_url = Some(val.to_owned());
+                }
             }
         }
     }
@@ -2605,6 +2638,7 @@ mod tests {
                     override_body: None,
                     var_name: None,
                     value: None,
+                    target_set_slug: None,
                     delay_ms: None,
                     extract: Vec::new(),
                     assertions: Vec::new(),
