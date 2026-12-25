@@ -885,6 +885,7 @@ fn nullable_option_fields_default_to_none_and_serialize_as_null() {
           {
             "slug": "global",
             "name": "Global",
+            "is_builtin": true,
             "variables": [
               {
                 "key": "bank-secret",
@@ -1240,9 +1241,26 @@ fn personal_space_secret_validation_and_sanitization() {
         "protocol.secret_plaintext_forbidden"
     );
 
-    // Valid vars template ref passes
+    // Valid vars template ref passes (both 2-segment global set and legacy flat ident)
     space.requests[0].auth.api_key_value = Some("${vars.global.token}".to_string());
     validate_personal_space_secrets(&space).expect("vars template ref must pass");
+    space.requests[0].auth.api_key_value = Some("${vars.token}".to_string());
+    validate_personal_space_secrets(&space).expect("legacy flat vars template ref must pass");
+
+    // Reserved/uppercase/malformed set slugs in auth template refs must be rejected
+    for bad_ref in [
+        "${vars.interface.token}",
+        "${vars.env.token}",
+        "${vars.auth.token}",
+        "${vars.UPPER.token}",
+        "${vars.my-set.token}",
+    ] {
+        space.requests[0].auth.api_key_value = Some(bad_ref.to_string());
+        let err = validate_personal_space_secrets(&space)
+            .expect_err(&format!("auth ref `{bad_ref}` must be rejected"));
+        assert_eq!(err.code, "protocol.invalid_bank_set_slug", "ref={bad_ref}");
+    }
+    space.requests[0].auth.api_key_value = Some("${vars.global.token}".to_string());
 
     // Plaintext secret env/bank values rejected
     space.environments[0].variables[0].default_value = Some("leaked".to_string());
@@ -1262,6 +1280,110 @@ fn personal_space_secret_validation_and_sanitization() {
     assert!(space.requests[0].binary_file_path.is_some());
     sanitize_personal_space_for_sync(&mut space);
     assert_eq!(space.requests[0].binary_file_path, None);
+}
+
+#[test]
+fn validate_builtin_global_invariant_and_target_set_slugs() {
+    let base: SimMockProjectEnvelope =
+        serde_json::from_str(FULL_PROJECT_JSON).expect("deserialize baseline project");
+
+    // 1. global with is_builtin = false must fail
+    let mut non_builtin_global = base.clone();
+    non_builtin_global.bank.sets[0].is_builtin = false;
+    let err = validate_project_secrets(&non_builtin_global)
+        .expect_err("global with is_builtin=false must be rejected");
+    assert_eq!(err.code, "protocol.invalid_bank_set_builtin");
+    assert!(!err.zh.is_empty() && !err.en.is_empty());
+
+    // 2. custom slug with is_builtin = true must fail
+    let mut custom_builtin = base.clone();
+    custom_builtin.bank.sets.push(BankVariableSetSpec {
+        slug: "uat_auth".to_string(),
+        name: "UAT Auth".to_string(),
+        description: String::new(),
+        is_builtin: true,
+        variables: Vec::new(),
+        operations: Vec::new(),
+    });
+    let err = validate_project_secrets(&custom_builtin)
+        .expect_err("custom slug with is_builtin=true must be rejected");
+    assert_eq!(err.code, "protocol.invalid_bank_set_builtin");
+
+    // 3. Invalid/reserved target_set_slug on CaptureRuleSpec, ExtractRuleSpec, and ScenarioStepSpec
+    for bad_slug in ["interface", "env", "my-set"] {
+        let mut bad_capture = base.clone();
+        bad_capture.bank.sets[0].operations[1].capture_rules[0].target_set_slug =
+            Some(bad_slug.to_string());
+        assert_eq!(
+            validate_project_secrets(&bad_capture).unwrap_err().code,
+            "protocol.invalid_bank_set_slug",
+            "capture target_set_slug={bad_slug}"
+        );
+
+        let mut bad_step = base.clone();
+        bad_step.scenarios[0].main_steps[0].target_set_slug = Some(bad_slug.to_string());
+        assert_eq!(
+            validate_project_secrets(&bad_step).unwrap_err().code,
+            "protocol.invalid_bank_set_slug",
+            "scenario step target_set_slug={bad_slug}"
+        );
+
+        let mut bad_extract = base.clone();
+        bad_extract.scenarios[0].main_steps[0].extract[0].target_set_slug =
+            Some(bad_slug.to_string());
+        assert_eq!(
+            validate_project_secrets(&bad_extract).unwrap_err().code,
+            "protocol.invalid_bank_set_slug",
+            "scenario extract target_set_slug={bad_slug}"
+        );
+
+        let mut bad_api_step = base.clone();
+        bad_api_step.apis[0].examples[0].pre_steps.push(ScenarioStepSpec {
+            id: "ex-pre".to_string(),
+            kind: ScenarioStepKind::SetVar,
+            api_key: None,
+            operation_key: None,
+            override_body: None,
+            var_name: Some("k".to_string()),
+            value: Some(serde_json::json!("v")),
+            target_set_slug: Some(bad_slug.to_string()),
+            delay_ms: None,
+            extract: Vec::new(),
+            assertions: Vec::new(),
+        });
+        assert_eq!(
+            validate_project_secrets(&bad_api_step).unwrap_err().code,
+            "protocol.invalid_bank_set_slug",
+            "example pre_step target_set_slug={bad_slug}"
+        );
+
+        let mut bad_personal = sample_personal_space();
+        bad_personal.requests[0].post_steps.push(ScenarioStepSpec {
+            id: "req-post".to_string(),
+            kind: ScenarioStepKind::ApiCall,
+            api_key: None,
+            operation_key: None,
+            override_body: None,
+            var_name: None,
+            value: None,
+            target_set_slug: None,
+            delay_ms: None,
+            extract: vec![ExtractRuleSpec {
+                var: "tok".to_string(),
+                source: "jsonpath".to_string(),
+                expr: "$.tok".to_string(),
+                target_set_slug: Some(bad_slug.to_string()),
+            }],
+            assertions: Vec::new(),
+        });
+        assert_eq!(
+            validate_personal_space_secrets(&bad_personal)
+                .unwrap_err()
+                .code,
+            "protocol.invalid_bank_set_slug",
+            "personal extract target_set_slug={bad_slug}"
+        );
+    }
 }
 
 #[test]

@@ -1536,7 +1536,7 @@
           ]
         },
         "target_set_slug": {
-          "description": "Optional target variable set slug when `kind == ScenarioStepKind::SetVar` (defaults to `\"global\"` when `None`).",
+          "description": "Optional target variable set slug when `kind == ScenarioStepKind::SetVar`. When `None`, writes to scenario-local runtime scope inside a `Scenario` run (preventing cross-VU shared-state mutation), and defaults to `\"global\"` only in standalone single-request API debugger pre/post steps.",
           "type": [
             "string",
             "null"

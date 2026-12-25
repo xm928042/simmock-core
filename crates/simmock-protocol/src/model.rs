@@ -658,7 +658,10 @@ pub struct ScenarioStepSpec {
     /// Expression or literal value assigned when `kind == ScenarioStepKind::SetVar`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
-    /// Optional target variable set slug when `kind == ScenarioStepKind::SetVar` (defaults to `"global"` when `None`).
+    /// Optional target variable set slug when `kind == ScenarioStepKind::SetVar`.
+    /// When `None`, writes to scenario-local runtime scope inside a `Scenario` run
+    /// (preventing cross-VU shared-state mutation), and defaults to `"global"` only
+    /// in standalone single-request API debugger pre/post steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_set_slug: Option<String>,
     /// Optional delay duration when `kind == ScenarioStepKind::Delay`.

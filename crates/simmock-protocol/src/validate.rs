@@ -1,15 +1,13 @@
 //! Contract and secret-hygiene validators for SimMock envelopes.
 
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
 
-use regex::Regex;
 use serde_json::Value;
 use simmock_template::BilingualError;
 
 use crate::model::{
-    BankSpec, EnvironmentSpec, LoadReportEnvelope, PersonalSpaceEnvelope, SimMockProjectEnvelope,
-    BANK_SET_RESERVED_SLUGS, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
+    BankSpec, EnvironmentSpec, LoadReportEnvelope, PersonalSpaceEnvelope, ScenarioStepSpec,
+    SimMockProjectEnvelope, BANK_SET_RESERVED_SLUGS, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
 };
 
 /// Canonical contract validation error type for `simmock-protocol`.
@@ -90,14 +88,27 @@ pub fn validate_project_json_secrets(raw: &Value) -> Result<(), BilingualError> 
     Ok(())
 }
 
-fn secret_template_ref_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"^\$\{(?:env\.[A-Za-z_][A-Za-z0-9_]*|vars\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\}$",
-        )
-        .expect("secret template ref regex must compile")
-    })
+fn is_template_ident(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn validate_steps_target_sets(steps: &[ScenarioStepSpec]) -> Result<(), ProtocolError> {
+    for step in steps {
+        if let Some(slug) = step.target_set_slug.as_deref() {
+            validate_bank_set_slug(slug)?;
+        }
+        for rule in &step.extract {
+            if let Some(slug) = rule.target_set_slug.as_deref() {
+                validate_bank_set_slug(slug)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates that a variable set slug matches `^[a-z_][a-z0-9_]*$` and is not a
@@ -157,6 +168,19 @@ fn validate_bank_secrets(bank: &BankSpec) -> Result<(), ProtocolError> {
     let mut seen_slugs = BTreeSet::new();
     for set in &bank.sets {
         validate_bank_set_slug(&set.slug)?;
+        if (set.slug == "global") != set.is_builtin {
+            return Err(ProtocolError::new(
+                "protocol.invalid_bank_set_builtin",
+                format!(
+                    "变量集 `{}` 的 is_builtin（{}）与内置名称 `global` 不一致",
+                    set.slug, set.is_builtin
+                ),
+                format!(
+                    "Bank variable set `{}` has is_builtin={} which violates the builtin `global` invariant",
+                    set.slug, set.is_builtin
+                ),
+            ));
+        }
         if !seen_slugs.insert(set.slug.as_str()) {
             return Err(ProtocolError::new(
                 "protocol.duplicate_bank_set_slug",
@@ -177,6 +201,13 @@ fn validate_bank_secrets(bank: &BankSpec) -> Result<(), ProtocolError> {
                         set.slug, var.key
                     ),
                 ));
+            }
+        }
+        for op in &set.operations {
+            for rule in &op.capture_rules {
+                if let Some(slug) = rule.target_set_slug.as_deref() {
+                    validate_bank_set_slug(slug)?;
+                }
             }
         }
     }
@@ -243,8 +274,17 @@ fn validate_auth_credential_ref(
     if trimmed.is_empty() {
         return Ok(());
     }
-    if secret_template_ref_regex().is_match(trimmed) {
-        return Ok(());
+    if let Some(expr) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        let parts: Vec<&str> = expr.split('.').collect();
+        match parts.as_slice() {
+            ["env", key] if is_template_ident(key) => return Ok(()),
+            ["vars", key] if is_template_ident(key) => return Ok(()),
+            ["vars", set_slug, key] if is_template_ident(key) => {
+                validate_bank_set_slug(set_slug)?;
+                return Ok(());
+            }
+            _ => {}
+        }
     }
     Err(ProtocolError::new(
         "protocol.secret_plaintext_forbidden",
@@ -277,6 +317,18 @@ pub fn validate_project_secrets(project: &SimMockProjectEnvelope) -> Result<(), 
 
     validate_environment_secrets(&project.environments)?;
     validate_bank_secrets(&project.bank)?;
+    for api in &project.apis {
+        validate_steps_target_sets(&api.pre_steps)?;
+        validate_steps_target_sets(&api.post_steps)?;
+        for ex in &api.examples {
+            validate_steps_target_sets(&ex.pre_steps)?;
+        }
+    }
+    for scenario in &project.scenarios {
+        validate_steps_target_sets(&scenario.setup_steps)?;
+        validate_steps_target_sets(&scenario.main_steps)?;
+        validate_steps_target_sets(&scenario.teardown_steps)?;
+    }
     Ok(())
 }
 
@@ -292,6 +344,8 @@ pub fn validate_personal_space_secrets(space: &PersonalSpaceEnvelope) -> Result<
             "auth.api_key_value",
             req.auth.api_key_value.as_deref(),
         )?;
+        validate_steps_target_sets(&req.pre_steps)?;
+        validate_steps_target_sets(&req.post_steps)?;
     }
 
     validate_environment_secrets(&space.environments)?;
