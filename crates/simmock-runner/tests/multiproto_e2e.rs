@@ -272,7 +272,7 @@ async fn single_port_five_protocols_bidirectional_e2e_and_telemetry() {
     let mut http_order_stub = empty_stub(
         "create_order",
         200,
-        r#"{"order_id":"${request.path_params.id}","env":"${vars.GREETING}","customer":"${faker.name()}","vip":{"$if":"${request.body.vip}","$then":true,"$else":false}}"#,
+        r#"{"order_id":"${request.path_params.id}","env":"${env.GREETING}","customer":"${faker.name()}","vip":{"$if":"${request.body.vip}","$then":true,"$else":false}}"#,
     );
     http_order_stub
         .response_headers
@@ -470,7 +470,7 @@ async fn single_port_five_protocols_bidirectional_e2e_and_telemetry() {
     ws_stub.ws_rules = Some(WsRulesSpec {
         on_connect: vec![WsFrameSpec {
             frame_type: WsFrameType::Text,
-            payload: "welcome:${vars.GREETING}".to_owned(),
+            payload: "welcome:${env.GREETING}".to_owned(),
         }],
         on_message: vec![
             WsOnMessageRule {
@@ -505,7 +505,7 @@ async fn single_port_five_protocols_bidirectional_e2e_and_telemetry() {
             enabled: true,
             interval_ms: 150,
             frame_type: WsFrameType::Text,
-            payload: "tick:${vars.GREETING}".to_owned(),
+            payload: "tick:${env.GREETING}".to_owned(),
         }),
     });
     let ws_api = base_api(
@@ -1908,4 +1908,269 @@ async fn mock_errors_use_minimal_envelope_and_respect_timezone_headers() {
     }
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_project_gateway_hot_swaps_and_routes_http_and_grpc_metadata() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use simmock_runner::{MultiProjectMockGateway, ProjectRuntimeSnapshot, SecretProvider};
+    use simmock_template::BilingualError;
+
+    struct EmptySecrets;
+
+    #[async_trait::async_trait]
+    impl SecretProvider for EmptySecrets {
+        async fn get_secret(&self, _key: &str) -> Result<Option<String>, BilingualError> {
+            Ok(None)
+        }
+    }
+
+    let policy = Arc::new(DesktopLocalPolicy::new());
+    let secrets: Arc<dyn SecretProvider> = Arc::new(EmptySecrets);
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let gateway = MultiProjectMockGateway::start(bind_addr, policy.clone(), secrets)
+        .await
+        .expect("start multi-project gateway");
+    let port = gateway.port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let mut proto_sources = BTreeMap::new();
+    proto_sources.insert("greeter.proto".to_owned(), HOT_RELOAD_INITIAL_PROTO.to_owned());
+    let registry = DynamicProtoRegistry::from_proto_sources(&["greeter.proto"], &proto_sources)
+        .expect("compile greeter proto");
+
+    let make_grpc_api = |msg: &str| ApiSpec {
+        protocol: ProtocolKind::Grpc,
+        directory_path: String::new(),
+        method: "POST".to_owned(),
+        path: "/hot.Greeter/Hello".to_owned(),
+        match_type: MatchType::Exact,
+        priority: 0,
+        name: "Greeter.Hello".to_owned(),
+        description: String::new(),
+        sort_order: 0,
+        pre_steps: Vec::new(),
+        post_steps: Vec::new(),
+        grpc: Some(GrpcMethodSpec {
+            proto_asset_key: "greeter.proto".to_owned(),
+            service: "hot.Greeter".to_owned(),
+            method_name: "Hello".to_owned(),
+            call_type: GrpcCallType::Unary,
+            use_reflection: false,
+        }),
+        assertions: Vec::new(),
+        examples: vec![empty_stub(
+            "hello",
+            200,
+            &format!(r#"{{"greeting":"{msg}:${{request.body.who}}"}}"#),
+        )],
+    };
+
+    let proj_a_v1 = base_project(
+        "alpha",
+        vec![local_env("local", true, vec![("TAG", "env-alpha")])],
+        vec![
+            base_api(
+                ProtocolKind::Http,
+                "GET",
+                "/ping",
+                MatchType::Exact,
+                vec![empty_stub(
+                    "ping",
+                    200,
+                    r#"{"project":"alpha","rev":"first","env":"${env.TAG}"}"#,
+                )],
+            ),
+            make_grpc_api("alpha-hi"),
+        ],
+        None,
+    );
+    let proj_b = base_project(
+        "beta",
+        vec![local_env("local", true, vec![("TAG", "env-beta")])],
+        vec![
+            base_api(
+                ProtocolKind::Http,
+                "GET",
+                "/ping",
+                MatchType::Exact,
+                vec![empty_stub(
+                    "ping",
+                    200,
+                    r#"{"project":"beta","env":"${env.TAG}"}"#,
+                )],
+            ),
+            make_grpc_api("beta-hi"),
+        ],
+        None,
+    );
+
+    gateway
+        .upsert_project(
+            "alpha".to_owned(),
+            "/api".to_owned(),
+            ProjectRuntimeSnapshot::new(proj_a_v1).with_proto_sources(proto_sources.clone()),
+        )
+        .await
+        .expect("mount alpha");
+    gateway
+        .upsert_project(
+            "beta".to_owned(),
+            "/svc".to_owned(),
+            ProjectRuntimeSnapshot::new(proj_b).with_proto_sources(proto_sources.clone()),
+        )
+        .await
+        .expect("mount beta");
+
+    let http_client = RunnerHttpClient::new(policy.clone(), OutboundCaller::RunnerStep);
+    let resp_a = http_client
+        .execute(RunnerHttpRequest::new("GET", format!("{base}/mock/alpha/api/ping")))
+        .await
+        .expect("GET alpha");
+    assert_eq!(resp_a.status, 200);
+    assert_eq!(
+        resp_a.json(),
+        Some(json!({"project": "alpha", "rev": "first", "env": "env-alpha"}))
+    );
+
+    let resp_b = http_client
+        .execute(RunnerHttpRequest::new("GET", format!("{base}/mock/beta/svc/ping")))
+        .await
+        .expect("GET beta");
+    assert_eq!(resp_b.status, 200);
+    assert_eq!(
+        resp_b.json(),
+        Some(json!({"project": "beta", "env": "env-beta"}))
+    );
+
+    // gRPC routing via `x-simmock-project` metadata header.
+    let grpc_client = GrpcClient::new(policy.clone(), OutboundCaller::RunnerStep);
+    let grpc_resp_a = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base.clone(),
+                service: "hot.Greeter".to_owned(),
+                method_name: "Hello".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: BTreeMap::from([("x-simmock-project".to_owned(), "alpha".to_owned())]),
+                request_messages: vec![json!({"who": "alice"})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("gRPC alpha");
+    assert_eq!(grpc_resp_a.grpc_status, 0);
+    assert_eq!(
+        grpc_resp_a.response_messages,
+        vec![json!({"greeting": "alpha-hi:alice"})]
+    );
+
+    let grpc_resp_b = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base.clone(),
+                service: "hot.Greeter".to_owned(),
+                method_name: "Hello".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: BTreeMap::from([("x-simmock-project".to_owned(), "beta".to_owned())]),
+                request_messages: vec![json!({"who": "bob"})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("gRPC beta");
+    assert_eq!(grpc_resp_b.grpc_status, 0);
+    assert_eq!(
+        grpc_resp_b.response_messages,
+        vec![json!({"greeting": "beta-hi:bob"})]
+    );
+
+    // Hot-swap project alpha while beta remains untouched.
+    let proj_a_next = base_project(
+        "alpha",
+        vec![local_env("local", true, vec![("TAG", "env-alpha-next")])],
+        vec![
+            base_api(
+                ProtocolKind::Http,
+                "GET",
+                "/ping",
+                MatchType::Exact,
+                vec![empty_stub(
+                    "ping",
+                    200,
+                    r#"{"project":"alpha","rev":"second","env":"${env.TAG}"}"#,
+                )],
+            ),
+            make_grpc_api("alpha-next"),
+        ],
+        None,
+    );
+    gateway
+        .upsert_project(
+            "alpha".to_owned(),
+            "/next".to_owned(),
+            ProjectRuntimeSnapshot::new(proj_a_next).with_proto_sources(proto_sources.clone()),
+        )
+        .await
+        .expect("hot-swap alpha");
+
+    let resp_a_next = http_client
+        .execute(RunnerHttpRequest::new("GET", format!("{base}/mock/alpha/next/ping")))
+        .await
+        .expect("GET alpha after swap");
+    assert_eq!(resp_a_next.status, 200);
+    assert_eq!(
+        resp_a_next.json(),
+        Some(json!({"project": "alpha", "rev": "second", "env": "env-alpha-next"}))
+    );
+
+    let resp_b_still = http_client
+        .execute(RunnerHttpRequest::new("GET", format!("{base}/mock/beta/svc/ping")))
+        .await
+        .expect("GET beta unaffected");
+    assert_eq!(resp_b_still.status, 200);
+    assert_eq!(
+        resp_b_still.json(),
+        Some(json!({"project": "beta", "env": "env-beta"}))
+    );
+
+    // Remove alpha: alpha returns 404 (and gRPC NOT_FOUND=5), beta keeps working cleanly.
+    gateway.remove_project("alpha").await;
+
+    let resp_a_removed = http_client
+        .execute(RunnerHttpRequest::new("GET", format!("{base}/mock/alpha/next/ping")))
+        .await
+        .expect("GET removed alpha");
+    assert_eq!(resp_a_removed.status, 404);
+
+    let grpc_resp_a_removed = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base.clone(),
+                service: "hot.Greeter".to_owned(),
+                method_name: "Hello".to_owned(),
+                call_type: GrpcCallType::Unary,
+                metadata: BTreeMap::from([("x-simmock-project".to_owned(), "alpha".to_owned())]),
+                request_messages: vec![json!({"who": "alice"})],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("gRPC removed alpha");
+    assert_eq!(grpc_resp_a_removed.grpc_status, 5);
+
+    let resp_b_final = http_client
+        .execute(RunnerHttpRequest::new("GET", format!("{base}/mock/beta/svc/ping")))
+        .await
+        .expect("GET beta after removing alpha");
+    assert_eq!(resp_b_final.status, 200);
+    assert_eq!(
+        resp_b_final.json(),
+        Some(json!({"project": "beta", "env": "env-beta"}))
+    );
+
+    gateway.shutdown().await;
 }

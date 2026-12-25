@@ -1609,17 +1609,30 @@ impl LoadWorker for LocalLoadWorker {
         }
 
         let executor = Arc::new(ScenarioExecutor::build(exec_cfg).await?);
-        let (mut base_vars, secret_keys) = executor.init_variables(&scenario).await?;
+        let (base_env_map, env_secret_keys) = executor.init_env().await?;
+        let (mut base_vars, var_secret_keys) = executor.init_variables(&scenario).await?;
         for (k, v) in &self.config.initial_vars {
             base_vars.insert(k.clone(), v.clone());
         }
-        let secret_values = Arc::new(collect_secret_values(&base_vars, &secret_keys));
+        let mut secret_keys = var_secret_keys;
+        secret_keys.extend(env_secret_keys);
+        let mut secret_values_vec = collect_secret_values(&base_vars, &secret_keys);
+        secret_values_vec.extend(collect_secret_values(&base_env_map, &secret_keys));
+        secret_values_vec.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secret_values_vec.dedup();
+        let secret_values = Arc::new(secret_values_vec);
+        let base_env = Arc::new(
+            base_env_map
+                .into_iter()
+                .collect::<Map<String, Value>>(),
+        );
         let base_vars = Arc::new(base_vars);
 
         // 5. Compile main_steps into FastHttp vs Fallback execution plans.
         let compiled_steps = Arc::new(compile_main_steps(
             &self.config.project,
             &scenario,
+            &base_env,
             &base_vars,
             self.config.local_mock_port,
         ));
@@ -1734,6 +1747,7 @@ impl LoadWorker for LocalLoadWorker {
                 vu_idx,
                 compiled_steps: Arc::clone(&compiled_steps),
                 datasets: Arc::clone(&datasets),
+                base_env: Arc::clone(&base_env),
                 base_vars: Arc::clone(&base_vars),
                 secret_values: Arc::clone(&secret_values),
                 outbound_policy: Arc::clone(&self.config.outbound_policy),
@@ -1882,6 +1896,7 @@ struct VuTaskContext {
     vu_idx: u32,
     compiled_steps: Arc<Vec<CompiledMainStep>>,
     datasets: Arc<Vec<CsvDataset>>,
+    base_env: Arc<Map<String, Value>>,
     base_vars: Arc<BTreeMap<String, Value>>,
     secret_values: Arc<Vec<String>>,
     outbound_policy: Arc<dyn OutboundPolicy>,
@@ -1924,6 +1939,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
         BTreeMap::new()
     };
     let mut extra_namespaces: BTreeMap<String, Value> = BTreeMap::new();
+    extra_namespaces.insert("env".to_owned(), Value::Object((*ctx.base_env).clone()));
 
     loop {
         if *ctx.cancel_rx.borrow() || *ctx.exhausted_rx.borrow() || Instant::now() >= ctx.deadline {
@@ -1967,6 +1983,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
         // Sample next row from every bound CSV dataset.
         if !ctx.datasets.is_empty() {
             extra_namespaces.clear();
+            extra_namespaces.insert("env".to_owned(), Value::Object((*ctx.base_env).clone()));
             let mut exhausted = false;
             for ds in ctx.datasets.iter() {
                 if let Some(row_val) = ds.next_row_value() {
@@ -2054,6 +2071,7 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                         base_path,
                         global_headers,
                         override_body.as_deref(),
+                        Some(ctx.base_env.as_ref()),
                         &vu_vars,
                         ctx.local_mock_port,
                         &tmpl_ctx,
@@ -2980,8 +2998,13 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
     }
 
     let executor = ScenarioExecutor::build(exec_cfg).await?;
+    let (base_env_map, _) = executor.init_env().await?;
     let (mut vars, secret_keys) = executor.init_variables(&scenario).await?;
-    let empty_extra = BTreeMap::new();
+    let mut env_extra = BTreeMap::new();
+    env_extra.insert(
+        "env".to_owned(),
+        Value::Object(base_env_map.into_iter().collect()),
+    );
 
     let started_at = chrono::Utc::now().to_rfc3339();
 
@@ -2991,7 +3014,7 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
             ScenarioPhase::Setup,
             &scenario.setup_steps,
             &mut vars,
-            &empty_extra,
+            &env_extra,
             true,
         )
         .await;
@@ -3002,7 +3025,7 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
                 ScenarioPhase::Teardown,
                 &scenario.teardown_steps,
                 &mut vars,
-                &empty_extra,
+                &env_extra,
                 false,
             )
             .await;
@@ -3117,7 +3140,7 @@ pub async fn run_load_plan(config: LoadControllerConfig) -> Result<LoadRunOutput
             ScenarioPhase::Teardown,
             &scenario.teardown_steps,
             &mut vars,
-            &empty_extra,
+            &env_extra,
             false,
         )
         .await;
@@ -3318,6 +3341,7 @@ fn load_plan_datasets(
 fn compile_main_steps(
     project: &SimMockProjectEnvelope,
     scenario: &ScenarioSpec,
+    base_env: &Map<String, Value>,
     base_vars: &BTreeMap<String, Value>,
     local_mock_port: Option<u16>,
 ) -> Vec<CompiledMainStep> {
@@ -3382,6 +3406,7 @@ fn compile_main_steps(
                                 if let Ok(url) = resolve_target_url(
                                     &api.path,
                                     &project.project.base_path,
+                                    Some(base_env),
                                     base_vars,
                                     local_mock_port,
                                 ) {
@@ -3466,6 +3491,7 @@ fn render_fast_http_request(
     base_path: &str,
     global_headers: &BTreeMap<String, String>,
     override_body: Option<&str>,
+    env: Option<&Map<String, Value>>,
     vars: &BTreeMap<String, Value>,
     local_mock_port: Option<u16>,
     tmpl_ctx: &Value,
@@ -3478,7 +3504,7 @@ fn render_fast_http_request(
     } else {
         raw_path.to_owned()
     };
-    let url = resolve_target_url(&rendered_path, base_path, vars, local_mock_port)?;
+    let url = resolve_target_url(&rendered_path, base_path, env, vars, local_mock_port)?;
 
     let mut headers = BTreeMap::new();
     for (k, v) in global_headers {
@@ -3605,6 +3631,7 @@ fn resolve_api<'a>(project: &'a SimMockProjectEnvelope, raw_key: &str) -> Option
 fn resolve_target_url(
     rendered_path: &str,
     project_base_path: &str,
+    env: Option<&Map<String, Value>>,
     vars: &BTreeMap<String, Value>,
     local_mock_port: Option<u16>,
 ) -> Result<String, BilingualError> {
@@ -3614,10 +3641,19 @@ fn resolve_target_url(
         return Ok(path_trimmed.to_owned());
     }
 
-    let base_url = if let Some(val) = vars.get("BASE_URL").or_else(|| {
-        vars.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("base_url"))
-            .map(|(_, v)| v)
+    let env_base = env.and_then(|e| {
+        e.get("BASE_URL").or_else(|| {
+            e.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("base_url"))
+                .map(|(_, v)| v)
+        })
+    });
+    let base_url = if let Some(val) = env_base.or_else(|| {
+        vars.get("BASE_URL").or_else(|| {
+            vars.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("base_url"))
+                .map(|(_, v)| v)
+        })
     }) {
         let s = match val {
             Value::String(s) => s.trim().to_owned(),
@@ -5772,6 +5808,7 @@ mod tests {
             "",
             &global_headers,
             None,
+            None,
             &vars,
             None,
             &tmpl_ctx,
@@ -5796,6 +5833,7 @@ mod tests {
             "http://127.0.0.1:9000/api/test",
             "",
             &BTreeMap::new(),
+            None,
             None,
             &vars,
             None,

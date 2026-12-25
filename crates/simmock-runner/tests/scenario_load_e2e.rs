@@ -762,7 +762,7 @@ async fn three_phase_multiproto_sqlite_scenario_e2e_and_junit_xml() {
             vec![AssertionSpec {
                 target: "jsonpath:$.status".to_owned(),
                 operator: MatchOperator::EqualTo,
-                expected: Some(json!("unexpected-${vars.API_TOKEN}")),
+                expected: Some(json!("unexpected-${env.API_TOKEN}")),
             }],
         )],
         teardown_steps,
@@ -771,7 +771,7 @@ async fn three_phase_multiproto_sqlite_scenario_e2e_and_junit_xml() {
     let mut global_headers = BTreeMap::new();
     global_headers.insert(
         "Authorization".to_owned(),
-        "Bearer ${vars.API_TOKEN}".to_owned(),
+        "Bearer ${env.API_TOKEN}".to_owned(),
     );
 
     let runner_project = SimMockProjectEnvelope {

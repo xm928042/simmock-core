@@ -12,9 +12,13 @@ use std::time::{Duration, Instant};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 use simmock_matcher::{eval_jsonpath, JsonPathResult};
-use simmock_protocol::{BankOperationSpec, BankOperationType, DataSourceSpec, DataSourceType};
+use simmock_protocol::{
+    BankOperationSpec, BankOperationType, BankVariableSetSpec, BankVariableSpec, CaptureRuleSpec,
+    DataSourceSpec, DataSourceType,
+};
 use simmock_template::{
     OutboundCaller, OutboundContext, OutboundPolicy, TemplateEngine, VarExpandOptions,
 };
@@ -22,6 +26,7 @@ use tokio::sync::RwLock;
 
 use crate::bank_guard::{validate_redis_command, validate_sql_access_for_dialect, SqlDialect};
 use crate::error::{self, BilingualError};
+use crate::http_client::{RunnerHttpClient, RunnerHttpRequest};
 use crate::redis_connector::{
     connect_redis, execute_redis_command_with_retry_hint, ping_redis_with_retry_hint,
     RedisConnectContext, RedisExecutionResult, RedisFailureKind, RedisPoolHandle,
@@ -163,23 +168,58 @@ pub struct DataSourceHealthReport {
     pub latency_ms: f64,
 }
 
+/// Structured HTTP response details returned for `BankOperationType::HttpCall`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BankHttpExecutionResult {
+    /// Final HTTP response status code.
+    pub status_code: u16,
+    /// Final URL after any redirects.
+    pub final_url: String,
+    /// Response headers map.
+    pub headers: BTreeMap<String, String>,
+    /// Parsed JSON body when valid JSON, string otherwise, or `null` when empty.
+    pub body: serde_json::Value,
+    /// HTTP request round-trip duration in milliseconds.
+    pub duration_ms: f64,
+}
+
+/// Captured variable mutation targeting a specific variable set slug.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CapturedVarMutation {
+    /// Destination variable set slug (`"global"`, owning set slug, or explicit `target_set_slug`).
+    pub target_set_slug: String,
+    /// Captured variable name.
+    pub key: String,
+    /// Captured JSON value.
+    pub value: serde_json::Value,
+}
+
 /// Structured result of executing a [`BankOperationSpec`] via [`BankConnectorManager`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BankOperationResult {
     /// Executed operation key.
     pub operation_key: String,
-    /// Target datasource key.
+    /// Target datasource key (empty for `http_call`).
     pub datasource_key: String,
-    /// Operation engine type (`db_query` or `redis_cmd`).
+    /// Operation engine type (`db_query`, `redis_cmd`, or `http_call`).
     pub op_type: BankOperationType,
     /// SQL execution details when `op_type == BankOperationType::DbQuery`.
     pub sql: Option<SqlExecutionResult>,
     /// Redis execution details when `op_type == BankOperationType::RedisCmd`.
     pub redis: Option<RedisExecutionResult>,
+    /// HTTP execution details when `op_type == BankOperationType::HttpCall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<BankHttpExecutionResult>,
     /// Unified JSON representation evaluated by `capture_rules`.
     pub result_json: serde_json::Value,
-    /// Variables extracted by `op.capture_rules`.
+    /// Variables extracted by `op.capture_rules` keyed by variable name.
     pub captured_vars: BTreeMap<String, serde_json::Value>,
+    /// Ordered capture mutations routed to their resolved `target_set_slug`.
+    #[serde(default)]
+    pub captured_mutations: Vec<CapturedVarMutation>,
+    /// `true` only when `allow_persistent_writeback` was enabled and mutations were written back.
+    #[serde(default)]
+    pub persistent_writeback_applied: bool,
     /// End-to-end execution duration in milliseconds.
     pub duration_ms: f64,
 }
@@ -538,7 +578,9 @@ impl BankConnectorManager {
     }
 
     /// Executes a [`BankOperationSpec`] against `ds` with template evaluation, safety guards,
-    /// runtime secret lookup, policy checks, and JSONPath variable capture.
+    /// runtime secret lookup, policy checks, and JSONPath/regex variable capture.
+    ///
+    /// Persistent writeback to variable sets is disabled on this convenience wrapper.
     pub async fn execute_operation(
         &self,
         ds: &DataSourceSpec,
@@ -546,180 +588,231 @@ impl BankConnectorManager {
         template_ctx: &serde_json::Value,
         explicit_params: &[serde_json::Value],
     ) -> Result<BankOperationResult, BilingualError> {
-        let started = Instant::now();
+        self.execute_operation_with_sets(
+            Some(ds),
+            op,
+            "global",
+            template_ctx,
+            explicit_params,
+            None,
+            None,
+            false,
+        )
+        .await
+    }
 
-        // 1. Validate datasource availability and operation/datasource engine compatibility.
-        Self::validate_datasource_runnable(ds)?;
-        match (op.op_type, ds.db_type) {
-            (
-                BankOperationType::DbQuery,
-                DataSourceType::Mysql | DataSourceType::Postgres | DataSourceType::Sqlite,
-            )
-            | (BankOperationType::RedisCmd, DataSourceType::Redis) => {}
-            (BankOperationType::DbQuery, DataSourceType::Redis) => {
-                return Err(error::datasource_type_mismatch(
-                    format!("操作 `{}` 为 SQL 查询，不能对 Redis 数据源 `{}` 执行", op.key, ds.key),
-                    format!(
-                        "Operation `{}` is a SQL query and cannot run on Redis datasource `{}`",
-                        error::sanitize_ascii(&op.key),
-                        error::sanitize_ascii(&ds.key)
-                    ),
-                ));
+    /// Executes a [`BankOperationSpec`] (SQL, Redis, or outbound HTTP) with isolated `runtime_env`,
+    /// named `var_sets`, and an explicit `allow_persistent_writeback` guard.
+    ///
+    /// When `allow_persistent_writeback == false` (mandatory for Mock execution), `var_sets` is
+    /// strictly read-only and all captured mutations are returned exclusively in
+    /// [`BankOperationResult::captured_mutations`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_operation_with_sets(
+        &self,
+        ds: Option<&DataSourceSpec>,
+        op: &BankOperationSpec,
+        owning_set_slug: &str,
+        template_ctx: &serde_json::Value,
+        explicit_params: &[serde_json::Value],
+        runtime_env: Option<&Map<String, Value>>,
+        var_sets: Option<&mut [BankVariableSetSpec]>,
+        allow_persistent_writeback: bool,
+    ) -> Result<BankOperationResult, BilingualError> {
+        let started = Instant::now();
+        let effective_owning_set = {
+            let trimmed = owning_set_slug.trim();
+            if trimmed.is_empty() {
+                "global"
+            } else {
+                trimmed
             }
-            (BankOperationType::RedisCmd, other) => {
-                return Err(error::datasource_type_mismatch(
-                    format!(
-                        "操作 `{}` 为 Redis 命令，不能对 `{other:?}` 数据源 `{}` 执行",
-                        op.key, ds.key
-                    ),
-                    format!(
-                        "Operation `{}` is a Redis command and cannot run on `{other:?}` datasource `{}`",
-                        error::sanitize_ascii(&op.key),
-                        error::sanitize_ascii(&ds.key)
-                    ),
-                ));
-            }
-            (BankOperationType::HttpCall, _) => {
-                return Err(BilingualError::new(
-                    "runner.http_call_not_implemented",
-                    format!("操作 `{}` 为 http_call 类型，当前路径暂未启用 HTTP 执行器", op.key),
-                    format!(
-                        "Operation `{}` has op_type `http_call`, whose executor is not enabled on this path yet",
-                        error::sanitize_ascii(&op.key)
-                    ),
-                ));
-            }
-        }
+        };
+
+        let effective_ctx = build_effective_bank_context(
+            template_ctx,
+            runtime_env,
+            var_sets.as_deref(),
+        );
 
         let effective_timeout =
             clamp_bank_timeout_ms(op.timeout_ms, self.config.default_timeout_ms);
 
-        // 2. Run lexical read-only guards and template compilation BEFORE any secret lookup or connection.
-        enum PreparedOperation {
-            Sql {
-                compiled: crate::sql_compiler::CompiledSqlQuery,
-                kind: crate::bank_guard::SqlStatementKind,
-            },
-            Redis {
-                command: String,
-                args: Vec<String>,
-            },
-        }
-
-        let prepared = match op.op_type {
-            BankOperationType::DbQuery => {
-                let dialect: SqlDialect = datasource_dialect(ds.db_type)?;
-                let sql_text = op.sql_text.as_deref().unwrap_or("");
-                let _pre_analysis = validate_sql_access_for_dialect(sql_text, dialect, op.is_write)?;
-                let mut engine = TemplateEngine::new();
-                let expanded_ctx =
-                    engine.expand_context_vars(template_ctx, VarExpandOptions::default())?;
-                let compiled = compile_parameterized_sql(
-                    sql_text,
-                    dialect,
-                    &mut engine,
-                    &expanded_ctx,
-                    explicit_params,
-                )?;
-                let post_analysis =
-                    validate_sql_access_for_dialect(&compiled.sql, dialect, op.is_write)?;
-                PreparedOperation::Sql {
-                    compiled,
-                    kind: post_analysis.kind,
-                }
-            }
-            BankOperationType::RedisCmd => {
-                let raw_cmd = op.redis_command.as_deref().unwrap_or("");
-                let raw_args = op.redis_args.as_deref().unwrap_or(&[]);
-                let mut engine = TemplateEngine::new();
-                let expanded_ctx =
-                    engine.expand_context_vars(template_ctx, VarExpandOptions::default())?;
-                let mut rendered_args = Vec::with_capacity(raw_args.len());
-                for arg in raw_args {
-                    if arg.contains("${") {
-                        let rendered = engine.render_text(arg, &expanded_ctx)?;
-                        rendered_args.push(rendered);
-                    } else {
-                        rendered_args.push(arg.clone());
-                    }
-                }
-                let normalized_cmd = validate_redis_command(raw_cmd, &rendered_args, op.is_write)?;
-                PreparedOperation::Redis {
-                    command: normalized_cmd,
-                    args: rendered_args,
-                }
-            }
-            BankOperationType::HttpCall => {
-                return Err(BilingualError::new(
-                    "runner.http_call_not_implemented",
-                    format!("操作 `{}` 为 http_call 类型，当前路径暂未启用 HTTP 执行器", op.key),
+        let (sql, redis, http, datasource_key) = if op.op_type == BankOperationType::HttpCall {
+            let http_res = self
+                .execute_http_operation(op, &effective_ctx, effective_timeout)
+                .await?;
+            (None, None, Some(http_res), String::new())
+        } else {
+            let ds = ds.ok_or_else(|| {
+                error::datasource_type_mismatch(
+                    format!("操作 `{}` 需要绑定可用的数据源", op.key),
                     format!(
-                        "Operation `{}` has op_type `http_call`, whose executor is not enabled on this path yet",
-                        error::sanitize_ascii(&op.key)
-                    ),
-                ));
-            }
-        };
-
-        // 3. Execute within overall timeout budget (secret lookup + policy check + pool + execution).
-        let deadline = Self::compute_deadline(effective_timeout);
-        let exec_fut = async {
-            let secret = self.resolve_secret(ds).await?;
-
-            match prepared {
-                PreparedOperation::Sql { compiled, kind } => {
-                    let rem_connect = Self::remaining_timeout_ms(deadline, effective_timeout)?;
-                    let pool = self
-                        .get_or_connect_sql_pool(ds, secret.as_deref(), rem_connect)
-                        .await?;
-                    let rem_exec = Self::remaining_timeout_ms(deadline, effective_timeout)?;
-                    let max_rows = Some(
-                        op.max_rows
-                            .filter(|&n| n > 0)
-                            .unwrap_or(self.config.default_max_rows),
-                    );
-                    let sql_res = execute_sql_query(
-                        &pool,
-                        &compiled,
-                        kind,
-                        max_rows,
-                        rem_exec,
-                        secret.as_deref(),
-                    )
-                    .await?;
-                    Ok::<_, BilingualError>((Some(sql_res), None))
-                }
-                PreparedOperation::Redis { command, args } => {
-                    let redis_res = self
-                        .execute_redis_with_recovery(
-                            ds,
-                            secret.as_deref(),
-                            &command,
-                            &args,
-                            deadline,
-                            effective_timeout,
-                        )
-                        .await?;
-                    Ok::<_, BilingualError>((None, Some(redis_res)))
-                }
-            }
-        };
-
-        let (sql, redis) = tokio::time::timeout(Duration::from_millis(effective_timeout), exec_fut)
-            .await
-            .map_err(|_| {
-                error::timeout(
-                    format!("数据银行操作 `{}` 执行超时（{effective_timeout} ms）", op.key),
-                    format!(
-                        "Data Bank operation `{}` timed out after {effective_timeout} ms",
+                        "Operation `{}` requires an enabled datasource",
                         error::sanitize_ascii(&op.key)
                     ),
                 )
-            })??;
+            })?;
 
-        // 4. Build unified JSON result and apply capture_rules via simmock_matcher::eval_jsonpath.
-        let result_json = match (&sql, &redis) {
-            (Some(sql_res), None) => serde_json::to_value(sql_res).map_err(|err| {
+            // 1. Validate datasource availability and operation/datasource engine compatibility.
+            Self::validate_datasource_runnable(ds)?;
+            match (op.op_type, ds.db_type) {
+                (
+                    BankOperationType::DbQuery,
+                    DataSourceType::Mysql | DataSourceType::Postgres | DataSourceType::Sqlite,
+                )
+                | (BankOperationType::RedisCmd, DataSourceType::Redis) => {}
+                (BankOperationType::DbQuery, DataSourceType::Redis) => {
+                    return Err(error::datasource_type_mismatch(
+                        format!(
+                            "操作 `{}` 为 SQL 查询，不能对 Redis 数据源 `{}` 执行",
+                            op.key, ds.key
+                        ),
+                        format!(
+                            "Operation `{}` is a SQL query and cannot run on Redis datasource `{}`",
+                            error::sanitize_ascii(&op.key),
+                            error::sanitize_ascii(&ds.key)
+                        ),
+                    ));
+                }
+                (BankOperationType::RedisCmd, other) => {
+                    return Err(error::datasource_type_mismatch(
+                        format!(
+                            "操作 `{}` 为 Redis 命令，不能对 `{other:?}` 数据源 `{}` 执行",
+                            op.key, ds.key
+                        ),
+                        format!(
+                            "Operation `{}` is a Redis command and cannot run on `{other:?}` datasource `{}`",
+                            error::sanitize_ascii(&op.key),
+                            error::sanitize_ascii(&ds.key)
+                        ),
+                    ));
+                }
+                (BankOperationType::HttpCall, _) => unreachable!("handled above"),
+            }
+
+            // 2. Run lexical read-only guards and template compilation BEFORE any secret lookup or connection.
+            enum PreparedOperation {
+                Sql {
+                    compiled: crate::sql_compiler::CompiledSqlQuery,
+                    kind: crate::bank_guard::SqlStatementKind,
+                },
+                Redis {
+                    command: String,
+                    args: Vec<String>,
+                },
+            }
+
+            let prepared = match op.op_type {
+                BankOperationType::DbQuery => {
+                    let dialect: SqlDialect = datasource_dialect(ds.db_type)?;
+                    let sql_text = op.sql_text.as_deref().unwrap_or("");
+                    let _pre_analysis =
+                        validate_sql_access_for_dialect(sql_text, dialect, op.is_write)?;
+                    let mut engine = TemplateEngine::new();
+                    let expanded_ctx =
+                        engine.expand_context_vars(&effective_ctx, VarExpandOptions::default())?;
+                    let compiled = compile_parameterized_sql(
+                        sql_text,
+                        dialect,
+                        &mut engine,
+                        &expanded_ctx,
+                        explicit_params,
+                    )?;
+                    let post_analysis =
+                        validate_sql_access_for_dialect(&compiled.sql, dialect, op.is_write)?;
+                    PreparedOperation::Sql {
+                        compiled,
+                        kind: post_analysis.kind,
+                    }
+                }
+                BankOperationType::RedisCmd => {
+                    let raw_cmd = op.redis_command.as_deref().unwrap_or("");
+                    let raw_args = op.redis_args.as_deref().unwrap_or(&[]);
+                    let mut engine = TemplateEngine::new();
+                    let expanded_ctx =
+                        engine.expand_context_vars(&effective_ctx, VarExpandOptions::default())?;
+                    let mut rendered_args = Vec::with_capacity(raw_args.len());
+                    for arg in raw_args {
+                        if arg.contains("${") {
+                            let rendered = engine.render_text(arg, &expanded_ctx)?;
+                            rendered_args.push(rendered);
+                        } else {
+                            rendered_args.push(arg.clone());
+                        }
+                    }
+                    let normalized_cmd =
+                        validate_redis_command(raw_cmd, &rendered_args, op.is_write)?;
+                    PreparedOperation::Redis {
+                        command: normalized_cmd,
+                        args: rendered_args,
+                    }
+                }
+                BankOperationType::HttpCall => unreachable!("handled above"),
+            };
+
+            // 3. Execute within overall timeout budget (secret lookup + policy check + pool + execution).
+            let deadline = Self::compute_deadline(effective_timeout);
+            let exec_fut = async {
+                let secret = self.resolve_secret(ds).await?;
+
+                match prepared {
+                    PreparedOperation::Sql { compiled, kind } => {
+                        let rem_connect = Self::remaining_timeout_ms(deadline, effective_timeout)?;
+                        let pool = self
+                            .get_or_connect_sql_pool(ds, secret.as_deref(), rem_connect)
+                            .await?;
+                        let rem_exec = Self::remaining_timeout_ms(deadline, effective_timeout)?;
+                        let max_rows = Some(
+                            op.max_rows
+                                .filter(|&n| n > 0)
+                                .unwrap_or(self.config.default_max_rows),
+                        );
+                        let sql_res = execute_sql_query(
+                            &pool,
+                            &compiled,
+                            kind,
+                            max_rows,
+                            rem_exec,
+                            secret.as_deref(),
+                        )
+                        .await?;
+                        Ok::<_, BilingualError>((Some(sql_res), None))
+                    }
+                    PreparedOperation::Redis { command, args } => {
+                        let redis_res = self
+                            .execute_redis_with_recovery(
+                                ds,
+                                secret.as_deref(),
+                                &command,
+                                &args,
+                                deadline,
+                                effective_timeout,
+                            )
+                            .await?;
+                        Ok::<_, BilingualError>((None, Some(redis_res)))
+                    }
+                }
+            };
+
+            let (sql_res, redis_res) =
+                tokio::time::timeout(Duration::from_millis(effective_timeout), exec_fut)
+                    .await
+                    .map_err(|_| {
+                        error::timeout(
+                            format!("数据银行操作 `{}` 执行超时（{effective_timeout} ms）", op.key),
+                            format!(
+                                "Data Bank operation `{}` timed out after {effective_timeout} ms",
+                                error::sanitize_ascii(&op.key)
+                            ),
+                        )
+                    })??;
+            (sql_res, redis_res, None, ds.key.clone())
+        };
+
+        // 4. Build unified JSON result and apply capture_rules (JSONPath + optional regex).
+        let result_json = match (&sql, &redis, &http) {
+            (Some(sql_res), None, None) => serde_json::to_value(sql_res).map_err(|err| {
                 error::protocol_error(
                     format!("SQL 结果序列化失败：{err}"),
                     format!(
@@ -728,32 +821,180 @@ impl BankConnectorManager {
                     ),
                 )
             })?,
-            (None, Some(redis_res)) => serde_json::json!({
+            (None, Some(redis_res), None) => json!({
                 "command": redis_res.command,
                 "value": redis_res.value,
             }),
-            _ => serde_json::Value::Null,
+            (None, None, Some(http_res)) => json!({
+                "status_code": http_res.status_code,
+                "final_url": http_res.final_url,
+                "headers": http_res.headers,
+                "body": http_res.body,
+                "duration_ms": http_res.duration_ms,
+            }),
+            _ => Value::Null,
         };
 
-        let mut captured_vars = BTreeMap::new();
-        for rule in &op.capture_rules {
-            match eval_jsonpath(&result_json, &rule.path)? {
-                JsonPathResult::Present(val) => {
-                    captured_vars.insert(rule.var.clone(), val.into_owned());
-                }
-                JsonPathResult::Absent => {}
+        let (captured_vars, captured_mutations) =
+            apply_capture_rules(&op.capture_rules, &result_json, effective_owning_set)?;
+
+        // 5. Writeback guard: mutate var_sets ONLY when explicitly authorized.
+        let persistent_writeback_applied = if allow_persistent_writeback {
+            if let Some(sets) = var_sets {
+                apply_mutations_to_sets(sets, &captured_mutations)
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
 
         Ok(BankOperationResult {
             operation_key: op.key.clone(),
-            datasource_key: ds.key.clone(),
+            datasource_key,
             op_type: op.op_type,
             sql,
             redis,
+            http,
             result_json,
             captured_vars,
+            captured_mutations,
+            persistent_writeback_applied,
             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    async fn execute_http_operation(
+        &self,
+        op: &BankOperationSpec,
+        template_ctx: &Value,
+        default_timeout_ms: u64,
+    ) -> Result<BankHttpExecutionResult, BilingualError> {
+        let http_cfg = op.http_config.as_ref().ok_or_else(|| {
+            error::invalid_http_config(
+                format!("操作 `{}` 缺少 http_config", op.key),
+                format!(
+                    "operation `{}` is missing http_config",
+                    error::sanitize_ascii(&op.key)
+                ),
+            )
+        })?;
+        if http_cfg.url.trim().is_empty() {
+            return Err(error::invalid_http_config(
+                format!("操作 `{}` 的 http_config.url 不能为空", op.key),
+                format!(
+                    "operation `{}` http_config.url must not be empty",
+                    error::sanitize_ascii(&op.key)
+                ),
+            ));
+        }
+
+        let mut engine = TemplateEngine::new();
+        let expanded_ctx = engine.expand_context_vars(template_ctx, VarExpandOptions::default())?;
+
+        let rendered_url = engine.render_text(&http_cfg.url, &expanded_ctx)?;
+        let method = {
+            let trimmed = http_cfg.method.trim();
+            if trimmed.is_empty() {
+                "GET".to_owned()
+            } else {
+                trimmed.to_ascii_uppercase()
+            }
+        };
+
+        let mut headers = BTreeMap::new();
+        for (raw_k, raw_v) in &http_cfg.headers {
+            let rendered_k = if raw_k.contains("${") || raw_k.contains("$${") {
+                engine.render_text(raw_k, &expanded_ctx)?
+            } else {
+                raw_k.clone()
+            };
+            let rendered_v = if raw_v.contains("${") || raw_v.contains("$${") {
+                engine.render_text(raw_v, &expanded_ctx)?
+            } else {
+                raw_v.clone()
+            };
+            headers.insert(rendered_k, rendered_v);
+        }
+
+        let body_bytes = match http_cfg.body.as_deref() {
+            None => None,
+            Some(raw_body) => {
+                let rendered = if let Ok(parsed) = serde_json::from_str::<Value>(raw_body) {
+                    if parsed.is_object() || parsed.is_array() {
+                        if !headers
+                            .keys()
+                            .any(|k| k.eq_ignore_ascii_case("content-type"))
+                        {
+                            headers.insert("content-type".to_owned(), "application/json".to_owned());
+                        }
+                        if raw_body.contains("${") {
+                            let val = engine.render_json(&parsed, &expanded_ctx)?;
+                            serde_json::to_string(&val).map_err(|err| {
+                                error::protocol_error(
+                                    format!("序列化 HTTP 操作请求体失败：{err}"),
+                                    format!(
+                                        "failed to serialize HTTP operation body: {}",
+                                        error::sanitize_ascii(&err.to_string())
+                                    ),
+                                )
+                            })?
+                        } else {
+                            raw_body.to_owned()
+                        }
+                    } else if raw_body.contains("${") {
+                        engine.render_text(raw_body, &expanded_ctx)?
+                    } else {
+                        raw_body.to_owned()
+                    }
+                } else if raw_body.contains("${") {
+                    engine.render_text(raw_body, &expanded_ctx)?
+                } else {
+                    raw_body.to_owned()
+                };
+                Some(rendered.into_bytes())
+            }
+        };
+
+        let timeout_ms = clamp_bank_timeout_ms(
+            http_cfg.timeout_ms.filter(|&t| t > 0).unwrap_or(default_timeout_ms),
+            default_timeout_ms,
+        );
+        let mut req = RunnerHttpRequest::new(method, rendered_url.trim().to_owned());
+        req.headers = headers;
+        req.body = body_bytes;
+        req.timeout_ms = Some(timeout_ms);
+        req.follow_redirects = http_cfg.follow_redirects;
+
+        let client =
+            RunnerHttpClient::new(Arc::clone(&self.config.outbound_policy), self.config.caller)
+                .with_local_mock_port(self.config.local_mock_port);
+        let resp = tokio::time::timeout(Duration::from_millis(timeout_ms), client.execute(req))
+            .await
+            .map_err(|_| {
+                error::timeout(
+                    format!("HTTP 数据银行操作 `{}` 执行超时（{timeout_ms} ms）", op.key),
+                    format!(
+                        "HTTP Data Bank operation `{}` timed out after {timeout_ms} ms",
+                        error::sanitize_ascii(&op.key)
+                    ),
+                )
+            })??;
+
+        let parsed_body = if resp.body.is_empty() {
+            Value::Null
+        } else if let Some(json_body) = resp.json() {
+            json_body
+        } else {
+            Value::String(resp.body_text())
+        };
+
+        Ok(BankHttpExecutionResult {
+            status_code: resp.status,
+            final_url: resp.final_url,
+            headers: resp.headers,
+            body: parsed_body,
+            duration_ms: resp.timings.total_ms,
         })
     }
 
@@ -820,6 +1061,177 @@ impl BankConnectorManager {
             pool.close().await;
         }
     }
+}
+
+fn build_effective_bank_context(
+    template_ctx: &Value,
+    runtime_env: Option<&Map<String, Value>>,
+    var_sets: Option<&[BankVariableSetSpec]>,
+) -> Value {
+    let mut root = match template_ctx {
+        Value::Object(map) => map.clone(),
+        _ => Map::new(),
+    };
+
+    if let Some(env_map) = runtime_env {
+        let env_entry = root
+            .entry("env".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !env_entry.is_object() {
+            *env_entry = Value::Object(Map::new());
+        }
+        if let Value::Object(existing_env) = env_entry {
+            for (k, v) in env_map {
+                existing_env.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    if let Some(sets) = var_sets {
+        let vars_entry = root
+            .entry("vars".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !vars_entry.is_object() {
+            *vars_entry = Value::Object(Map::new());
+        }
+        if let Value::Object(existing_vars) = vars_entry {
+            for set in sets {
+                let set_entry = existing_vars
+                    .entry(set.slug.clone())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(set_map) = set_entry {
+                    for var in &set.variables {
+                        if var.is_secret {
+                            continue;
+                        }
+                        let sym = {
+                            let name = var.name.trim();
+                            if name.is_empty() {
+                                var.key.trim()
+                            } else {
+                                name
+                            }
+                        };
+                        if sym.is_empty() {
+                            continue;
+                        }
+                        if let Some(val) = &var.value {
+                            set_map
+                                .entry(sym.to_owned())
+                                .or_insert_with(|| Value::String(val.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Value::Object(root)
+}
+
+fn apply_capture_rules(
+    rules: &[CaptureRuleSpec],
+    result_json: &Value,
+    owning_set_slug: &str,
+) -> Result<(BTreeMap<String, Value>, Vec<CapturedVarMutation>), BilingualError> {
+    let mut captured_vars = BTreeMap::new();
+    let mut captured_mutations = Vec::new();
+
+    for rule in rules {
+        let path = rule.path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let JsonPathResult::Present(raw_val) = eval_jsonpath(result_json, path)? else {
+            continue;
+        };
+        let mut value = raw_val.into_owned();
+        if let Some(pattern) = rule.regex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let re = regex::Regex::new(pattern).map_err(|err| {
+                error::invalid_regex(
+                    format!("规则 `{}` 正则 `{pattern}` 编译失败：{err}", rule.var),
+                    format!(
+                        "rule `{}` failed to compile regex `{}`: {}",
+                        error::sanitize_ascii(&rule.var),
+                        error::sanitize_ascii(pattern),
+                        error::sanitize_ascii(&err.to_string())
+                    ),
+                )
+            })?;
+            let text = match &value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let Some(caps) = re.captures(&text) else {
+                continue;
+            };
+            let matched = caps.get(1).or_else(|| caps.get(0)).map(|m| m.as_str());
+            let Some(matched_str) = matched else {
+                continue;
+            };
+            value = Value::String(matched_str.to_owned());
+        }
+
+        let target_set_slug = rule
+            .target_set_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(owning_set_slug)
+            .to_owned();
+
+        captured_vars.insert(rule.var.clone(), value.clone());
+        captured_mutations.push(CapturedVarMutation {
+            target_set_slug,
+            key: rule.var.clone(),
+            value,
+        });
+    }
+
+    Ok((captured_vars, captured_mutations))
+}
+
+fn value_to_bank_string(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn apply_mutations_to_sets(
+    sets: &mut [BankVariableSetSpec],
+    mutations: &[CapturedVarMutation],
+) -> bool {
+    let mut wrote_any = false;
+    for mutation in mutations {
+        let Some(set) = sets.iter_mut().find(|s| s.slug == mutation.target_set_slug) else {
+            continue;
+        };
+        if let Some(existing) = set
+            .variables
+            .iter_mut()
+            .find(|v| v.name == mutation.key || v.key == mutation.key)
+        {
+            // Never overwrite a secret variable's plaintext value slot.
+            if existing.is_secret {
+                continue;
+            }
+            existing.value = Some(value_to_bank_string(&mutation.value));
+            existing.source = "extracted".to_owned();
+            wrote_any = true;
+        } else {
+            set.variables.push(BankVariableSpec {
+                key: mutation.key.clone(),
+                name: mutation.key.clone(),
+                value: Some(value_to_bank_string(&mutation.value)),
+                is_secret: false,
+                source: "extracted".to_owned(),
+            });
+            wrote_any = true;
+        }
+    }
+    wrote_any
 }
 
 #[cfg(test)]
@@ -1723,5 +2135,332 @@ mod tests {
         assert_eq!(redis_err.code, "template.var_cycle_detected");
 
         manager.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn bank_http_call_respects_outbound_policy_and_captures_to_target_set() {
+        use simmock_protocol::{BankHttpConfigSpec, BankVariableSetSpec, BankVariableSpec};
+        use simmock_template::{OutboundBlockedError, OutboundContext, OutboundPolicy};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct DenyAllPolicy;
+
+        #[async_trait::async_trait]
+        impl OutboundPolicy for DenyAllPolicy {
+            async fn check_url(
+                &self,
+                url: &url::Url,
+                _ctx: &OutboundContext,
+            ) -> Result<(), OutboundBlockedError> {
+                Err(OutboundBlockedError::new(
+                    url.to_string(),
+                    "test_deny_all",
+                    BilingualError::new(
+                        "policy.outbound_blocked",
+                        "测试策略禁止出站请求",
+                        "outbound request blocked by test policy",
+                    ),
+                ))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback target");
+        let port = listener.local_addr().expect("local addr").port();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"auth":{"header":"Bearer tok-98765"},"trace":"tr-42"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let op = BankOperationSpec {
+            key: "fetch_token".to_owned(),
+            name: "Fetch Token".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "POST".to_owned(),
+                url: "${env.API_BASE}/token".to_owned(),
+                headers: BTreeMap::from([("X-Client".to_owned(), "simmock".to_owned())]),
+                body: Some(r#"{"scope":"${vars.uat_auth.scope}"}"#.to_owned()),
+                timeout_ms: Some(2_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 3_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: vec![
+                CaptureRuleSpec {
+                    var: "token".to_owned(),
+                    path: "$.body.auth.header".to_owned(),
+                    regex: Some(r"Bearer\s+(tok-\d+)".to_owned()),
+                    target_set_slug: None,
+                },
+                CaptureRuleSpec {
+                    var: "last_trace".to_owned(),
+                    path: "$.body.trace".to_owned(),
+                    regex: None,
+                    target_set_slug: Some("audit".to_owned()),
+                },
+            ],
+        };
+
+        let mut env_map = serde_json::Map::new();
+        env_map.insert(
+            "API_BASE".to_owned(),
+            json!(format!("http://127.0.0.1:{port}")),
+        );
+        let mut var_sets = vec![
+            BankVariableSetSpec {
+                slug: "uat_auth".to_owned(),
+                name: "UAT Auth".to_owned(),
+                description: String::new(),
+                is_builtin: false,
+                variables: vec![BankVariableSpec {
+                    key: "scope".to_owned(),
+                    name: "scope".to_owned(),
+                    value: Some("read".to_owned()),
+                    is_secret: false,
+                    source: "manual".to_owned(),
+                }],
+                operations: vec![op.clone()],
+            },
+            BankVariableSetSpec {
+                slug: "audit".to_owned(),
+                name: "Audit".to_owned(),
+                description: String::new(),
+                is_builtin: false,
+                variables: Vec::new(),
+                operations: Vec::new(),
+            },
+        ];
+
+        // 1. Deny policy must block the outbound HttpCall before connecting.
+        let deny_manager = BankConnectorManager::new(BankConnectorConfig::new(
+            Arc::new(DenyAllPolicy),
+            Arc::new(TrackingSecretProvider::new(&[])),
+        ));
+        let blocked_err = deny_manager
+            .execute_operation_with_sets(
+                None,
+                &op,
+                "uat_auth",
+                &json!({}),
+                &[],
+                Some(&env_map),
+                Some(&mut var_sets),
+                true,
+            )
+            .await
+            .expect_err("deny policy must block http_call");
+        assert!(
+            blocked_err.code.contains("outbound") || blocked_err.code.contains("blocked"),
+            "unexpected error code: {}",
+            blocked_err.code
+        );
+
+        // 2. DesktopLocalPolicy invokes loopback target, applies JSONPath + regex,
+        // and routes captures to owning set (default) or explicit target_set_slug.
+        let allow_manager = BankConnectorManager::new(BankConnectorConfig::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            Arc::new(TrackingSecretProvider::new(&[])),
+        ));
+        let res = allow_manager
+            .execute_operation_with_sets(
+                None,
+                &op,
+                "uat_auth",
+                &json!({}),
+                &[],
+                Some(&env_map),
+                Some(&mut var_sets),
+                true,
+            )
+            .await
+            .expect("http_call should succeed under DesktopLocalPolicy");
+        assert_eq!(res.op_type, BankOperationType::HttpCall);
+        assert!(res.persistent_writeback_applied);
+        assert_eq!(res.captured_vars.get("token"), Some(&json!("tok-98765")));
+        assert_eq!(res.captured_vars.get("last_trace"), Some(&json!("tr-42")));
+        assert_eq!(
+            res.captured_mutations,
+            vec![
+                CapturedVarMutation {
+                    target_set_slug: "uat_auth".to_owned(),
+                    key: "token".to_owned(),
+                    value: json!("tok-98765"),
+                },
+                CapturedVarMutation {
+                    target_set_slug: "audit".to_owned(),
+                    key: "last_trace".to_owned(),
+                    value: json!("tr-42"),
+                },
+            ]
+        );
+        assert_eq!(
+            var_sets[0]
+                .variables
+                .iter()
+                .find(|v| v.name == "token")
+                .and_then(|v| v.value.as_deref()),
+            Some("tok-98765")
+        );
+        assert_eq!(
+            var_sets[1]
+                .variables
+                .iter()
+                .find(|v| v.name == "last_trace")
+                .and_then(|v| v.value.as_deref()),
+            Some("tr-42")
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mock_execution_never_persists_set_mutations() {
+        use simmock_protocol::{BankHttpConfigSpec, BankVariableSetSpec, BankVariableSpec};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind counter target");
+        let port = listener.local_addr().expect("local addr").port();
+        let server_task = tokio::spawn(async move {
+            let mut seq = 1u64;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let current = seq;
+                seq += 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = format!(r#"{{"counter":{current}}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let op = BankOperationSpec {
+            key: "bump_counter".to_owned(),
+            name: "Bump Counter".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "GET".to_owned(),
+                url: format!("http://127.0.0.1:{port}/next"),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(2_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 3_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: vec![CaptureRuleSpec {
+                var: "counter".to_owned(),
+                path: "$.body.counter".to_owned(),
+                regex: None,
+                target_set_slug: Some("test".to_owned()),
+            }],
+        };
+
+        let mut base_sets = vec![BankVariableSetSpec {
+            slug: "test".to_owned(),
+            name: "Test".to_owned(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![BankVariableSpec {
+                key: "counter".to_owned(),
+                name: "counter".to_owned(),
+                value: Some("0".to_owned()),
+                is_secret: false,
+                source: "manual".to_owned(),
+            }],
+            operations: vec![op.clone()],
+        }];
+        let snapshot_before = base_sets.clone();
+
+        let manager = Arc::new(BankConnectorManager::new(BankConnectorConfig::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            Arc::new(TrackingSecretProvider::new(&[])),
+        )));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let mgr = Arc::clone(&manager);
+            let op_clone = op.clone();
+            handles.push(tokio::spawn(async move {
+                mgr.execute_operation_with_sets(
+                    None,
+                    &op_clone,
+                    "test",
+                    &json!({}),
+                    &[],
+                    None,
+                    None,
+                    false,
+                )
+                .await
+            }));
+        }
+        for handle in handles {
+            let res = handle
+                .await
+                .expect("join")
+                .expect("concurrent read-only http_call");
+            assert!(!res.persistent_writeback_applied);
+            assert_eq!(res.captured_mutations.len(), 1);
+            assert_eq!(res.captured_mutations[0].target_set_slug, "test");
+            assert_eq!(res.captured_mutations[0].key, "counter");
+        }
+
+        // Even when a caller passes Some(&mut base_sets), allow_persistent_writeback == false
+        // MUST leave base_sets completely untouched.
+        let guarded = manager
+            .execute_operation_with_sets(
+                None,
+                &op,
+                "test",
+                &json!({}),
+                &[],
+                None,
+                Some(&mut base_sets),
+                false,
+            )
+            .await
+            .expect("guarded call succeeds");
+        assert!(!guarded.persistent_writeback_applied);
+        assert_eq!(guarded.captured_mutations.len(), 1);
+        assert_eq!(base_sets, snapshot_before);
+
+        server_task.abort();
     }
 }

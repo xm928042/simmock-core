@@ -68,6 +68,9 @@ pub struct ScenarioRunConfig {
     pub default_timeout_ms: u64,
     /// Optional cancellation watch receiver aborting `setup`/`main` while preserving `teardown`.
     pub cancel_rx: Option<watch::Receiver<bool>>,
+    /// Controls whether variable captures targeting Bank sets may persist to shared state.
+    /// Mock execution mode MUST always set this to `false`.
+    pub allow_persistent_writeback: bool,
 }
 
 impl fmt::Debug for ScenarioRunConfig {
@@ -82,6 +85,7 @@ impl fmt::Debug for ScenarioRunConfig {
             .field("max_bank_connections", &self.max_bank_connections)
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("has_cancel_rx", &self.cancel_rx.is_some())
+            .field("allow_persistent_writeback", &self.allow_persistent_writeback)
             .finish_non_exhaustive()
     }
 }
@@ -106,6 +110,7 @@ impl ScenarioRunConfig {
             max_bank_connections: DEFAULT_BANK_POOL_CONNECTIONS,
             default_timeout_ms: DEFAULT_HTTP_TIMEOUT_MS,
             cancel_rx: None,
+            allow_persistent_writeback: false,
         }
     }
 
@@ -166,6 +171,13 @@ impl ScenarioRunConfig {
     #[must_use]
     pub fn with_cancel_rx(mut self, cancel_rx: watch::Receiver<bool>) -> Self {
         self.cancel_rx = Some(cancel_rx);
+        self
+    }
+
+    /// Enables or disables persistent writeback of Bank set mutations (Mock mode always sets `false`).
+    #[must_use]
+    pub const fn with_allow_persistent_writeback(mut self, allow: bool) -> Self {
+        self.allow_persistent_writeback = allow;
         self
     }
 }
@@ -288,6 +300,15 @@ impl SecretTracker {
             if let Some(Value::String(s)) = vars.get(key) {
                 if !s.is_empty() {
                     tracker.values.push(s.clone());
+                }
+            }
+            for val in vars.values() {
+                if let Value::Object(set_map) = val {
+                    if let Some(Value::String(s)) = set_map.get(key) {
+                        if !s.is_empty() {
+                            tracker.values.push(s.clone());
+                        }
+                    }
                 }
             }
         }
@@ -514,7 +535,48 @@ impl ScenarioExecutor {
         self.proto_registry.as_ref()
     }
 
-    /// Resolves initial environment, global bank, and scenario variables plus tracked secret names.
+    /// Resolves active environment variables into an isolated `env` map (never mixed into `vars`)
+    /// along with secret keys belonging to that environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BilingualError`] if [`SecretProvider::get_secret`] fails.
+    pub async fn init_env(&self) -> Result<(BTreeMap<String, Value>, HashSet<String>), BilingualError> {
+        let mut tracker = SecretTracker::default();
+        let env_map = self.init_env_with_tracker(&mut tracker).await?;
+        let env_btree = env_map.into_iter().collect();
+        Ok((env_btree, tracker.keys))
+    }
+
+    async fn init_env_with_tracker(
+        &self,
+        tracker: &mut SecretTracker,
+    ) -> Result<Map<String, Value>, BilingualError> {
+        let mut env_map = Map::new();
+        if let Some(env) = self.active_env() {
+            for env_var in &env.variables {
+                if env_var.is_secret {
+                    tracker.register_secret_key(env_var.key.clone(), None);
+                    let secret_ref = format!("env/{}/{}", env.slug, env_var.key);
+                    let resolved = self
+                        .config
+                        .secret_provider
+                        .get_secret(&secret_ref)
+                        .await
+                        .map_err(|err| tracker.scrub_error(err))?;
+                    if let Some(secret) = resolved {
+                        tracker.register_secret_key(env_var.key.clone(), Some(&secret));
+                        env_map.insert(env_var.key.clone(), Value::String(secret));
+                    }
+                } else if let Some(val) = &env_var.default_value {
+                    env_map.insert(env_var.key.clone(), Value::String(val.clone()));
+                }
+            }
+        }
+        Ok(env_map)
+    }
+
+    /// Resolves initial Bank set and scenario variables (isolated from `env.*`) plus tracked secret names.
     ///
     /// # Errors
     ///
@@ -534,63 +596,75 @@ impl ScenarioExecutor {
         let mut vars = BTreeMap::new();
         let mut tracker = SecretTracker::default();
 
-        // 1. Global Data Bank variables (lowest precedence)
-        if let Some(global_set) = self.config.project.bank.sets.iter().find(|s| s.slug == "global")
-        {
-            for bank_var in &global_set.variables {
+        // 1. Named Data Bank variable sets (populated under `vars.<set_slug>.<name>`).
+        // Non-colliding `"global"` symbols are mirrored flat for legacy Golden Test compatibility.
+        for set in &self.config.project.bank.sets {
+            let mut set_obj = Map::new();
+            for bank_var in &set.variables {
                 let symbol = bank_variable_symbol(bank_var).to_owned();
                 if bank_var.is_secret {
                     tracker.register_secret_key(symbol.clone(), None);
                     tracker.register_secret_key(bank_var.key.clone(), None);
-                    let primary_ref = format!("bank/{}", bank_var.key);
+                    let primary_ref = if set.slug == "global" {
+                        format!("bank/{}", bank_var.key)
+                    } else {
+                        format!("bank/{}/{}", set.slug, bank_var.key)
+                    };
                     let mut resolved = self
                         .config
                         .secret_provider
                         .get_secret(&primary_ref)
                         .await
                         .map_err(|err| tracker.scrub_error(err))?;
-                    if resolved.is_none() && symbol != bank_var.key {
-                        let fallback_ref = format!("bank/{symbol}");
-                        resolved = self
-                            .config
-                            .secret_provider
-                            .get_secret(&fallback_ref)
-                            .await
-                            .map_err(|err| tracker.scrub_error(err))?;
+                    if resolved.is_none() {
+                        let fallback_ref = if set.slug == "global" && symbol != bank_var.key {
+                            format!("bank/{symbol}")
+                        } else {
+                            format!("bank/{}", bank_var.key)
+                        };
+                        if fallback_ref != primary_ref {
+                            resolved = self
+                                .config
+                                .secret_provider
+                                .get_secret(&fallback_ref)
+                                .await
+                                .map_err(|err| tracker.scrub_error(err))?;
+                        }
                     }
                     if let Some(secret) = resolved {
                         tracker.register_secret_key(symbol.clone(), Some(&secret));
-                        vars.insert(symbol, Value::String(secret));
+                        set_obj.insert(symbol.clone(), Value::String(secret.clone()));
+                        if set.slug == "global"
+                            && !self
+                                .config
+                                .project
+                                .bank
+                                .sets
+                                .iter()
+                                .any(|s| s.slug == symbol)
+                        {
+                            vars.insert(symbol, Value::String(secret));
+                        }
                     }
                 } else if let Some(val) = &bank_var.value {
-                    vars.insert(symbol, Value::String(val.clone()));
-                }
-            }
-        }
-
-        // 2. Active environment variables (override global bank defaults)
-        if let Some(env) = self.active_env() {
-            for env_var in &env.variables {
-                if env_var.is_secret {
-                    tracker.register_secret_key(env_var.key.clone(), None);
-                    let secret_ref = format!("env/{}/{}", env.slug, env_var.key);
-                    let resolved = self
-                        .config
-                        .secret_provider
-                        .get_secret(&secret_ref)
-                        .await
-                        .map_err(|err| tracker.scrub_error(err))?;
-                    if let Some(secret) = resolved {
-                        tracker.register_secret_key(env_var.key.clone(), Some(&secret));
-                        vars.insert(env_var.key.clone(), Value::String(secret));
+                    set_obj.insert(symbol.clone(), Value::String(val.clone()));
+                    if set.slug == "global"
+                        && !self
+                            .config
+                            .project
+                            .bank
+                            .sets
+                            .iter()
+                            .any(|s| s.slug == symbol)
+                    {
+                        vars.insert(symbol, Value::String(val.clone()));
                     }
-                } else if let Some(val) = &env_var.default_value {
-                    vars.insert(env_var.key.clone(), Value::String(val.clone()));
                 }
             }
+            vars.insert(set.slug.clone(), Value::Object(set_obj));
         }
 
-        // 3. Scenario-scoped variables (highest initial precedence)
+        // 2. Scenario-scoped variables (highest initial precedence inside `vars.*`)
         for (k, v) in &scenario.variables {
             if tracker.value_contains_secret(v) {
                 tracker.keys.insert(k.clone());
@@ -620,11 +694,30 @@ impl ScenarioExecutor {
             vars,
             None,
         );
+        let mut owned_extra;
+        let effective_extra = if extra_namespaces.contains_key("env") {
+            if let Some(Value::Object(env_obj)) = extra_namespaces.get("env") {
+                for key in tracker.keys.clone() {
+                    if let Some(Value::String(s)) = env_obj.get(&key) {
+                        if !s.is_empty() {
+                            tracker.register_secret_key(key, Some(s));
+                        }
+                    }
+                }
+            }
+            extra_namespaces
+        } else {
+            owned_extra = extra_namespaces.clone();
+            if let Ok(env_map) = self.init_env_with_tracker(&mut tracker).await {
+                owned_extra.insert("env".to_owned(), Value::Object(env_map));
+            }
+            &owned_extra
+        };
         self.run_phase_with_tracker(
             phase,
             steps,
             vars,
-            extra_namespaces,
+            effective_extra,
             stop_on_failure,
             &mut tracker,
             0,
@@ -699,7 +792,9 @@ impl ScenarioExecutor {
 
         let main_bank_ops = detect_main_bank_ops(&scenario, &self.config.project);
         let (mut vars, mut tracker) = self.init_variables_with_tracker(&scenario).await?;
-        let empty_extra = BTreeMap::new();
+        let env_map = self.init_env_with_tracker(&mut tracker).await?;
+        let mut extra_namespaces = BTreeMap::new();
+        extra_namespaces.insert("env".to_owned(), Value::Object(env_map));
 
         // Phase 1: setup_steps (stop on failure)
         let setup_results = self
@@ -707,7 +802,7 @@ impl ScenarioExecutor {
                 ScenarioPhase::Setup,
                 &scenario.setup_steps,
                 &mut vars,
-                &empty_extra,
+                &extra_namespaces,
                 true,
                 &mut tracker,
                 0,
@@ -722,7 +817,7 @@ impl ScenarioExecutor {
                 ScenarioPhase::Main,
                 &scenario.main_steps,
                 &mut vars,
-                &empty_extra,
+                &extra_namespaces,
                 true,
                 &mut tracker,
                 0,
@@ -740,7 +835,7 @@ impl ScenarioExecutor {
                 ScenarioPhase::Teardown,
                 &scenario.teardown_steps,
                 &mut vars,
-                &empty_extra,
+                &extra_namespaces,
                 false,
                 &mut tracker,
                 0,
@@ -1102,8 +1197,9 @@ impl ScenarioExecutor {
         };
 
         // 3. Dispatch protocol client
+        let runtime_env = extra_namespaces.get("env").and_then(Value::as_object);
         let dispatch_res = self
-            .dispatch_api_protocol(phase, &api, vars, &ctx, headers, rendered_body)
+            .dispatch_api_protocol(phase, &api, runtime_env, vars, &ctx, headers, rendered_body)
             .await;
 
         let (view, bytes_sent, bytes_received) = match dispatch_res {
@@ -1113,30 +1209,33 @@ impl ScenarioExecutor {
             }
         };
 
-        // 4. Evaluate variable extractions
-        let raw_extracted = match evaluate_extract_rules(&step.extract, &view) {
-            Ok(ext) => ext,
-            Err(err) => {
-                return StepExecutionOutcome {
-                    step_id: step.id.clone(),
-                    phase,
-                    kind: step.kind,
-                    target,
-                    passed: false,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    status_code: view.status_code,
-                    grpc_status: view.grpc_status,
-                    bytes_sent,
-                    bytes_received,
-                    assertions: Vec::new(),
-                    extracted_vars: BTreeMap::new(),
-                    error: Some(tracker.scrub_error(err)),
-                };
+        // 4. Evaluate variable extractions (honoring `target_set_slug`; `None` stays scenario-local).
+        let mut raw_extracted = BTreeMap::new();
+        for rule in &step.extract {
+            let ext = match evaluate_extract_rules(std::slice::from_ref(rule), &view) {
+                Ok(ext) => ext,
+                Err(err) => {
+                    return StepExecutionOutcome {
+                        step_id: step.id.clone(),
+                        phase,
+                        kind: step.kind,
+                        target,
+                        passed: false,
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        status_code: view.status_code,
+                        grpc_status: view.grpc_status,
+                        bytes_sent,
+                        bytes_received,
+                        assertions: Vec::new(),
+                        extracted_vars: BTreeMap::new(),
+                        error: Some(tracker.scrub_error(err)),
+                    };
+                }
+            };
+            for (k, v) in ext {
+                apply_var_mutation(vars, rule.target_set_slug.as_deref(), &k, v.clone());
+                raw_extracted.insert(k, v);
             }
-        };
-
-        for (k, v) in &raw_extracted {
-            vars.insert(k.clone(), v.clone());
         }
         let safe_extracted = tracker.filter_extracted(raw_extracted);
 
@@ -1252,10 +1351,12 @@ impl ScenarioExecutor {
         Ok(headers)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_api_protocol(
         &self,
         phase: ScenarioPhase,
         api: &ApiSpec,
+        env: Option<&Map<String, Value>>,
         vars: &BTreeMap<String, Value>,
         ctx: &Value,
         mut headers: BTreeMap<String, String>,
@@ -1269,6 +1370,7 @@ impl ScenarioExecutor {
                 let url = resolve_target_url(
                     &rendered_path,
                     base_path,
+                    env,
                     vars,
                     self.config.local_mock_port,
                     false,
@@ -1312,6 +1414,7 @@ impl ScenarioExecutor {
                 let url = resolve_target_url(
                     &rendered_path,
                     base_path,
+                    env,
                     vars,
                     self.config.local_mock_port,
                     false,
@@ -1345,6 +1448,7 @@ impl ScenarioExecutor {
                 let url = resolve_target_url(
                     &rendered_path,
                     base_path,
+                    env,
                     vars,
                     self.config.local_mock_port,
                     false,
@@ -1396,6 +1500,7 @@ impl ScenarioExecutor {
                 let url = resolve_target_url(
                     &rendered_path,
                     base_path,
+                    env,
                     vars,
                     self.config.local_mock_port,
                     true,
@@ -1450,6 +1555,7 @@ impl ScenarioExecutor {
                 let (service, method_name, call_type) = resolve_grpc_target(api, &rendered_path)?;
                 let endpoint = resolve_grpc_endpoint(
                     &rendered_path,
+                    env,
                     vars,
                     self.config.local_mock_port,
                 )?;
@@ -1512,14 +1618,14 @@ impl ScenarioExecutor {
             .unwrap_or("")
             .to_owned();
 
-        let Some(op) = self
+        let Some((owning_set_slug, op)) = self
             .config
             .project
             .bank
             .sets
             .iter()
-            .flat_map(|s| s.operations.iter())
-            .find(|o| o.key == op_key)
+            .flat_map(|s| s.operations.iter().map(move |o| (s.slug.as_str(), o)))
+            .find(|(_, o)| o.key == op_key)
         else {
             let err = tracker.scrub_error(error::scenario_failed(
                 format!("未找到步骤 `{}` 引用的数据银行操作 `{op_key}`", step.id),
@@ -1532,31 +1638,49 @@ impl ScenarioExecutor {
             return failed_step_outcome(phase, step, op_key, started, err);
         };
 
-        let Some(ds) = self
-            .config
-            .project
-            .bank
-            .datasources
-            .iter()
-            .find(|d| d.key == op.datasource_key)
-        else {
-            let err = tracker.scrub_error(error::scenario_failed(
-                format!(
-                    "未找到操作 `{op_key}` 引用的数据源 `{}`",
-                    op.datasource_key
-                ),
-                format!(
-                    "datasource `{}` referenced by bank operation `{}` was not found",
-                    error::sanitize_ascii(&op.datasource_key),
-                    error::sanitize_ascii(&op_key)
-                ),
-            ));
-            return failed_step_outcome(phase, step, op_key, started, err);
+        let ds = if op.op_type == simmock_protocol::BankOperationType::HttpCall {
+            None
+        } else {
+            let Some(found) = self
+                .config
+                .project
+                .bank
+                .datasources
+                .iter()
+                .find(|d| d.key == op.datasource_key)
+            else {
+                let err = tracker.scrub_error(error::scenario_failed(
+                    format!(
+                        "未找到操作 `{op_key}` 引用的数据源 `{}`",
+                        op.datasource_key
+                    ),
+                    format!(
+                        "datasource `{}` referenced by bank operation `{}` was not found",
+                        error::sanitize_ascii(&op.datasource_key),
+                        error::sanitize_ascii(&op_key)
+                    ),
+                ));
+                return failed_step_outcome(phase, step, op_key, started, err);
+            };
+            Some(found)
         };
 
         let ctx = build_template_context(vars, extra_namespaces);
+        let runtime_env = extra_namespaces.get("env").and_then(Value::as_object);
         let bank_res = match self
-            .race_cancel(phase, self.bank_manager.execute_operation(ds, op, &ctx, &[]))
+            .race_cancel(
+                phase,
+                self.bank_manager.execute_operation_with_sets(
+                    ds,
+                    op,
+                    owning_set_slug,
+                    &ctx,
+                    &[],
+                    runtime_env,
+                    None,
+                    false,
+                ),
+            )
             .await
         {
             Ok(res) => res,
@@ -1566,27 +1690,36 @@ impl ScenarioExecutor {
         };
 
         let mut merged_extracted = BTreeMap::new();
-        for (k, v) in bank_res.captured_vars {
-            vars.insert(k.clone(), v.clone());
-            merged_extracted.insert(k, v);
+        for mutation in bank_res.captured_mutations {
+            apply_var_mutation(
+                vars,
+                Some(&mutation.target_set_slug),
+                &mutation.key,
+                mutation.value.clone(),
+            );
+            merged_extracted.insert(mutation.key, mutation.value);
         }
 
         let body_text = bank_res.result_json.to_string();
         let bytes_received = body_text.len() as u64;
         let view = StepResponseView {
-            status_code: None,
+            status_code: bank_res.http.as_ref().map(|h| h.status_code),
             grpc_status: None,
             latency_ms: bank_res.duration_ms,
-            headers: BTreeMap::new(),
+            headers: bank_res
+                .http
+                .as_ref()
+                .map(|h| h.headers.clone())
+                .unwrap_or_default(),
             body_text,
             body_json: Some(bank_res.result_json),
         };
 
-        if !step.extract.is_empty() {
-            match evaluate_extract_rules(&step.extract, &view) {
+        for rule in &step.extract {
+            match evaluate_extract_rules(std::slice::from_ref(rule), &view) {
                 Ok(extra) => {
                     for (k, v) in extra {
-                        vars.insert(k.clone(), v.clone());
+                        apply_var_mutation(vars, rule.target_set_slug.as_deref(), &k, v.clone());
                         merged_extracted.insert(k, v);
                     }
                 }
@@ -1599,7 +1732,7 @@ impl ScenarioExecutor {
                         target: op_key,
                         passed: false,
                         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                        status_code: None,
+                        status_code: view.status_code,
                         grpc_status: None,
                         bytes_sent: 0,
                         bytes_received,
@@ -1717,7 +1850,12 @@ impl ScenarioExecutor {
             }
         };
 
-        vars.insert(var_name.clone(), rendered.clone());
+        apply_var_mutation(
+            vars,
+            step.target_set_slug.as_deref(),
+            &var_name,
+            rendered.clone(),
+        );
 
         let mut single_extracted = BTreeMap::new();
         single_extracted.insert(var_name.clone(), rendered.clone());
@@ -2060,6 +2198,32 @@ fn resolve_active_env_slug(
     }
 }
 
+fn apply_var_mutation(
+    vars: &mut BTreeMap<String, Value>,
+    target_set_slug: Option<&str>,
+    key: &str,
+    value: Value,
+) {
+    if let Some(slug) = target_set_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        let entry = vars
+            .entry(slug.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        if let Value::Object(map) = entry {
+            map.insert(key.to_owned(), value.clone());
+        }
+        // Mirror `"global"` into the flat runtime slot for compatibility with existing Golden Tests.
+        if slug == "global" {
+            vars.insert(key.to_owned(), value);
+        }
+    } else {
+        // Scenario-local runtime scope when target_set_slug is None (no cross-VU shared mutation).
+        vars.insert(key.to_owned(), value);
+    }
+}
+
 fn bank_variable_symbol(bv: &simmock_protocol::BankVariableSpec) -> &str {
     let name = bv.name.trim();
     if name.is_empty() {
@@ -2165,13 +2329,23 @@ fn has_url_scheme(raw: &str) -> bool {
 }
 
 fn lookup_base_url(
+    env: Option<&Map<String, Value>>,
     vars: &BTreeMap<String, Value>,
     local_mock_port: Option<u16>,
 ) -> Result<String, BilingualError> {
-    if let Some(val) = vars.get("BASE_URL").or_else(|| {
-        vars.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("base_url"))
-            .map(|(_, v)| v)
+    let env_val = env.and_then(|e| {
+        e.get("BASE_URL").or_else(|| {
+            e.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("base_url"))
+                .map(|(_, v)| v)
+        })
+    });
+    if let Some(val) = env_val.or_else(|| {
+        vars.get("BASE_URL").or_else(|| {
+            vars.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("base_url"))
+                .map(|(_, v)| v)
+        })
     }) {
         let s = match val {
             Value::String(s) => s.trim().to_owned(),
@@ -2193,6 +2367,7 @@ fn lookup_base_url(
 fn resolve_target_url(
     rendered_path: &str,
     project_base_path: &str,
+    env: Option<&Map<String, Value>>,
     vars: &BTreeMap<String, Value>,
     local_mock_port: Option<u16>,
     is_websocket: bool,
@@ -2201,7 +2376,7 @@ fn resolve_target_url(
     let combined = if has_url_scheme(path_trimmed) {
         path_trimmed.to_owned()
     } else {
-        let base_url = lookup_base_url(vars, local_mock_port)?;
+        let base_url = lookup_base_url(env, vars, local_mock_port)?;
         let base_trimmed = base_url.trim_end_matches('/');
         let norm_base_path = normalize_base_path(project_base_path);
         let norm_path = if path_trimmed.is_empty()
@@ -2299,6 +2474,7 @@ fn resolve_grpc_target(
 
 fn resolve_grpc_endpoint(
     rendered_path: &str,
+    env: Option<&Map<String, Value>>,
     vars: &BTreeMap<String, Value>,
     local_mock_port: Option<u16>,
 ) -> Result<String, BilingualError> {
@@ -2312,7 +2488,7 @@ fn resolve_grpc_endpoint(
         })?;
         return Ok(parsed.origin().ascii_serialization());
     }
-    lookup_base_url(vars, local_mock_port)
+    lookup_base_url(env, vars, local_mock_port)
 }
 
 fn parse_graphql_body(rendered_body: Option<&str>) -> (String, Option<String>, Option<Value>, u64) {
@@ -3120,7 +3296,7 @@ service Commerce {
             variables: BTreeMap::new(),
             setup_steps: vec![ScenarioStepSpec {
                 var_name: Some("derived_header".to_owned()),
-                value: Some(json!("Bearer ${vars.API_TOKEN}")),
+                value: Some(json!("Bearer ${env.API_TOKEN}")),
                 ..make_step("set-derived", ScenarioStepKind::SetVar)
             }],
             main_steps: vec![ScenarioStepSpec {
@@ -3153,7 +3329,7 @@ service Commerce {
                 assertions: vec![AssertionSpec {
                     target: "jsonpath:$.echo".to_owned(),
                     operator: MatchOperator::EqualTo,
-                    expected: Some(json!("${vars.API_TOKEN}")),
+                    expected: Some(json!("${env.API_TOKEN}")),
                 }],
                 ..make_step("assert-secret-mismatch", ScenarioStepKind::ApiCall)
             }],
@@ -3185,7 +3361,7 @@ service Commerce {
         project
             .project
             .global_headers
-            .insert("Authorization".to_owned(), "Bearer ${vars.API_TOKEN}".to_owned());
+            .insert("Authorization".to_owned(), "Bearer ${env.API_TOKEN}".to_owned());
         project.environments[0].variables.push(EnvVariableSpec {
             key: "API_TOKEN".to_owned(),
             default_value: None,

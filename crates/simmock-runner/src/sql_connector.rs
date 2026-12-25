@@ -2893,12 +2893,14 @@ mod tests {
                 "name": "widget",
                 "active": true,
                 "score": 9.5,
-                "meta": {"tier": "gold", "tags": [1, 2]},
+                "global": {
+                    "meta": {"tier": "gold", "tags": [1, 2]}
+                },
                 "note": null
             }
         });
         let insert_sql = "INSERT INTO items (name, active, score, meta, note, raw_blob) \
-                          VALUES (${vars.name}, ${vars.active}, ${vars.score}, ${vars.meta}, ${vars.note}, X'DEADBEEF')";
+                          VALUES (${vars.name}, ${vars.active}, ${vars.score}, ${vars.global.meta}, ${vars.note}, X'DEADBEEF')";
         let compiled_insert = compile_parameterized_sql(
             insert_sql,
             SqlDialect::Sqlite,

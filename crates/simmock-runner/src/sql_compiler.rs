@@ -831,14 +831,16 @@ mod tests {
                 "id": 42,
                 "amount": 19.75,
                 "name": "alice",
-                "meta": { "role": "admin", "tags": ["a", "b"] },
+                "global": {
+                    "meta": { "role": "admin", "tags": ["a", "b"] }
+                },
                 "list": [1, 2, 3],
                 "huge_u64": u64::MAX
             }
         });
         let sql = "SELECT * FROM orders WHERE deleted_at IS NOT ${vars.null_val} \
                    AND active = ${vars.active} AND id = ${vars.id} AND amount >= ${vars.amount} \
-                   AND name = ${vars.name} AND meta = ${vars.meta} AND list = ${vars.list} \
+                   AND name = ${vars.name} AND meta = ${vars.global.meta} AND list = ${vars.list} \
                    AND big = ${vars.huge_u64}";
 
         let expected_params = vec![

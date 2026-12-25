@@ -173,6 +173,35 @@ pub fn body_too_large(limit_bytes: usize, observed_bytes: usize) -> BilingualErr
     )
 }
 
+/// Creates a `"runner.invalid_http_config"` error when an `http_call` bank operation is misconfigured.
+#[must_use]
+pub fn invalid_http_config(
+    detail_zh: impl AsRef<str>,
+    detail_en: impl AsRef<str>,
+) -> BilingualError {
+    BilingualError::new(
+        "runner.invalid_http_config",
+        format!("HTTP 操作配置无效：{}", detail_zh.as_ref()),
+        format!(
+            "Invalid HTTP operation config: {}",
+            sanitize_ascii(detail_en.as_ref())
+        ),
+    )
+}
+
+/// Creates a `"runner.invalid_regex"` error when a capture rule regex fails to compile.
+#[must_use]
+pub fn invalid_regex(detail_zh: impl AsRef<str>, detail_en: impl AsRef<str>) -> BilingualError {
+    BilingualError::new(
+        "runner.invalid_regex",
+        format!("捕获规则正则表达式无效：{}", detail_zh.as_ref()),
+        format!(
+            "Invalid capture rule regex: {}",
+            sanitize_ascii(detail_en.as_ref())
+        ),
+    )
+}
+
 /// Creates a `"runner.write_not_allowed"` error when a write operation is attempted in read-only mode.
 #[must_use]
 pub fn write_not_allowed(detail_zh: impl AsRef<str>, detail_en: impl AsRef<str>) -> BilingualError {

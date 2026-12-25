@@ -47,3 +47,4 @@ hdrhistogram = { workspace = true }
 csv = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
+regex = { workspace = true }

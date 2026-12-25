@@ -62,12 +62,13 @@ use crate::http_client::{
     collect_headers, RunnerHttpClient, RunnerHttpRequest, RunnerHttpTransport,
     DEFAULT_MAX_RESPONSE_BYTES,
 };
+use crate::secrets::SecretProvider;
 
-type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+pub(crate) type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const TRAFFIC_PREVIEW_MAX_CHARS: usize = 4096;
-const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const GRPC_MESSAGE_ENCODE_SET: &AsciiSet = &CONTROLS.add(b'%').add(b'\r').add(b'\n');
 
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -223,7 +224,7 @@ impl MockServerConfig {
         self
     }
 
-    /// Selects the active environment slug used for `${vars.*}` template resolution.
+    /// Selects the active environment slug used for `${env.*}` template resolution.
     #[must_use]
     pub fn with_active_env(mut self, slug: impl Into<String>) -> Self {
         self.active_env_slug = Some(slug.into());
@@ -283,10 +284,11 @@ impl CompiledProtocolTable {
 }
 
 #[derive(Debug)]
-struct CompiledProjectSnapshot {
+pub(crate) struct CompiledProjectSnapshot {
     project: SimMockProjectEnvelope,
-    normalized_base_path: String,
-    active_env_vars: BTreeMap<String, Value>,
+    pub(crate) normalized_base_path: String,
+    active_env: serde_json::Map<String, Value>,
+    bank_vars: BTreeMap<String, Value>,
     http_table: CompiledProtocolTable,
     graphql_table: CompiledProtocolTable,
     sse_table: CompiledProtocolTable,
@@ -376,7 +378,8 @@ impl CompiledProjectSnapshot {
         };
 
         let normalized_base_path = normalize_base_path(&project.project.base_path);
-        let active_env_vars = resolve_active_env_vars(&project, active_env_slug);
+        let active_env = resolve_active_env(&project, active_env_slug);
+        let bank_vars = resolve_bank_vars(&project);
 
         let http_table = CompiledProtocolTable::from_apis(&project.apis, ProtocolKind::Http);
         let graphql_table = CompiledProtocolTable::from_apis(&project.apis, ProtocolKind::Graphql);
@@ -392,7 +395,8 @@ impl CompiledProjectSnapshot {
         Ok(Self {
             project,
             normalized_base_path,
-            active_env_vars,
+            active_env,
+            bank_vars,
             http_table,
             graphql_table,
             sse_table,
@@ -405,19 +409,23 @@ impl CompiledProjectSnapshot {
     }
 }
 
-struct MockServerState {
-    port: u16,
-    snapshot: RwLock<Arc<CompiledProjectSnapshot>>,
-    outbound_policy: Arc<dyn OutboundPolicy>,
-    asset_root: Option<PathBuf>,
-    inline_assets: Arc<BTreeMap<String, Vec<u8>>>,
-    traffic_tx: Option<mpsc::Sender<MockTrafficEvent>>,
-    active_env_slug: Option<String>,
-    recorded_stubs: Mutex<Vec<RecordedStubEntry>>,
-    shutdown_rx: watch::Receiver<bool>,
+pub(crate) struct MockServerState {
+    pub(crate) port: u16,
+    pub(crate) snapshot: RwLock<Arc<CompiledProjectSnapshot>>,
+    pub(crate) outbound_policy: Arc<dyn OutboundPolicy>,
+    #[allow(dead_code)]
+    pub(crate) secrets: Option<Arc<dyn SecretProvider>>,
+    #[allow(dead_code)]
+    pub(crate) allow_persistent_writeback: bool,
+    pub(crate) asset_root: Option<PathBuf>,
+    pub(crate) inline_assets: Arc<BTreeMap<String, Vec<u8>>>,
+    pub(crate) traffic_tx: Option<mpsc::Sender<MockTrafficEvent>>,
+    pub(crate) active_env_slug: Option<String>,
+    pub(crate) recorded_stubs: Mutex<Vec<RecordedStubEntry>>,
+    pub(crate) shutdown_rx: watch::Receiver<bool>,
 }
 
-async fn compile_snapshot_blocking(
+pub(crate) async fn compile_snapshot_blocking(
     project: SimMockProjectEnvelope,
     proto_sources: BTreeMap<String, String>,
     asset_root: Option<PathBuf>,
@@ -509,6 +517,8 @@ impl MockServerHandle {
             port: local_addr.port(),
             snapshot: RwLock::new(Arc::new(initial_snapshot)),
             outbound_policy: config.outbound_policy,
+            secrets: None,
+            allow_persistent_writeback: false,
             asset_root: config.asset_root,
             inline_assets,
             traffic_tx: config.traffic_tx,
@@ -670,6 +680,36 @@ async fn handle_request(
     let query = parse_query_params(raw_query.as_deref());
     let client_ip = extract_client_ip_from_headers(&headers, Some(&peer_ip));
 
+    handle_snapshot_request(
+        state,
+        snapshot,
+        req,
+        method,
+        raw_path,
+        raw_query,
+        headers,
+        query,
+        client_ip,
+        start_instant,
+        drain_tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_snapshot_request(
+    state: Arc<MockServerState>,
+    snapshot: Arc<CompiledProjectSnapshot>,
+    req: Request<Incoming>,
+    method: String,
+    raw_path: String,
+    raw_query: Option<String>,
+    headers: BTreeMap<String, String>,
+    query: BTreeMap<String, String>,
+    client_ip: Option<String>,
+    start_instant: Instant,
+    drain_tx: mpsc::Sender<()>,
+) -> Response<BoxBody> {
     // 1. WebSocket Upgrade
     if is_websocket_upgrade(&headers) {
         return handle_websocket_request(
@@ -828,7 +868,7 @@ async fn handle_websocket_request(
         &ws_handshake_req,
         &query,
         &route_match.path_params,
-        &snapshot.active_env_vars,
+        &snapshot.bank_vars,
     );
 
     let Some(stub) = selected_stub else {
@@ -921,7 +961,8 @@ async fn handle_websocket_request(
         path_params: route_match.path_params.clone(),
         metadata: headers.clone(),
         client_ip,
-        vars: snapshot.active_env_vars.clone(),
+        env: snapshot.active_env.clone(),
+        vars: snapshot.bank_vars.clone(),
         ..TemplateRequestContext::default()
     });
     let ws_rules = stub.ws_rules.clone().unwrap_or(WsRulesSpec {
@@ -1331,6 +1372,30 @@ fn select_ws_stub<'a>(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_grpc_request_with_snapshot(
+    state: Arc<MockServerState>,
+    snapshot: Arc<CompiledProjectSnapshot>,
+    req: Request<Incoming>,
+    method: String,
+    raw_path: String,
+    headers: BTreeMap<String, String>,
+    client_ip: Option<String>,
+    start_instant: Instant,
+) -> Response<BoxBody> {
+    handle_grpc_request(
+        state,
+        snapshot,
+        req,
+        method,
+        raw_path,
+        headers,
+        client_ip,
+        start_instant,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_grpc_request(
     state: Arc<MockServerState>,
     snapshot: Arc<CompiledProjectSnapshot>,
@@ -1535,7 +1600,8 @@ async fn handle_grpc_request(
             client_ip.as_deref(),
             &decoded_frames,
             request_body_json.as_ref(),
-            &snapshot.active_env_vars,
+            &snapshot.active_env,
+            &snapshot.bank_vars,
             faker_locale,
             Arc::clone(&state.outbound_policy),
             state.port,
@@ -1619,6 +1685,7 @@ async fn render_grpc_response_messages(
     client_ip: Option<&str>,
     decoded_frames: &[Value],
     request_body_json: Option<&Value>,
+    env: &serde_json::Map<String, Value>,
     vars: &BTreeMap<String, Value>,
     faker_locale: Option<String>,
     outbound_policy: Arc<dyn OutboundPolicy>,
@@ -1642,6 +1709,7 @@ async fn render_grpc_response_messages(
                 metadata: metadata.clone(),
                 body_json: Some(frame_val.clone()),
                 client_ip: client_ip.map(str::to_owned),
+                env: env.clone(),
                 vars: vars.clone(),
                 ..TemplateRequestContext::default()
             });
@@ -1675,6 +1743,7 @@ async fn render_grpc_response_messages(
         metadata: metadata.clone(),
         body_json: request_body_json.cloned(),
         client_ip: client_ip.map(str::to_owned),
+        env: env.clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -1825,7 +1894,7 @@ fn finish_grpc_error(
     build_grpc_http2_response(Vec::new(), &resp_headers, grpc_status, Some(&clean_msg))
 }
 
-fn build_grpc_http2_response(
+pub(crate) fn build_grpc_http2_response(
     frames: Vec<Bytes>,
     headers: &BTreeMap<String, String>,
     grpc_status: u32,
@@ -1947,7 +2016,7 @@ async fn handle_sse_request(
         headers: headers.clone(),
         query: query.clone(),
         path_params: route_match.path_params.clone(),
-        vars: snapshot.active_env_vars.clone(),
+        vars: snapshot.bank_vars.clone(),
         ..MatchRequest::default()
     }
     .with_parsed_body(&parsed_body);
@@ -2035,7 +2104,8 @@ async fn handle_sse_request(
         body_json,
         raw_body: Some(request_preview.clone()),
         client_ip,
-        vars: snapshot.active_env_vars.clone(),
+        env: snapshot.active_env.clone(),
+        vars: snapshot.bank_vars.clone(),
         ..TemplateRequestContext::default()
     });
     let faker_locale = non_empty_owned(&snapshot.project.project.faker_locale);
@@ -2250,7 +2320,7 @@ async fn handle_graphql_request(
         &gql_req,
         &query,
         &route_match.path_params,
-        &snapshot.active_env_vars,
+        &snapshot.bank_vars,
     ) else {
         let err = BilingualError::new(
             "mock.graphql_not_found",
@@ -2298,7 +2368,8 @@ async fn handle_graphql_request(
         body_json,
         raw_body: Some(request_preview.clone()),
         client_ip,
-        vars: snapshot.active_env_vars.clone(),
+        env: snapshot.active_env.clone(),
+        vars: snapshot.bank_vars.clone(),
         ..TemplateRequestContext::default()
     });
     if let Value::Object(map) = &mut ctx {
@@ -2647,7 +2718,7 @@ async fn handle_http_request(
             headers: headers.clone(),
             query: query.clone(),
             path_params: route_match.path_params.clone(),
-            vars: snapshot.active_env_vars.clone(),
+            vars: snapshot.bank_vars.clone(),
             ..MatchRequest::default()
         }
         .with_parsed_body(&parsed_body);
@@ -2675,8 +2746,8 @@ async fn handle_http_request(
                 raw_body: Some(request_preview.clone()),
                 form: parsed_body.form.clone(),
                 client_ip,
-                vars: snapshot.active_env_vars.clone(),
-                ..TemplateRequestContext::default()
+                env: snapshot.active_env.clone(),
+                vars: snapshot.bank_vars.clone(),
             });
             let faker_locale = non_empty_owned(&snapshot.project.project.faker_locale);
             let mut resp_headers = render_response_headers_async(
@@ -3724,7 +3795,7 @@ fn grpc_api_normalized_path(api: &ApiSpec) -> String {
     String::new()
 }
 
-fn normalize_base_path(raw: &str) -> String {
+pub(crate) fn normalize_base_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return String::new();
@@ -3736,7 +3807,7 @@ fn normalize_base_path(raw: &str) -> String {
     }
 }
 
-fn strip_base_path(normalized_base_path: &str, raw_path: &str) -> Option<String> {
+pub(crate) fn strip_base_path(normalized_base_path: &str, raw_path: &str) -> Option<String> {
     if normalized_base_path.is_empty() {
         return Some(raw_path.to_owned());
     }
@@ -3749,21 +3820,11 @@ fn strip_base_path(normalized_base_path: &str, raw_path: &str) -> Option<String>
         .map(str::to_owned)
 }
 
-fn resolve_active_env_vars(
+fn resolve_active_env(
     project: &SimMockProjectEnvelope,
     active_env_slug: Option<&str>,
-) -> BTreeMap<String, Value> {
-    let mut vars = BTreeMap::new();
-
-    if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
-        for bank_var in &global_set.variables {
-            if !bank_var.is_secret {
-                if let Some(val) = &bank_var.value {
-                    vars.insert(bank_var.name.clone(), Value::String(val.clone()));
-                }
-            }
-        }
-    }
+) -> serde_json::Map<String, Value> {
+    let mut env_map = serde_json::Map::new();
 
     let selected_env = active_env_slug
         .and_then(|slug| project.environments.iter().find(|e| e.slug == slug))
@@ -3774,10 +3835,44 @@ fn resolve_active_env_vars(
         for var in &env.variables {
             if !var.is_secret {
                 if let Some(val) = &var.default_value {
-                    vars.insert(var.key.clone(), Value::String(val.clone()));
+                    env_map.insert(var.key.clone(), Value::String(val.clone()));
                 }
             }
         }
+    }
+
+    env_map
+}
+
+fn resolve_bank_vars(project: &SimMockProjectEnvelope) -> BTreeMap<String, Value> {
+    let mut vars = BTreeMap::new();
+
+    for set in &project.bank.sets {
+        let mut set_map = serde_json::Map::new();
+        for bank_var in &set.variables {
+            if bank_var.is_secret {
+                continue;
+            }
+            let sym = {
+                let name = bank_var.name.trim();
+                if name.is_empty() {
+                    bank_var.key.trim()
+                } else {
+                    name
+                }
+            };
+            if sym.is_empty() {
+                continue;
+            }
+            if let Some(val) = &bank_var.value {
+                set_map.insert(sym.to_owned(), Value::String(val.clone()));
+                // Keep flat global slot only as internal compatibility for non-colliding keys.
+                if set.slug == "global" && !project.bank.sets.iter().any(|s| s.slug == sym) {
+                    vars.insert(sym.to_owned(), Value::String(val.clone()));
+                }
+            }
+        }
+        vars.insert(set.slug.clone(), Value::Object(set_map));
     }
 
     vars
@@ -3892,7 +3987,7 @@ fn is_websocket_upgrade(headers: &BTreeMap<String, String>) -> bool {
     upgrade_ws && conn_upgrade
 }
 
-fn is_grpc_request(headers: &BTreeMap<String, String>) -> bool {
+pub(crate) fn is_grpc_request(headers: &BTreeMap<String, String>) -> bool {
     lookup_case_insensitive(headers, "content-type").is_some_and(|ct| {
         ct.trim()
             .to_ascii_lowercase()
@@ -3912,7 +4007,7 @@ fn compute_ws_accept_key(sec_ws_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
 }
 
-fn parse_query_params(raw_query: Option<&str>) -> BTreeMap<String, String> {
+pub(crate) fn parse_query_params(raw_query: Option<&str>) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     if let Some(q) = raw_query {
         for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
@@ -3960,7 +4055,7 @@ fn merge_headers(
     merged
 }
 
-fn build_full_response(
+pub(crate) fn build_full_response(
     status_code: u16,
     headers: &BTreeMap<String, String>,
     body: Bytes,
@@ -4000,7 +4095,7 @@ fn build_streaming_response(
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
 }
 
-fn mock_error_headers(err_code: &str) -> BTreeMap<String, String> {
+pub(crate) fn mock_error_headers(err_code: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         (
             "content-type".to_owned(),
@@ -4247,7 +4342,7 @@ service Greeter {
         let mut order_stub = base_stub(
             "order-created",
             201,
-            r#"{"order_id":"${request.path_params.id}","env":"${vars.GREETING}","name":"${faker.name()}","vip":{"$if":"${req.body.vip}","$then":true,"$else":false}}"#,
+            r#"{"order_id":"${request.path_params.id}","env":"${env.GREETING}","name":"${faker.name()}","vip":{"$if":"${req.body.vip}","$then":true,"$else":false}}"#,
         );
         order_stub.response_delay = 25;
         order_stub.delay_strategy = "fixed".to_owned();
@@ -4701,7 +4796,7 @@ service Greeter {
         ws_stub.ws_rules = Some(WsRulesSpec {
             on_connect: vec![WsFrameSpec {
                 frame_type: WsFrameType::Text,
-                payload: r#"{"welcome":"${vars.GREETING}"}"#.to_owned(),
+                payload: r#"{"welcome":"${env.GREETING}"}"#.to_owned(),
             }],
             on_message: vec![WsOnMessageRule {
                 match_operator: MatchOperator::Contains,
@@ -4728,7 +4823,7 @@ service Greeter {
                 event: "start".to_owned(),
                 id: Some("1".to_owned()),
                 delay_ms: 5,
-                data: r#"{"step":1,"env":"${vars.GREETING}"}"#.to_owned(),
+                data: r#"{"step":1,"env":"${env.GREETING}"}"#.to_owned(),
             },
             SseEventSpec {
                 event: "done".to_owned(),

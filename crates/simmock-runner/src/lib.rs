@@ -10,6 +10,7 @@ pub mod grpc;
 pub mod http_client;
 pub mod load_engine;
 pub mod mock_server;
+pub mod multi_gateway;
 pub mod redis_connector;
 pub mod remote_worker;
 pub mod scenario;
@@ -29,7 +30,8 @@ pub use bank_guard::{
     SqlStatementKind,
 };
 pub use bank_manager::{
-    BankConnectorConfig, BankConnectorManager, BankOperationResult, DataSourceHealthReport,
+    BankConnectorConfig, BankConnectorManager, BankHttpExecutionResult, BankOperationResult,
+    CapturedVarMutation, DataSourceHealthReport,
 };
 pub use dataset::{CsvDataset, DatasetPartition, MAX_CSV_DATASET_BYTES};
 pub use graphql::{
@@ -57,6 +59,9 @@ pub use load_engine::{
 };
 pub use mock_server::{
     MockMatchSource, MockServerConfig, MockServerHandle, MockTrafficEvent, RecordedStubEntry,
+};
+pub use multi_gateway::{
+    MultiProjectGatewayHandle, MultiProjectMockGateway, ProjectRuntimeSnapshot,
 };
 pub use remote_worker::{
     run_distributed_load_plan, run_distributed_remote_load_plan, GrpcRemoteWorker,
