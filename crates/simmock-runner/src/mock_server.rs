@@ -2676,6 +2676,7 @@ async fn handle_http_request(
                 form: parsed_body.form.clone(),
                 client_ip,
                 vars: snapshot.active_env_vars.clone(),
+                ..TemplateRequestContext::default()
             });
             let faker_locale = non_empty_owned(&snapshot.project.project.faker_locale);
             let mut resp_headers = render_response_headers_async(

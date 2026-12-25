@@ -1,6 +1,7 @@
 //! Sandboxed `minijinja` evaluator, balanced `${...}` scanner, read-only containers,
 //! and `simmock-faker` bridge for `simmock-template`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -145,16 +146,27 @@ impl Object for ReadOnlyMap {
     }
 }
 
-/// Non-enumerable, non-renderable namespace container for `vars`, `vars.global`, and `vars.interface`.
+/// Non-enumerable, non-renderable namespace container for `env`, `vars`, and dynamic `vars.<set_slug>` sets.
 #[derive(Debug, Clone)]
 struct NamespaceMap {
-    namespace: &'static str,
+    namespace: Cow<'static, str>,
     inner: ReadOnlyMap,
 }
 
 impl NamespaceMap {
-    fn new(namespace: &'static str, inner: ReadOnlyMap) -> Self {
-        Self { namespace, inner }
+    fn new(namespace: impl Into<Cow<'static, str>>, inner: ReadOnlyMap) -> Self {
+        Self {
+            namespace: namespace.into(),
+            inner,
+        }
+    }
+
+    fn new_owned(namespace: String, inner: ReadOnlyMap) -> Self {
+        Self::new(Cow::Owned(namespace), inner)
+    }
+
+    fn from_env_json(map: &serde_json::Map<String, serde_json::Value>) -> Self {
+        Self::new("env", ReadOnlyMap::from_json(map))
     }
 
     fn from_vars_json(map: &serde_json::Map<String, serde_json::Value>) -> Self {
@@ -162,12 +174,9 @@ impl NamespaceMap {
         let mut index = HashMap::with_capacity(map.len());
         for (i, (k, v)) in map.iter().enumerate() {
             index.insert(k.clone(), i);
-            let wrapped = match (k.as_str(), v) {
-                ("global", serde_json::Value::Object(gmap)) => Value::from_object(
-                    NamespaceMap::new("vars.global", ReadOnlyMap::from_json(gmap)),
-                ),
-                ("interface", serde_json::Value::Object(imap)) => Value::from_object(
-                    NamespaceMap::new("vars.interface", ReadOnlyMap::from_json(imap)),
+            let wrapped = match v {
+                serde_json::Value::Object(set_map) => Value::from_object(
+                    NamespaceMap::new_owned(format!("vars.{k}"), ReadOnlyMap::from_json(set_map)),
                 ),
                 _ => json_to_jinja(v),
             };
@@ -208,14 +217,14 @@ impl Object for NamespaceMap {
             "get" => map_get(args, |key| self.inner.get_str(key).cloned()),
             "keys" | "values" | "items" => Err(encode_jinja_error(
                 ErrorKind::InvalidOperation,
-                &BilingualError::template_namespace_not_renderable(self.namespace),
+                &BilingualError::template_namespace_not_renderable(&self.namespace),
             )),
             _ => Err(JinjaError::from(ErrorKind::UnknownMethod)),
         }
     }
 
     fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let err = BilingualError::template_namespace_not_renderable(self.namespace);
+        let err = BilingualError::template_namespace_not_renderable(&self.namespace);
         match serde_json::to_string(&err) {
             Ok(json) => write!(f, "{BILINGUAL_ERR_PREFIX}{json}"),
             Err(_) => write!(f, "{err}"),
@@ -709,7 +718,8 @@ pub fn json_to_jinja(val: &serde_json::Value) -> Value {
 }
 
 /// Converts a root template context [`serde_json::Value`] into a [`minijinja::Value`],
-/// wrapping `vars`, `vars.global`, and `vars.interface` as non-renderable [`NamespaceMap`] containers.
+/// wrapping `env`, `vars`, and every dynamic object entry under `vars` as non-renderable
+/// [`NamespaceMap`] containers.
 pub(crate) fn context_to_jinja(val: &serde_json::Value) -> Value {
     match val {
         serde_json::Value::Object(map) => {
@@ -717,14 +727,14 @@ pub(crate) fn context_to_jinja(val: &serde_json::Value) -> Value {
             let mut index = HashMap::with_capacity(map.len());
             for (i, (k, v)) in map.iter().enumerate() {
                 index.insert(k.clone(), i);
-                let wrapped = if k == "vars" {
-                    if let serde_json::Value::Object(vars_map) = v {
-                        Value::from_object(NamespaceMap::from_vars_json(vars_map))
-                    } else {
-                        json_to_jinja(v)
+                let wrapped = match (k.as_str(), v) {
+                    ("env", serde_json::Value::Object(env_map)) => {
+                        Value::from_object(NamespaceMap::from_env_json(env_map))
                     }
-                } else {
-                    json_to_jinja(v)
+                    ("vars", serde_json::Value::Object(vars_map)) => {
+                        Value::from_object(NamespaceMap::from_vars_json(vars_map))
+                    }
+                    _ => json_to_jinja(v),
                 };
                 entries.push((k.clone(), wrapped));
             }
@@ -745,7 +755,7 @@ pub fn jinja_to_json(val: &Value) -> Result<serde_json::Value, BilingualError> {
         return Err(deferred.error().clone());
     }
     if let Some(ns) = val.downcast_object_ref::<NamespaceMap>() {
-        return Err(BilingualError::template_namespace_not_renderable(ns.namespace));
+        return Err(BilingualError::template_namespace_not_renderable(&ns.namespace));
     }
 
     match val.kind() {
@@ -1950,22 +1960,22 @@ mod tests {
                     "用户_id1": "u_001",
                     "非法-名": "bracket_ok"
                 },
-                "interface": {
-                    "接口中文变量": "接口中文值"
+                "order_ctx": {
+                    "集合中文变量": "集合中文值"
                 }
             }
         });
 
         let json_tpl = json!({
             "g": "${vars.global.阿萨德阿萨德}",
-            "i": "${vars.interface.接口中文变量}",
+            "s": "${vars.order_ctx.集合中文变量}",
             "mixed": "${vars.global.用户_id1}"
         });
         assert_eq!(
             engine.render_json(&json_tpl, &ctx).unwrap(),
             json!({
                 "g": "全局中文值",
-                "i": "接口中文值",
+                "s": "集合中文值",
                 "mixed": "u_001"
             })
         );
@@ -1973,11 +1983,11 @@ mod tests {
         assert_eq!(
             engine
                 .render_text(
-                    "g=${vars.global.阿萨德阿萨德};i=${vars.interface.接口中文变量};m=${vars.global.用户_id1}",
+                    "g=${vars.global.阿萨德阿萨德};s=${vars.order_ctx.集合中文变量};m=${vars.global.用户_id1}",
                     &ctx
                 )
                 .unwrap(),
-            "g=全局中文值;i=接口中文值;m=u_001"
+            "g=全局中文值;s=集合中文值;m=u_001"
         );
 
         let ast_tpl = json!({
@@ -2023,8 +2033,8 @@ mod tests {
                     "obj_var": { "k": 1 },
                     "items": "var_named_items"
                 },
-                "interface": {
-                    "iface_v": "iv"
+                "test": {
+                    "test_v": "tv"
                 },
                 "aacs": "123"
             }
@@ -2032,7 +2042,7 @@ mod tests {
 
         for tpl in [
             json!({ "ok": "${vars.global}" }),
-            json!({ "ok": "${vars.interface}" }),
+            json!({ "ok": "${vars.test}" }),
             json!({ "ok": "${vars}" }),
             json!({ "ok": "${vars['global']}" }),
             json!({ "$if": "${vars.global}", "$then": 1, "$else": 2 }),
@@ -2053,7 +2063,7 @@ mod tests {
             "${vars.global.keys()}",
             "${vars.global.values()}",
             "${vars.global.items()}",
-            "${vars.interface}",
+            "${vars.test}",
             "${vars}",
         ] {
             let err = engine
@@ -2071,7 +2081,7 @@ mod tests {
         assert_eq!(forbidden_err.code, "template.forbidden_method");
 
         assert_eq!(engine.render_text("${vars.global.aacs}", &ctx).unwrap(), "123");
-        assert_eq!(engine.render_text("${vars.interface.iface_v}", &ctx).unwrap(), "iv");
+        assert_eq!(engine.render_text("${vars.test.test_v}", &ctx).unwrap(), "tv");
         assert_eq!(
             engine.render_text("${vars.global.get('aacs', 'fb')}", &ctx).unwrap(),
             "123"
@@ -2117,5 +2127,118 @@ mod tests {
         assert_eq!(var_err.code, "template.undefined_variable");
         assert!(var_err.zh.contains("`vars.global.missing`"), "zh={}", var_err.zh);
         assert!(var_err.en.contains("`vars.global.missing`"), "en={}", var_err.en);
+    }
+
+    #[test]
+    fn env_namespace_is_isolated_and_non_renderable() {
+        let mut engine = crate::engine::TemplateEngine::new()
+            .with_locale("zh_CN")
+            .with_seed(2026);
+        let ctx = json!({
+            "env": {
+                "BASE_URL": "https://env.example.com",
+                "API_KEY": "env-only"
+            },
+            "vars": {
+                "global": {
+                    "g_key": "global-val"
+                }
+            }
+        });
+
+        assert_eq!(
+            engine.render_text("${env.BASE_URL}", &ctx).unwrap(),
+            "https://env.example.com"
+        );
+        assert_eq!(
+            engine.render_text("${env.get('API_KEY', 'fb')}", &ctx).unwrap(),
+            "env-only"
+        );
+
+        for expr in ["${env}", "prefix-${env}", "${env.keys()}", "${env.values()}", "${env.items()}"] {
+            let err = engine
+                .render_text(expr, &ctx)
+                .expect_err("direct env namespace render must fail");
+            assert_eq!(
+                err.code, "template.namespace_not_renderable",
+                "unexpected error for {expr}: {err:?}"
+            );
+            assert!(err.en.contains("${env.<var>}"), "en={}", err.en);
+            assert!(err.zh.contains("${env.变量名}"), "zh={}", err.zh);
+        }
+
+        let json_err = engine
+            .render_json(&json!({ "e": "${env}" }), &ctx)
+            .expect_err("direct env JSON render must fail");
+        assert_eq!(json_err.code, "template.namespace_not_renderable");
+        assert!(json_err.en.contains("${env.<var>}"), "en={}", json_err.en);
+        assert!(json_err.zh.contains("${env.变量名}"), "zh={}", json_err.zh);
+
+        for hidden in ["${vars.BASE_URL}", "${vars.global.BASE_URL}", "${vars.API_KEY}"] {
+            let err = engine
+                .render_text(hidden, &ctx)
+                .expect_err("env keys must not leak into vars.*");
+            assert_eq!(err.code, "template.undefined_variable", "expr={hidden}");
+        }
+    }
+
+    #[test]
+    fn dynamic_bank_set_namespaces_and_no_interface() {
+        let mut engine = crate::engine::TemplateEngine::new()
+            .with_locale("zh_CN")
+            .with_seed(2026);
+        let ctx = json!({
+            "vars": {
+                "global": {
+                    "shared": "g-val"
+                },
+                "test": {
+                    "token": "test-tok"
+                },
+                "uat": {
+                    "token": "uat-tok"
+                }
+            }
+        });
+
+        let test_tok = engine.render_text("${vars.test.token}", &ctx).unwrap();
+        let uat_tok = engine.render_text("${vars.uat.token}", &ctx).unwrap();
+        assert_eq!(test_tok, "test-tok");
+        assert_eq!(uat_tok, "uat-tok");
+        assert_ne!(test_tok, uat_tok);
+
+        let ns_err = engine
+            .render_text("${vars.test}", &ctx)
+            .expect_err("dynamic bank set namespace must not be directly renderable");
+        assert_eq!(ns_err.code, "template.namespace_not_renderable");
+        assert!(ns_err.zh.contains("vars.test"), "zh={}", ns_err.zh);
+        assert!(ns_err.en.contains("vars.test"), "en={}", ns_err.en);
+        assert!(ns_err.zh.contains("${vars.<集合名>.<变量名>}"), "zh={}", ns_err.zh);
+        assert!(ns_err.en.contains("${vars.<set_slug>.<var_name>}"), "en={}", ns_err.en);
+
+        let ns_keys_err = engine
+            .render_text("${vars.uat.keys()}", &ctx)
+            .expect_err("enumerating dynamic bank set namespace must fail");
+        assert_eq!(ns_keys_err.code, "template.namespace_not_renderable");
+        assert!(ns_keys_err.zh.contains("vars.uat"), "zh={}", ns_keys_err.zh);
+
+        let vars_err = engine
+            .render_text("${vars}", &ctx)
+            .expect_err("root vars namespace must not be directly renderable");
+        assert_eq!(vars_err.code, "template.namespace_not_renderable");
+        assert!(vars_err.zh.contains("${vars.<集合名>.<变量名>}"), "zh={}", vars_err.zh);
+        assert!(vars_err.en.contains("${vars.<set_slug>.<var_name>}"), "en={}", vars_err.en);
+        assert!(!vars_err.zh.contains("vars.interface"), "zh={}", vars_err.zh);
+        assert!(!vars_err.en.contains("vars.interface"), "en={}", vars_err.en);
+
+        for removed in ["${vars.interface.x}", "${vars.interface}"] {
+            let err = engine
+                .render_text(removed, &ctx)
+                .expect_err("vars.interface must not be treated as a built-in namespace");
+            assert_eq!(
+                err.code, "template.undefined_variable",
+                "unexpected error for {removed}: {err:?}"
+            );
+        }
     }
 }

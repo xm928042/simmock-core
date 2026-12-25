@@ -449,8 +449,7 @@ mod tests {
         );
         let ctx = json!({
             "vars": {
-                "global": {},
-                "interface": {}
+                "global": {}
             }
         });
 

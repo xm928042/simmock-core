@@ -33,28 +33,22 @@ impl Default for VarExpandOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum VarSlot {
-    Global(String),
-    Interface(String),
+    Set(String, String),
     Flat(String),
 }
 
 impl VarSlot {
     fn display_name(&self) -> String {
         match self {
-            Self::Global(k) => format!("vars.global.{k}"),
-            Self::Interface(k) => format!("vars.interface.{k}"),
+            Self::Set(set, k) => format!("vars.{set}.{k}"),
             Self::Flat(k) => format!("vars.{k}"),
         }
     }
 
     fn read<'a>(&self, vars_obj: &'a serde_json::Map<String, Value>) -> Option<&'a Value> {
         match self {
-            Self::Global(k) => vars_obj
-                .get("global")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get(k)),
-            Self::Interface(k) => vars_obj
-                .get("interface")
+            Self::Set(set, k) => vars_obj
+                .get(set)
                 .and_then(Value::as_object)
                 .and_then(|m| m.get(k)),
             Self::Flat(k) => vars_obj.get(k),
@@ -63,13 +57,8 @@ impl VarSlot {
 
     fn write(&self, vars_obj: &mut serde_json::Map<String, Value>, value: Value) {
         match self {
-            Self::Global(k) => {
-                if let Some(m) = vars_obj.get_mut("global").and_then(Value::as_object_mut) {
-                    m.insert(k.clone(), value);
-                }
-            }
-            Self::Interface(k) => {
-                if let Some(m) = vars_obj.get_mut("interface").and_then(Value::as_object_mut) {
+            Self::Set(set, k) => {
+                if let Some(m) = vars_obj.get_mut(set).and_then(Value::as_object_mut) {
                     m.insert(k.clone(), value);
                 }
             }
@@ -82,9 +71,9 @@ impl VarSlot {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum VarRef {
-    Global(String),
-    Interface(String),
+    Set(String, String),
     Flat(String),
+    Env(String),
 }
 
 fn is_ident_char(ch: char) -> bool {
@@ -171,8 +160,8 @@ fn extract_placeholder_exprs(text: &str) -> Vec<&str> {
     exprs
 }
 
-/// Parses direct `vars.*` variable references inside a single `${...}` expression,
-/// ignoring string literals and property accesses like `obj.vars.foo`.
+/// Parses direct `vars.*` and read-only `env.*` variable references inside a single `${...}`
+/// expression, ignoring string literals and property accesses like `obj.vars.foo` or `obj.env.FOO`.
 fn extract_var_refs_in_expr(expr: &str) -> Vec<VarRef> {
     let mut refs = Vec::new();
     let chars: Vec<(usize, char)> = expr.char_indices().collect();
@@ -203,7 +192,7 @@ fn extract_var_refs_in_expr(expr: &str) -> Vec<VarRef> {
             continue;
         }
 
-        // Ignore member access like `obj.vars.foo`.
+        // Ignore member access like `obj.vars.foo` or `obj.env.HOST`.
         let preceded_by_dot = idx > 0 && chars[idx - 1].1 == '.';
         let start_byte = chars[idx].0;
         let mut end_idx = idx + 1;
@@ -231,10 +220,7 @@ fn extract_var_refs_in_expr(expr: &str) -> Vec<VarRef> {
                 };
                 let seg1 = &expr[chars[seg1_start].0..seg1_end_byte];
 
-                if (seg1 == "global" || seg1 == "interface")
-                    && seg1_end < chars.len()
-                    && chars[seg1_end].1 == '.'
-                {
+                if seg1_end < chars.len() && chars[seg1_end].1 == '.' {
                     let seg2_start = seg1_end + 1;
                     if seg2_start < chars.len() && is_ident_start(chars[seg2_start].1) {
                         let mut seg2_end = seg2_start + 1;
@@ -247,19 +233,36 @@ fn extract_var_refs_in_expr(expr: &str) -> Vec<VarRef> {
                             expr.len()
                         };
                         let seg2 = &expr[chars[seg2_start].0..seg2_end_byte];
-                        if seg1 == "global" {
-                            refs.push(VarRef::Global(seg2.to_owned()));
-                        } else {
-                            refs.push(VarRef::Interface(seg2.to_owned()));
-                        }
+                        refs.push(VarRef::Set(seg1.to_owned(), seg2.to_owned()));
                         idx = seg2_end;
                         continue;
                     }
-                } else if seg1 != "global" && seg1 != "interface" {
+                } else {
                     refs.push(VarRef::Flat(seg1.to_owned()));
                     idx = seg1_end;
                     continue;
                 }
+            }
+        } else if !preceded_by_dot
+            && head == "env"
+            && end_idx < chars.len()
+            && chars[end_idx].1 == '.'
+        {
+            let seg1_start = end_idx + 1;
+            if seg1_start < chars.len() && is_ident_start(chars[seg1_start].1) {
+                let mut seg1_end = seg1_start + 1;
+                while seg1_end < chars.len() && is_ident_char(chars[seg1_end].1) {
+                    seg1_end += 1;
+                }
+                let seg1_end_byte = if seg1_end < chars.len() {
+                    chars[seg1_end].0
+                } else {
+                    expr.len()
+                };
+                let seg1 = &expr[chars[seg1_start].0..seg1_end_byte];
+                refs.push(VarRef::Env(seg1.to_owned()));
+                idx = seg1_end;
+                continue;
             }
         }
 
@@ -283,39 +286,30 @@ fn resolve_ref_target(
     mirrored_globals: &BTreeSet<String>,
 ) -> Option<VarSlot> {
     match var_ref {
-        VarRef::Global(k) => vars_obj
-            .get("global")
+        VarRef::Set(set, k) => vars_obj
+            .get(set)
             .and_then(Value::as_object)
             .and_then(|m| m.get(k))
-            .map(|_| VarSlot::Global(k.clone())),
-        VarRef::Interface(k) => vars_obj
-            .get("interface")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get(k))
-            .map(|_| VarSlot::Interface(k.clone())),
+            .map(|_| VarSlot::Set(set.clone(), k.clone())),
         VarRef::Flat(k) => {
             if mirrored_globals.contains(k) {
-                return Some(VarSlot::Global(k.clone()));
+                return Some(VarSlot::Set("global".to_owned(), k.clone()));
             }
-            if vars_obj.contains_key(k) {
+            if vars_obj.get(k).is_some_and(|v| !v.is_object()) {
                 return Some(VarSlot::Flat(k.clone()));
-            }
-            if vars_obj
-                .get("interface")
-                .and_then(Value::as_object)
-                .is_some_and(|m| m.contains_key(k))
-            {
-                return Some(VarSlot::Interface(k.clone()));
             }
             if vars_obj
                 .get("global")
                 .and_then(Value::as_object)
                 .is_some_and(|m| m.contains_key(k))
             {
-                return Some(VarSlot::Global(k.clone()));
+                return Some(VarSlot::Set("global".to_owned(), k.clone()));
             }
             None
         }
+        // `env.*` is strictly read-only from top-level `context["env"]`: never copied into
+        // `vars` and never short-circuited so filters like `default(...)` keep working.
+        VarRef::Env(_) => None,
     }
 }
 
@@ -324,36 +318,27 @@ fn collect_active_slots(
 ) -> (Vec<VarSlot>, BTreeSet<String>) {
     let mut mirrored_globals = BTreeSet::new();
     let global_map = vars_obj.get("global").and_then(Value::as_object);
-    let iface_map = vars_obj.get("interface").and_then(Value::as_object);
 
     if let Some(gmap) = global_map {
         for (k, gval) in gmap {
-            if k == "global" || k == "interface" {
-                continue;
-            }
-            let shadowed_by_iface = iface_map.is_some_and(|im| im.contains_key(k));
-            if !shadowed_by_iface && vars_obj.get(k).is_some_and(|fval| fval == gval) {
+            if vars_obj
+                .get(k)
+                .is_some_and(|fval| !fval.is_object() && fval == gval)
+            {
                 mirrored_globals.insert(k.clone());
             }
         }
     }
 
     let mut slots = Vec::new();
-    if let Some(gmap) = global_map {
-        for k in gmap.keys() {
-            slots.push(VarSlot::Global(k.clone()));
+    for (k, v) in vars_obj {
+        if let Some(set_map) = v.as_object() {
+            for var_key in set_map.keys() {
+                slots.push(VarSlot::Set(k.clone(), var_key.clone()));
+            }
+        } else if !mirrored_globals.contains(k) {
+            slots.push(VarSlot::Flat(k.clone()));
         }
-    }
-    if let Some(imap) = iface_map {
-        for k in imap.keys() {
-            slots.push(VarSlot::Interface(k.clone()));
-        }
-    }
-    for k in vars_obj.keys() {
-        if k == "global" || k == "interface" || mirrored_globals.contains(k) {
-            continue;
-        }
-        slots.push(VarSlot::Flat(k.clone()));
     }
 
     (slots, mirrored_globals)
@@ -436,8 +421,9 @@ fn slot_has_unescaped_template(slot: &VarSlot, vars_obj: &serde_json::Map<String
         .is_some_and(contains_unescaped_placeholder)
 }
 
-/// Expands `${...}` expressions inside `context["vars"]` (including `vars.global.*`,
-/// `vars.interface.*`, and flat `vars.*`) with cycle detection and a bounded round limit.
+/// Expands `${...}` expressions inside `context["vars"]` (including dynamic `vars.<set_slug>.*`
+/// and internal flat `vars.*`) with read-only access to top-level `context["env"]`, cycle
+/// detection, and a bounded round limit.
 ///
 /// # Errors
 ///
@@ -516,8 +502,8 @@ pub fn expand_context_vars(
 
         if let Some(vars_mut) = expanded.get_mut("vars").and_then(Value::as_object_mut) {
             for (slot, val) in updates {
-                if let VarSlot::Global(ref key) = slot {
-                    if mirrored_globals.contains(key) {
+                if let VarSlot::Set(ref set, ref key) = slot {
+                    if set == "global" && mirrored_globals.contains(key) {
                         vars_mut.insert(key.clone(), val.clone());
                     }
                 }
@@ -686,5 +672,65 @@ mod tests {
         let expanded = expand_context_vars(&mut engine, &ctx, VarExpandOptions::default()).unwrap();
         assert_eq!(expanded["vars"]["global"]["num"], json!(3));
         assert_eq!(expanded["vars"]["global"]["flag"], json!(true));
+    }
+
+    #[test]
+    fn cross_set_var_expand_cycle_and_env_ref() {
+        assert_eq!(
+            extract_var_refs("${env.HOST}/${vars.b.path}"),
+            vec![
+                VarRef::Env("HOST".to_owned()),
+                VarRef::Set("b".to_owned(), "path".to_owned()),
+            ]
+        );
+        assert!(extract_var_refs("${'env.HOST'}-${obj.env.HOST}").is_empty());
+
+        let mut engine = TemplateEngine::new();
+        let ctx = json!({
+            "env": {
+                "HOST": "https://api.example.com"
+            },
+            "vars": {
+                "a": {
+                    "url": "${env.HOST}/${vars.b.path}",
+                    "fallback": "${env.MISSING | default('fb')}"
+                },
+                "b": {
+                    "path": "v1/${vars.c.resource}"
+                },
+                "c": {
+                    "resource": "orders"
+                }
+            }
+        });
+
+        let expanded = expand_context_vars(&mut engine, &ctx, VarExpandOptions::default()).unwrap();
+        assert_eq!(
+            expanded["vars"]["a"]["url"],
+            json!("https://api.example.com/v1/orders")
+        );
+        assert_eq!(expanded["vars"]["a"]["fallback"], json!("fb"));
+        assert_eq!(expanded["vars"]["b"]["path"], json!("v1/orders"));
+        assert_eq!(expanded["env"], json!({ "HOST": "https://api.example.com" }));
+        assert!(expanded["vars"].get("env").is_none());
+        assert!(expanded["vars"].get("HOST").is_none());
+
+        let cross_cycle = json!({
+            "vars": {
+                "a": {
+                    "x": "${vars.b.y}"
+                },
+                "b": {
+                    "y": "${vars.a.x}"
+                }
+            }
+        });
+        let err = expand_context_vars(&mut engine, &cross_cycle, VarExpandOptions::default())
+            .expect_err("cross-set mutual cycle must return template.var_cycle_detected");
+        assert_eq!(err.code, "template.var_cycle_detected");
+        assert!(err.zh.contains("vars.a.x"), "zh={}", err.zh);
+        assert!(err.zh.contains("vars.b.y"), "zh={}", err.zh);
+        assert!(err.en.contains("vars.a.x"), "en={}", err.en);
+        assert!(err.en.contains("vars.b.y"), "en={}", err.en);
     }
 }

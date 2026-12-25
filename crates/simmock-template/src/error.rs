@@ -99,21 +99,25 @@ impl BilingualError {
         Self::new("template.syntax_error", reason_zh, reason_en)
     }
 
-    /// Creates a `"template.namespace_not_renderable"` error when a `vars` namespace container is rendered directly.
+    /// Creates a `"template.namespace_not_renderable"` error when an `env`, `vars`, or `vars.<set_slug>` container is rendered directly.
     #[must_use]
     pub fn template_namespace_not_renderable(namespace: &str) -> Self {
         let (zh, en) = match namespace {
-            "vars.global" => (
-                "不能直接渲染变量命名空间 `vars.global`，请指定具体变量名，例如 `${vars.global.变量名}`",
-                "Cannot render variable namespace `vars.global` directly; specify a variable name such as `${vars.global.var_name}`",
+            "env" => (
+                "不能直接渲染环境变量命名空间 `env`，请指定具体变量名，例如 `${env.变量名}`".to_owned(),
+                "Cannot render environment namespace `env` directly; specify a variable name such as `${env.<var>}`".to_owned(),
             ),
-            "vars.interface" => (
-                "不能直接渲染变量命名空间 `vars.interface`，请指定具体变量名，例如 `${vars.interface.变量名}`",
-                "Cannot render variable namespace `vars.interface` directly; specify a variable name such as `${vars.interface.var_name}`",
+            "vars" => (
+                "不能直接渲染变量命名空间 `vars`，请指定集合与变量名，例如 `${vars.<集合名>.<变量名>}` 或环境变量 `${env.变量名}`".to_owned(),
+                "Cannot render variable namespace `vars` directly; specify a set and variable name such as `${vars.<set_slug>.<var_name>}` or environment variable `${env.<var>}`".to_owned(),
             ),
-            _ => (
-                "不能直接渲染变量命名空间 `vars`，请指定具体变量名，例如 `${vars.global.变量名}` 或 `${vars.interface.变量名}`",
-                "Cannot render variable namespace `vars` directly; specify a variable name such as `${vars.global.var_name}` or `${vars.interface.var_name}`",
+            ns if ns.starts_with("vars.") => (
+                format!("不能直接渲染变量命名空间 `{ns}`，请指定具体变量名，例如 `${{{ns}.变量名}}`（通用格式：`${{vars.<集合名>.<变量名>}}`）"),
+                format!("Cannot render variable namespace `{ns}` directly; specify a variable name such as `${{{ns}.<var_name>}}` (format: `${{vars.<set_slug>.<var_name>}}`)"),
+            ),
+            other => (
+                format!("不能直接渲染命名空间 `{other}`，请指定具体变量名，例如 `${{vars.<集合名>.<变量名>}}` 或 `${{env.变量名}}`"),
+                format!("Cannot render namespace `{other}` directly; specify a variable name such as `${{vars.<set_slug>.<var_name>}}` or `${{env.<var>}}`"),
             ),
         };
         Self::new("template.namespace_not_renderable", zh, en)

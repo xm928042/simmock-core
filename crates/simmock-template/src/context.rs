@@ -28,7 +28,9 @@ pub struct TemplateRequestContext {
     pub form: BTreeMap<String, String>,
     /// Client IP address string (if known).
     pub client_ip: Option<String>,
-    /// Merged environment / data-bank / step-captured variables (`vars.*`).
+    /// Environment-scoped variables exposed under the isolated top-level `env.*` namespace.
+    pub env: serde_json::Map<String, Value>,
+    /// Data-bank / step-captured variables (`vars.*`).
     pub vars: BTreeMap<String, Value>,
 }
 
@@ -150,6 +152,7 @@ pub fn build_template_context(input: &TemplateRequestContext) -> Value {
         "body": body_val,
         "raw_body": raw_body_str,
         "form": form_map,
+        "env": input.env,
         "vars": input.vars,
     })
 }
@@ -294,5 +297,23 @@ mod tests {
             extract_client_ip_from_headers(&headers, Some("127.0.0.1")).as_deref(),
             Some("127.0.0.1")
         );
+    }
+
+    #[test]
+    fn env_field_populates_top_level_env_isolated_from_vars() {
+        let mut env = serde_json::Map::new();
+        env.insert("BASE_URL".to_owned(), json!("https://api.example.com"));
+        let mut vars = BTreeMap::new();
+        vars.insert("global".to_owned(), json!({ "app": "mengdeck" }));
+
+        let ctx = build_template_context(&TemplateRequestContext {
+            env,
+            vars,
+            ..TemplateRequestContext::default()
+        });
+
+        assert_eq!(ctx["env"]["BASE_URL"], json!("https://api.example.com"));
+        assert!(ctx["vars"].get("BASE_URL").is_none());
+        assert_eq!(ctx["vars"]["global"]["app"], json!("mengdeck"));
     }
 }
