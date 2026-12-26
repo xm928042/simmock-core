@@ -412,6 +412,24 @@ fn collect_project_snapshots(
     Ok(map)
 }
 
+const PERSONAL_SYNC_KINDS: &[SyncEntityKind] = &[
+    SyncEntityKind::Request,
+    SyncEntityKind::Environment,
+    SyncEntityKind::BankDatasource,
+    SyncEntityKind::BankSet,
+];
+
+const PROJECT_SYNC_KINDS: &[SyncEntityKind] = &[
+    SyncEntityKind::Directory,
+    SyncEntityKind::Environment,
+    SyncEntityKind::BankDatasource,
+    SyncEntityKind::BankSet,
+    SyncEntityKind::Api,
+    SyncEntityKind::Scenario,
+    SyncEntityKind::LoadPlan,
+    SyncEntityKind::Asset,
+];
+
 /// Computes a three-way [`SyncPlan`] between `local` and `remote` personal spaces.
 ///
 /// Emits `request:<id>`, `env:<slug>`, `bank_ds:<key>`, and `bank_set:<set_slug>` diffs
@@ -429,6 +447,7 @@ pub fn compute_personal_sync_plan(
         &remote_map,
         BTreeSet::new(),
         true,
+        PERSONAL_SYNC_KINDS,
     ))
 }
 
@@ -438,6 +457,7 @@ fn build_sync_plan(
     remote_map: &BTreeMap<String, EntitySnapshot>,
     skipped_local_envs: BTreeSet<String>,
     include_local_envs: bool,
+    allowed_kinds: &[SyncEntityKind],
 ) -> SyncPlan {
     let mut all_keys: BTreeMap<String, SyncEntityKind> = BTreeMap::new();
     for (key, snap) in local_map {
@@ -453,7 +473,9 @@ fn build_sync_plan(
             }
         }
         if let Some(kind) = entity_kind_from_key(key) {
-            all_keys.entry(key.clone()).or_insert(kind);
+            if allowed_kinds.contains(&kind) {
+                all_keys.entry(key.clone()).or_insert(kind);
+            }
         }
     }
 
@@ -561,6 +583,7 @@ pub fn compute_project_sync_plan(
         &remote_map,
         skipped_local_envs,
         include_local_envs,
+        PROJECT_SYNC_KINDS,
     ))
 }
 
@@ -1142,5 +1165,43 @@ mod tests {
             .unwrap();
         assert_eq!(delete_item.status, SyncConflictStatus::LocalModified);
         assert_eq!(delete_item.action, SyncAction::Push);
+    }
+
+    #[test]
+    fn sync_plans_filter_foreign_domain_keys_from_base_hashes() {
+        let foreign_project_base = BTreeMap::from([
+            ("api:http:GET:/foreign".to_string(), "h_api".to_string()),
+            ("dir:/foreign".to_string(), "h_dir".to_string()),
+            ("scenario:foreign-s".to_string(), "h_scn".to_string()),
+            ("load_plan:foreign-lp".to_string(), "h_lp".to_string()),
+            ("asset:foreign.csv".to_string(), "h_asset".to_string()),
+            ("request:req-1".to_string(), "h_req".to_string()),
+        ]);
+
+        let empty_personal = PersonalSpaceEnvelope::default();
+        let personal_plan =
+            compute_personal_sync_plan(&foreign_project_base, &empty_personal, &empty_personal)
+                .expect("personal sync plan");
+        let personal_keys: Vec<&str> = personal_plan
+            .items
+            .iter()
+            .map(|i| i.entity_key.as_str())
+            .collect();
+        assert_eq!(personal_keys, vec!["request:req-1"]);
+
+        let base = base_envelope();
+        let mut project_base_hashes = BTreeMap::new();
+        project_base_hashes.insert("request:foreign-req".to_string(), "h_req".to_string());
+        let project_plan =
+            compute_project_sync_plan(&project_base_hashes, &base, &base, false)
+                .expect("project sync plan");
+        assert!(
+            !project_plan
+                .items
+                .iter()
+                .any(|i| i.entity_key == "request:foreign-req"),
+            "project sync plan must ignore request:* keys from base_hashes: {:?}",
+            project_plan.items
+        );
     }
 }

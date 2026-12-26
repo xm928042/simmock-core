@@ -919,6 +919,7 @@ impl BankConnectorManager {
         };
 
         let mut headers = BTreeMap::new();
+        rendered_headers_out.clear();
         for (raw_k, raw_v) in &http_cfg.headers {
             let rendered_k = if raw_k.contains("${") || raw_k.contains("$${") {
                 engine.render_text(raw_k, &expanded_ctx)?
@@ -930,9 +931,9 @@ impl BankConnectorManager {
             } else {
                 raw_v.clone()
             };
+            rendered_headers_out.insert(rendered_k.clone(), rendered_v.clone());
             headers.insert(rendered_k, rendered_v);
         }
-        *rendered_headers_out = headers.clone();
 
         let body_bytes = match http_cfg.body.as_deref() {
             None => None,
@@ -1398,7 +1399,13 @@ async fn collect_http_secrets(
     };
     collect_header_secrets(&mut secrets, rendered_headers);
     if let Some(http_cfg) = &op.http_config {
-        collect_header_secrets(&mut secrets, &http_cfg.headers);
+        let literal_headers: BTreeMap<String, String> = http_cfg
+            .headers
+            .iter()
+            .filter(|(_, v)| !v.contains("${") && !v.contains("$${"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        collect_header_secrets(&mut secrets, &literal_headers);
     }
 
     secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -2902,5 +2909,118 @@ mod tests {
             );
             assert!(err.en.is_ascii());
         }
+    }
+
+    #[tokio::test]
+    async fn header_render_error_scrubs_prior_dynamic_header_and_preserves_missing_template_var() {
+        use simmock_protocol::BankHttpConfigSpec;
+
+        let mgr = BankConnectorManager::new(BankConnectorConfig::new(
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(TrackingSecretProvider::new(&[])),
+        ));
+
+        // (a) Header #1 (`Authorization`) renders a dynamic secret before header #2 (`X-Zfail`)
+        // fails rendering with an undefined-variable error echoing that secret value.
+        let dyn_secret = "dyn_hdr_secret_98765";
+        let op_partial = BankOperationSpec {
+            key: "partial_hdr_fail".to_owned(),
+            name: "Partial Header Fail".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "GET".to_owned(),
+                url: "http://127.0.0.1:9999/check".to_owned(),
+                headers: BTreeMap::from([
+                    (
+                        "Authorization".to_owned(),
+                        "Bearer ${'dyn_hdr_' ~ 'secret_98765'}".to_owned(),
+                    ),
+                    (
+                        "X-Zfail".to_owned(),
+                        "${env.dyn_hdr_secret_98765}".to_owned(),
+                    ),
+                ]),
+                body: None,
+                timeout_ms: Some(1_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 2_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: Vec::new(),
+        };
+        let err_partial = mgr
+            .execute_operation_with_sets(
+                None,
+                &op_partial,
+                "global",
+                &json!({ "env": {} }),
+                &[],
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect_err("header #2 failure should return scrubbed error");
+        assert!(
+            !err_partial.zh.contains(dyn_secret) && !err_partial.en.contains(dyn_secret),
+            "prior rendered dynamic header secret must be scrubbed on later header error: {err_partial:?}"
+        );
+        assert!(
+            err_partial.zh.contains("[REDACTED]") && err_partial.en.contains("[REDACTED]"),
+            "expected [REDACTED] replacement for echoed dynamic header secret: {err_partial:?}"
+        );
+
+        // (b) Unrendered template in Authorization header must not be added to scrub list,
+        // so undefined-variable diagnostics preserve `MISSING_TOKEN`.
+        let op_missing = BankOperationSpec {
+            key: "missing_env_token_hdr".to_owned(),
+            name: "Missing Env Token Header".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "GET".to_owned(),
+                url: "http://127.0.0.1:9999/check".to_owned(),
+                headers: BTreeMap::from([(
+                    "Authorization".to_owned(),
+                    "Bearer ${env.MISSING_TOKEN}".to_owned(),
+                )]),
+                body: None,
+                timeout_ms: Some(1_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 2_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: Vec::new(),
+        };
+        let err_missing = mgr
+            .execute_operation_with_sets(
+                None,
+                &op_missing,
+                "global",
+                &json!({ "env": {} }),
+                &[],
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect_err("missing env var in Authorization header must fail");
+        assert!(
+            err_missing.zh.contains("MISSING_TOKEN") && err_missing.en.contains("MISSING_TOKEN"),
+            "raw template string must not redact MISSING_TOKEN from diagnostic error: {err_missing:?}"
+        );
+        assert!(
+            !err_missing.zh.contains("[REDACTED]") && !err_missing.en.contains("[REDACTED]"),
+            "unrendered template header must not trigger [REDACTED]: {err_missing:?}"
+        );
     }
 }

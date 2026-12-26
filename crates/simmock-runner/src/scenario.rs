@@ -746,8 +746,39 @@ impl ScenarioExecutor {
             extra_namespaces
         } else {
             owned_extra = extra_namespaces.clone();
-            if let Ok(env_map) = self.init_env_with_tracker(&mut tracker).await {
-                owned_extra.insert("env".to_owned(), Value::Object(env_map));
+            match self.init_env_with_tracker(&mut tracker).await {
+                Ok(env_map) => {
+                    owned_extra.insert("env".to_owned(), Value::Object(env_map));
+                }
+                Err(err) => {
+                    let scrubbed = tracker.scrub_error(err);
+                    let target = if self.active_env_slug.is_empty() {
+                        "env".to_owned()
+                    } else {
+                        self.active_env_slug.clone()
+                    };
+                    let outcome = if let Some(first_step) = steps.first() {
+                        failed_step_outcome(phase, first_step, target, Instant::now(), scrubbed)
+                    } else {
+                        StepExecutionOutcome {
+                            step_id: "env_init".to_owned(),
+                            phase,
+                            kind: ScenarioStepKind::SetVar,
+                            target,
+                            passed: false,
+                            duration_ms: 0.0,
+                            status_code: None,
+                            grpc_status: None,
+                            bytes_sent: 0,
+                            bytes_received: 0,
+                            assertions: Vec::new(),
+                            extracted_vars: BTreeMap::new(),
+                            captured_mutations: Vec::new(),
+                            error: Some(scrubbed),
+                        }
+                    };
+                    return vec![outcome];
+                }
             }
             &owned_extra
         };
@@ -4536,5 +4567,82 @@ service Commerce {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn run_phase_returns_scrubbed_failure_when_env_secret_lookup_fails() {
+        struct FailingEnvSecretProvider {
+            leaked_secret: String,
+        }
+
+        #[async_trait::async_trait]
+        impl SecretProvider for FailingEnvSecretProvider {
+            async fn get_secret(&self, secret_ref: &str) -> Result<Option<String>, BilingualError> {
+                if secret_ref.ends_with("/API_TOKEN") {
+                    return Err(BilingualError::new(
+                        "secret.lookup_failed",
+                        format!("无法读取密钥 API_TOKEN={}", self.leaked_secret),
+                        format!("failed to resolve secret API_TOKEN={}", self.leaked_secret),
+                    ));
+                }
+                Ok(None)
+            }
+        }
+
+        let leaked = "super-secret-env-value-42";
+        let mut project = base_project(
+            "http://127.0.0.1:0",
+            Vec::new(),
+            BankSpec::default(),
+            Vec::new(),
+        );
+        project.environments[0].variables.push(EnvVariableSpec {
+            key: "API_TOKEN".to_owned(),
+            default_value: None,
+            is_secret: true,
+            description: String::new(),
+        });
+
+        let executor = ScenarioExecutor::build(ScenarioRunConfig::new(
+            project,
+            Arc::new(DesktopLocalPolicy::default()),
+            Arc::new(FailingEnvSecretProvider {
+                leaked_secret: leaked.to_owned(),
+            }),
+        ))
+        .await
+        .expect("build executor");
+
+        let steps = vec![ScenarioStepSpec {
+            var_name: Some("ran_after_err".to_owned()),
+            value: Some(json!("should-not-run")),
+            ..make_step("must-not-run", ScenarioStepKind::SetVar)
+        }];
+
+        // Non-empty steps: must fail before executing any step and scrub tracked secret value.
+        let mut vars = BTreeMap::from([("API_TOKEN".to_owned(), json!(leaked))]);
+        let outcomes = executor
+            .run_phase(ScenarioPhase::Main, &steps, &mut vars, &BTreeMap::new(), true)
+            .await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].passed);
+        assert_eq!(outcomes[0].step_id, "must-not-run");
+        assert!(!vars.contains_key("ran_after_err"));
+        let err = outcomes[0].error.as_ref().expect("env init error");
+        assert_eq!(err.code, "secret.lookup_failed");
+        assert!(!err.zh.contains(leaked) && !err.en.contains(leaked));
+
+        // Empty steps: must still surface the env initialization failure cleanly.
+        let mut empty_vars = BTreeMap::from([("API_TOKEN".to_owned(), json!(leaked))]);
+        let empty_outcomes = executor
+            .run_phase(ScenarioPhase::Main, &[], &mut empty_vars, &BTreeMap::new(), true)
+            .await;
+        assert_eq!(empty_outcomes.len(), 1);
+        assert!(!empty_outcomes[0].passed);
+        let empty_err = empty_outcomes[0].error.as_ref().expect("env init error");
+        assert_eq!(empty_err.code, "secret.lookup_failed");
+        assert!(!empty_err.zh.contains(leaked) && !empty_err.en.contains(leaked));
+
+        executor.close().await;
     }
 }

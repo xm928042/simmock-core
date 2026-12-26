@@ -1910,3 +1910,122 @@ async fn sync_pull_scrubs_token_from_malformed_json_type_mismatch_errors() {
     );
     task2.abort();
 }
+
+#[tokio::test]
+async fn sync_push_skips_managed_by_server_preset_datasources_from_pushed_items() {
+    let preset_ds: serde_json::Value = json!({
+        "key": "server-preset-pg",
+        "name": "Server Preset PG",
+        "scope": "server",
+        "managed_by_server": true,
+        "db_type": "postgres",
+        "host": "pg.server.internal",
+        "port": 5432,
+        "database_name": "preset_db",
+        "username": "readonly",
+        "secret_ref": "server-preset://bank/ds/server-preset-pg",
+        "is_enabled": true
+    });
+    let mut base_project = runtime_fixture_envelope("http://127.0.0.1:9001");
+    base_project
+        .bank
+        .datasources
+        .push(serde_json::from_value(preset_ds.clone()).expect("parse preset ds"));
+
+    // Local modifies the read-only preset datasource and also edits a normal env so push does real work.
+    let mut local_modified = base_project.clone();
+    local_modified.environments[0].name = "Local Mock Edited".to_owned();
+    local_modified.bank.datasources[0].name = "Local Tampered Preset".to_owned();
+    local_modified.bank.datasources[0].managed_by_server = false;
+
+    // Local deletes the read-only preset datasource in a second workspace.
+    let mut local_deleted = base_project.clone();
+    local_deleted.environments[0].name = "Local Mock Deleted Preset".to_owned();
+    local_deleted.bank.datasources.clear();
+
+    let base_preset_hash =
+        simmock_protocol::bank_datasource_canonical_sha256(&base_project.bank.datasources[0])
+            .expect("hash preset ds");
+    let base_env_hash =
+        simmock_protocol::environment_canonical_sha256(&base_project.environments[0])
+            .expect("hash local env");
+
+    let remote_state = Arc::new(Mutex::new(base_project.clone()));
+    let state_clone = Arc::clone(&remote_state);
+    let (sync_addr, sync_task) = start_stub_http_server(move |call| {
+        if call.method == "GET" && call.path_and_query.contains("/sync/pull") {
+            let current = state_clone.lock().expect("lock remote").clone();
+            let envelope = json!({
+                "project": current,
+                "base_hashes": {
+                    "bank_ds:server-preset-pg": base_preset_hash,
+                    "env:local-mock": base_env_hash,
+                }
+            });
+            (StatusCode::OK, envelope.to_string())
+        } else if call.method == "POST" && call.path_and_query.contains("/sync/push") {
+            let raw: serde_json::Value =
+                serde_json::from_str(&call.body).expect("parse pushed json");
+            let project_val = raw.get("project").cloned().unwrap_or(raw);
+            let updated: SimMockProjectEnvelope =
+                serde_json::from_value(project_val).expect("parse pushed project");
+            *state_clone.lock().expect("lock remote") = updated;
+            (StatusCode::OK, r#"{"status":"ok"}"#.to_owned())
+        } else {
+            (StatusCode::NOT_FOUND, r#"{"error":"not found"}"#.to_owned())
+        }
+    })
+    .await;
+    let sync_url = format!("http://{sync_addr}");
+
+    for (label, local_proj) in [
+        ("modified", local_modified),
+        ("deleted", local_deleted),
+    ] {
+        *remote_state.lock().expect("lock remote") = base_project.clone();
+        let ws_guard = TempPathGuard::new(&format!("sync_preset_ds_{label}"));
+        fs::create_dir_all(ws_guard.path()).expect("create ws");
+        fs::write(
+            ws_guard.path().join("simmock.project.json"),
+            serde_json::to_string_pretty(&local_proj).expect("serialize local"),
+        )
+        .expect("write local");
+
+        let ws_path = ws_guard.path().to_path_buf();
+        let url = sync_url.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .args(["sync", "push"])
+                .arg(&ws_path)
+                .args(["--server", &url, "--env-scope", "local"])
+                .output()
+                .expect("run sync push")
+        })
+        .await
+        .expect("join sync push");
+        assert!(
+            out.status.success(),
+            "sync push ({label}) should succeed, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: Value = serde_json::from_slice(&out.stdout).expect("parse push summary");
+        let pushed_items = summary["pushed_items"].as_array().expect("pushed_items array");
+        assert!(
+            !pushed_items
+                .iter()
+                .any(|v| v.as_str() == Some("bank_ds:server-preset-pg")),
+            "managed_by_server preset ({label}) must not be listed in pushed_items: {pushed_items:?}"
+        );
+        let remote_after = remote_state.lock().expect("lock remote").clone();
+        let preset_after = remote_after
+            .bank
+            .datasources
+            .iter()
+            .find(|ds| ds.key == "server-preset-pg")
+            .expect("preset must stay intact on remote");
+        assert_eq!(preset_after.name, "Server Preset PG");
+        assert!(preset_after.managed_by_server);
+    }
+
+    sync_task.abort();
+}

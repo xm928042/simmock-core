@@ -1452,30 +1452,22 @@ async fn execute_sync_push(args: &SyncPushArgs) -> Result<CliOutcome, BilingualE
         {
             continue;
         }
-        apply_entity_from_source(&mut payload, &ws.project, item.kind, &item.entity_key);
         if item.kind == SyncEntityKind::BankDatasource {
-            // Preserve read-only Server-managed preset datasources from remote.
+            // Preserve read-only Server-managed preset datasources from remote without
+            // overwriting them or falsely recording them as pushed.
             if let Some(ds_key) = item.entity_key.strip_prefix("bank_ds:") {
-                if let Some(preset) = remote_snap
+                if remote_snap
                     .project
                     .bank
                     .datasources
                     .iter()
-                    .find(|ds| ds.key == ds_key && ds.managed_by_server)
+                    .any(|ds| ds.key == ds_key && ds.managed_by_server)
                 {
-                    if let Some(existing) = payload
-                        .bank
-                        .datasources
-                        .iter_mut()
-                        .find(|ds| ds.key == preset.key)
-                    {
-                        *existing = preset.clone();
-                    } else {
-                        payload.bank.datasources.push(preset.clone());
-                    }
+                    continue;
                 }
             }
         }
+        apply_entity_from_source(&mut payload, &ws.project, item.kind, &item.entity_key);
         pushed_items.push(item.entity_key.clone());
     }
 
