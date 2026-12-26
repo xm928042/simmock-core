@@ -7,14 +7,15 @@
  * Hard constraints:
  * - Zero runtime imports (runs cleanly in Node `--experimental-strip-types`, Vite, and Vitest);
  * - Zero hardcoded CJK characters (all UI text resolves via `detailKey` in host i18n);
- * - Every completion item whose Monaco `range` covers a prefixed expression (`faker.`,
- *   `faker_jp.`, `request.`, etc.) MUST set `filterText` starting with the exact typed prefix.
+ * - Every completion item whose Monaco `range` covers a prefixed expression (`env.`, `vars.`,
+ *   `vars.<set_slug>.`, `faker.`, `faker_jp.`, `request.`, etc.) MUST set `filterText` starting
+ *   with the exact typed prefix.
  */
 
 export type VarSuggestionKind =
   | 'env'
   | 'global'
-  | 'interface'
+  | 'var_set'
   | 'context'
   | 'faker'
   | 'function'
@@ -168,6 +169,14 @@ export interface VarSuggestBankEntry {
   isSecret?: boolean
 }
 
+export interface VarSuggestSetEntry {
+  slug: string
+  name: string
+  isBuiltin?: boolean
+  description?: string | null
+  variables: VarSuggestBankEntry[]
+}
+
 export interface VarSuggestFnEntry {
   name: string
   signature?: string
@@ -241,8 +250,8 @@ export interface TemplateSuggestRequest {
   includeFlatVars?: boolean
   includeEnvVars?: boolean
   envVars?: VarSuggestEnvEntry[]
-  globalVars: VarSuggestBankEntry[]
-  interfaceVars: VarSuggestBankEntry[]
+  globalVars?: VarSuggestBankEntry[]
+  varSets: VarSuggestSetEntry[]
   functions: VarSuggestFnEntry[]
   locale?: string
   staticSuggestions?: string[]
@@ -258,8 +267,10 @@ export interface TemplateSuggestResult {
   fragment: string
   /** Number of characters immediately before the caret covered by the replacement range. */
   replaceLen: number
-  /** When inside a `vars.global.<typed>` or `vars.interface.<typed>` member lookup in Monaco. */
+  /** When inside a `vars.<set_slug>.<typed>` member lookup in Monaco. */
   isVarsMemberLevel?: boolean
+  /** When inside an `env.<typed>` member lookup in Monaco. */
+  isEnvMemberLevel?: boolean
   items: UnifiedSuggestionItem[]
 }
 
@@ -274,7 +285,7 @@ export interface VarSpan {
 
 export interface ResolvedVarPreview {
   expr: string
-  kind: 'env' | 'global' | 'interface' | 'context' | 'faker' | 'function' | 'unknown'
+  kind: 'env' | 'global' | 'var_set' | 'context' | 'faker' | 'function' | 'unknown'
   sourceLabel?: string
   value?: string | null
   isSecret?: boolean
@@ -299,7 +310,19 @@ const BARE_DOLLAR_FRAGMENT_RE = /(^|[^$])\$([\p{ID_Start}_][\p{ID_Continue}$.]*)
 const VALID_FN_NAME_RE = /^[A-Za-z_][\w.]*$/
 const DOC_PLACEHOLDER_RE = /(^|\.)x$/
 const INSERTABLE_FN_RE = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/
-const VARS_MEMBER_NS = ['interface', 'global'] as const
+const VALID_SET_SLUG_RE = /^[a-z_][a-z0-9_]*$/
+
+/** Reserved variable set slugs mirroring `BANK_SET_RESERVED_SLUGS` in `simmock-protocol`. */
+export const RESERVED_VAR_SET_SLUGS: ReadonlySet<string> = new Set([
+  'env',
+  'scenario',
+  'interface',
+  'api',
+  'mock',
+  'auth',
+  'request',
+  'req',
+])
 
 export const REQUEST_CONTEXT_PROPS: ReadonlyArray<RequestPropEntry> = [
   { name: 'method', detailKey: 'tplProvider.propMethod' },
@@ -771,113 +794,132 @@ function buildDirectiveKeyItems(typed: string): UnifiedSuggestionItem[] {
   }))
 }
 
+function resolveEffectiveVarSets(
+  varSets: ReadonlyArray<VarSuggestSetEntry> | undefined,
+  globalVars: ReadonlyArray<VarSuggestBankEntry> | undefined,
+): VarSuggestSetEntry[] {
+  const out: VarSuggestSetEntry[] = []
+  const seen = new Set<string>()
+  for (const set of varSets ?? []) {
+    const slug = (set.slug || '').trim()
+    if (!slug || !VALID_SET_SLUG_RE.test(slug) || RESERVED_VAR_SET_SLUGS.has(slug)) continue
+    if (seen.has(slug)) continue
+    seen.add(slug)
+    out.push({
+      slug,
+      name: set.name || slug,
+      isBuiltin: Boolean(set.isBuiltin || slug === 'global'),
+      description: set.description ?? null,
+      variables: Array.isArray(set.variables) ? set.variables : [],
+    })
+  }
+  if (!seen.has('global') && globalVars && globalVars.length > 0) {
+    out.unshift({
+      slug: 'global',
+      name: 'global',
+      isBuiltin: true,
+      description: null,
+      variables: [...globalVars],
+    })
+  }
+  return out
+}
+
 function buildEnvItems(
   envVars: VarSuggestEnvEntry[],
   isBareDollar: boolean,
+  isMonacoMemberLabel = false,
 ): UnifiedSuggestionItem[] {
   return envVars.map((v) => {
-    const expr = `vars.${v.key}`
+    const expr = `env.${v.key}`
     const monaco = wrapExprForMonaco(expr, isBareDollar, false)
+    const isSecret = Boolean(v.isSecret)
     return {
       id: `env:${expr}`,
-      label: expr,
+      label: isMonacoMemberLabel ? v.key : expr,
       insertText: expr,
       monacoInsertText: monaco.monacoInsertText,
       monacoIsSnippet: monaco.monacoIsSnippet,
+      // MUST keep `env.` prefix so Monaco never filters out hits when range covers `env.`.
       filterText: isBareDollar ? `$${expr}` : expr,
       kind: 'env' as const,
       monacoKind: 'Variable' as const,
-      detail: v.isSecret ? v.envName : (v.valuePreview ?? v.description ?? v.envName),
-      isSecret: Boolean(v.isSecret),
+      detail: isSecret ? v.envName : (v.valuePreview ?? v.description ?? v.envName),
+      ...(isSecret ? { detailKey: 'varInput.secretMasked' } : {}),
+      isSecret,
       sortText: `00_${v.key}`,
     }
   })
 }
 
-function buildGlobalItems(
-  entries: VarSuggestBankEntry[],
-  prefix: 'vars.global.' | 'vars.',
+function buildSetVarItems(
+  set: VarSuggestSetEntry,
   isBareDollar: boolean,
   labelOverrideNameOnly = false,
 ): UnifiedSuggestionItem[] {
-  return entries.map((v) => {
+  const prefix = `vars.${set.slug}.`
+  const isGlobal = set.slug === 'global'
+  const kind: VarSuggestionKind = isGlobal ? 'global' : 'var_set'
+  return set.variables.map((v) => {
     const fullExpr = `${prefix}${v.name}`
     const insertExpr = labelOverrideNameOnly ? v.name : fullExpr
     const monaco = wrapExprForMonaco(fullExpr, isBareDollar, false)
+    const isSecret = Boolean(v.isSecret)
     return {
-      id: `global:${fullExpr}`,
+      id: `${kind}:${fullExpr}`,
       label: labelOverrideNameOnly ? v.name : fullExpr,
       insertText: insertExpr,
       monacoInsertText: labelOverrideNameOnly ? v.name : monaco.monacoInsertText,
       monacoIsSnippet: labelOverrideNameOnly ? false : monaco.monacoIsSnippet,
       filterText: labelOverrideNameOnly ? v.name : isBareDollar ? `$${fullExpr}` : fullExpr,
-      kind: 'global' as const,
+      kind,
       monacoKind: 'Variable' as const,
-      detail: v.isSecret ? undefined : (v.description?.trim() || v.valuePreview || undefined),
-      detailKey: v.isSecret
+      detail: isSecret ? undefined : (v.description?.trim() || v.valuePreview || undefined),
+      detailKey: isSecret
         ? 'varInput.secretMasked'
-        : v.source === 'auto'
-          ? 'tplCompletion.globalFromWriteback'
-          : 'tplCompletion.globalPlain',
-      isSecret: Boolean(v.isSecret),
+        : isGlobal
+          ? v.source === 'auto'
+            ? 'tplCompletion.globalFromWriteback'
+            : 'tplCompletion.globalPlain'
+          : 'tplCompletion.varSetVarDetail',
+      isSecret,
       sortText: `${v.source === 'auto' ? '1' : '0'}_${v.name}`,
     }
   })
 }
 
-function buildInterfaceItems(
-  entries: VarSuggestBankEntry[],
-  prefix: 'vars.interface.' | 'vars.',
-  isBareDollar: boolean,
-  labelOverrideNameOnly = false,
-): UnifiedSuggestionItem[] {
-  return entries.map((v) => {
-    const fullExpr = `${prefix}${v.name}`
-    const insertExpr = labelOverrideNameOnly ? v.name : fullExpr
-    const monaco = wrapExprForMonaco(fullExpr, isBareDollar, false)
-    return {
-      id: `interface:${fullExpr}`,
-      label: labelOverrideNameOnly ? v.name : fullExpr,
-      insertText: insertExpr,
-      monacoInsertText: labelOverrideNameOnly ? v.name : monaco.monacoInsertText,
-      monacoIsSnippet: labelOverrideNameOnly ? false : monaco.monacoIsSnippet,
-      filterText: labelOverrideNameOnly ? v.name : isBareDollar ? `$${fullExpr}` : fullExpr,
-      kind: 'interface' as const,
-      monacoKind: 'Variable' as const,
-      detail: v.isSecret ? undefined : (v.description?.trim() || v.valuePreview || undefined),
-      detailKey: v.isSecret ? 'varInput.secretMasked' : 'tplCompletion.ifaceVarDetail',
-      isSecret: Boolean(v.isSecret),
-      sortText: `0_${v.name}`,
-    }
-  })
-}
-
-function buildVarsNamespaceItems(
+function buildVarsSetNamespaceItems(
+  varSets: ReadonlyArray<VarSuggestSetEntry>,
   isBareDollar: boolean,
   monacoNsOnly: boolean,
   needsLeadingDot: boolean,
 ): UnifiedSuggestionItem[] {
-  return VARS_MEMBER_NS.map((ns) => {
-    const fullNs = `vars.${ns}.`
-    const label = monacoNsOnly ? ns : fullNs
-    const insertExpr = monacoNsOnly ? (needsLeadingDot ? `.${ns}` : ns) : fullNs
+  return varSets.map((set) => {
+    const fullNs = `vars.${set.slug}.`
+    const isGlobal = set.slug === 'global'
+    const label = monacoNsOnly ? set.slug : fullNs
+    const insertExpr = monacoNsOnly ? (needsLeadingDot ? `.${set.slug}` : set.slug) : fullNs
     const monaco = monacoNsOnly
       ? { monacoInsertText: insertExpr, monacoIsSnippet: false }
       : wrapExprForMonaco(fullNs, isBareDollar, true)
+    const customDetail = isGlobal
+      ? undefined
+      : (set.description?.trim() || (set.name && set.name !== set.slug ? set.name : undefined))
     return {
       id: `ns:${fullNs}`,
       label,
       insertText: insertExpr,
       monacoInsertText: monaco.monacoInsertText,
       monacoIsSnippet: monaco.monacoIsSnippet,
-      filterText: monacoNsOnly ? ns : isBareDollar ? `$${fullNs}` : fullNs,
+      filterText: monacoNsOnly ? set.slug : isBareDollar ? `$${fullNs}` : fullNs,
       kind: 'context' as const,
       monacoKind: 'Field' as const,
-      detailKey: ns === 'interface' ? 'tplCompletion.nsInterfaceDetail' : 'tplCompletion.nsGlobalDetail',
-      documentation: ns === 'interface' ? 'tplCompletion.nsInterfaceDoc' : 'tplCompletion.nsGlobalDoc',
+      ...(customDetail ? { detail: customDetail } : {}),
+      detailKey: isGlobal ? 'tplCompletion.nsGlobalDetail' : 'tplCompletion.nsVarSetDetail',
+      documentation: isGlobal ? 'tplCompletion.nsGlobalDoc' : 'tplCompletion.nsVarSetDoc',
       keepOpen: true,
       retriggerSuggest: !monacoNsOnly,
-      sortText: ns === 'interface' ? '0_interface' : '1_global',
+      sortText: `${set.isBuiltin || isGlobal ? '0' : '1'}_${set.slug}`,
     }
   })
 }
@@ -885,10 +927,13 @@ function buildVarsNamespaceItems(
 function buildRootContextItems(
   isBareDollar: boolean,
   caps: SceneCapabilities,
+  includeEnvCtx: boolean,
 ): UnifiedSuggestionItem[] {
-  const entries: Array<{ expr: string; detailKey: string; keepOpen: boolean; sortText: string }> = [
-    { expr: 'vars.', detailKey: 'tplProvider.ctxVars', keepOpen: true, sortText: '10_vars' },
-  ]
+  const entries: Array<{ expr: string; detailKey: string; keepOpen: boolean; sortText: string }> = []
+  if (includeEnvCtx) {
+    entries.push({ expr: 'env.', detailKey: 'tplProvider.ctxEnv', keepOpen: true, sortText: '09_env' })
+  }
+  entries.push({ expr: 'vars.', detailKey: 'tplProvider.ctxVars', keepOpen: true, sortText: '10_vars' })
   if (caps.allowRequestCtx) {
     entries.push({ expr: 'request.', detailKey: 'tplProvider.ctxRequest', keepOpen: true, sortText: '11_request' })
   }
@@ -1046,9 +1091,26 @@ function buildFakerFnItems(
     })
 }
 
+function trailingEnvMatch(inner: string): { typed: string; token: string } | null {
+  const m = /([\p{ID_Start}_][\p{ID_Continue}.]*)$/u.exec(inner)
+  if (!m) return null
+  const token = m[1]
+  const start = m.index
+  if (!token.startsWith('env.')) return null
+  if (start > 0 && inner[start - 1] === '.') return null
+  const typed = token.slice('env.'.length)
+  if (typed !== '' && !/^[\p{ID_Continue}]*$/u.test(typed)) return null
+  return { typed, token }
+}
+
 function trailingVarsMatch(
   inner: string,
-): { level: 'namespace'; typed: string; token: string } | { level: 'members'; ns: 'interface' | 'global'; typed: string; token: string } | null {
+  knownSlugs: ReadonlySet<string>,
+):
+  | { level: 'namespace'; typed: string; token: string }
+  | { level: 'members'; setSlug: string; typed: string; token: string }
+  | { level: 'unknown_set'; setSlug: string; typed: string; token: string }
+  | null {
   const m = /([\p{ID_Start}_][\p{ID_Continue}.]*)$/u.exec(inner)
   if (!m) return null
   const token = m[1]
@@ -1056,23 +1118,24 @@ function trailingVarsMatch(
   if (!/^vars(\.|$)/.test(token)) return null
   if (start > 0 && inner[start - 1] === '.') return null
   const rest = token.slice(4)
-  for (const ns of VARS_MEMBER_NS) {
-    const marker = `.${ns}`
-    if (!rest.startsWith(marker)) continue
-    const tail = rest.slice(marker.length)
-    if (tail === '') {
-      return { level: 'namespace', typed: ns, token }
+  if (rest.startsWith('.')) {
+    const afterVarsDot = rest.slice(1)
+    const dotIdx = afterVarsDot.indexOf('.')
+    if (dotIdx >= 0) {
+      const setSlug = afterVarsDot.slice(0, dotIdx)
+      const typed = afterVarsDot.slice(dotIdx + 1)
+      if (!setSlug) return null
+      if (typed !== '' && !/^[\p{ID_Continue}]*$/u.test(typed)) return null
+      if (knownSlugs.has(setSlug)) {
+        return { level: 'members', setSlug, typed, token }
+      }
+      return { level: 'unknown_set', setSlug, typed, token }
     }
-    if (tail[0] !== '.') {
-      return { level: 'namespace', typed: rest.slice(1), token }
-    }
-    const typed = tail.slice(1)
-    if (typed !== '' && !/^[\p{ID_Continue}]*$/u.test(typed)) return null
-    return { level: 'members', ns, typed, token }
+    if (afterVarsDot !== '' && !/^[\p{ID_Continue}]*$/u.test(afterVarsDot)) return null
+    return { level: 'namespace', typed: afterVarsDot, token }
   }
-  const typed = rest.startsWith('.') ? rest.slice(1) : rest
-  if (typed !== '' && !/^[\p{ID_Continue}]*$/u.test(typed)) return null
-  return { level: 'namespace', typed, token }
+  if (rest !== '') return null
+  return { level: 'namespace', typed: '', token }
 }
 
 /**
@@ -1089,8 +1152,12 @@ export function computeTemplateSuggestions(req: TemplateSuggestRequest): Templat
   const baseCaps = SCENE_CAPABILITIES[resolvedScene]
   const caps: SceneCapabilities = req.capabilities ? { ...baseCaps, ...req.capabilities } : baseCaps
   const includeFlatVars = Boolean(req.includeFlatVars)
-  const includeEnvVars = Boolean(req.includeEnvVars)
   const envVars = req.envVars ?? []
+  const includeEnvCtx = req.includeEnvVars !== false
+  const includeEnvVars = req.includeEnvVars ?? envVars.length > 0
+  const effectiveVarSets = resolveEffectiveVarSets(req.varSets, req.globalVars)
+  const varSetMap = new Map(effectiveVarSets.map((set) => [set.slug, set]))
+  const knownSlugs = new Set(varSetMap.keys())
   const maxResults = req.maxResults ?? (isMonaco ? 0 : DEFAULT_MAX_SUGGESTIONS)
 
   // 1) JSON directive key position (`"$` or `"$i`, NOT `"${`) -> ONLY legal directives.
@@ -1166,25 +1233,51 @@ export function computeTemplateSuggestions(req: TemplateSuggestRequest): Templat
         return { trigger: isBareDollar ? 'bare' : 'braced', fragment, replaceLen, items }
       }
 
-      // 2c) `vars.*` (exact namespace + members handling)
-      const varsMatch = trailingVarsMatch(fragment)
+      // 2c) `env.*` (isolated top-level runtime environment variables)
+      const envMatch = trailingEnvMatch(fragment)
+      if (envMatch) {
+        if (!includeEnvVars) {
+          return {
+            trigger: isBareDollar ? 'bare' : 'braced',
+            fragment,
+            replaceLen,
+            isEnvMemberLevel: true,
+            items: [],
+          }
+        }
+        const items = rankAndSlice(
+          buildEnvItems(envVars, isBareDollar, isMonaco && !isBareDollar),
+          envMatch.typed.toLowerCase(),
+          (it) => [it.insertText.slice('env.'.length), it.insertText],
+          maxResults,
+        )
+        return {
+          trigger: isBareDollar ? 'bare' : 'braced',
+          fragment,
+          replaceLen,
+          isEnvMemberLevel: true,
+          items,
+        }
+      }
+
+      // 2d) `vars.*` (dynamic named variable set namespaces + strict member scoping)
+      const varsMatch = trailingVarsMatch(fragment, knownSlugs)
       if (varsMatch) {
+        if (varsMatch.level === 'unknown_set') {
+          const isMonacoBracedMember = isMonaco && !isBareDollar
+          return {
+            trigger: isBareDollar ? 'bare' : 'braced',
+            fragment,
+            replaceLen: isMonacoBracedMember ? varsMatch.typed.length : replaceLen,
+            isVarsMemberLevel: true,
+            items: [],
+          }
+        }
+
         if (varsMatch.level === 'members') {
           const isMonacoBracedMember = isMonaco && !isBareDollar
-          const memberItems =
-            varsMatch.ns === 'interface'
-              ? buildInterfaceItems(
-                  req.interfaceVars,
-                  'vars.interface.',
-                  isBareDollar,
-                  isMonacoBracedMember,
-                )
-              : buildGlobalItems(
-                  req.globalVars,
-                  'vars.global.',
-                  isBareDollar,
-                  isMonacoBracedMember,
-                )
+          const targetSet = varSetMap.get(varsMatch.setSlug)!
+          const memberItems = buildSetVarItems(targetSet, isBareDollar, isMonacoBracedMember)
           const typedLower = varsMatch.typed.toLowerCase()
           const filteredMembers =
             isMonacoBracedMember && typedLower
@@ -1196,7 +1289,7 @@ export function computeTemplateSuggestions(req: TemplateSuggestRequest): Templat
             (it) =>
               isMonacoBracedMember
                 ? [it.label]
-                : [it.label.slice(`vars.${varsMatch.ns}.`.length), it.label],
+                : [it.label.slice(`vars.${targetSet.slug}.`.length), it.label],
             maxResults,
           )
           return {
@@ -1210,41 +1303,25 @@ export function computeTemplateSuggestions(req: TemplateSuggestRequest): Templat
 
         const isMonacoBracedNs = isMonaco && !isBareDollar
         const suffix = lower.startsWith('vars.') ? lower.slice('vars.'.length) : ''
-        const nsItems = buildVarsNamespaceItems(
+        const serverMonacoNsOnly = isMonacoBracedNs && !includeEnvVars && !includeFlatVars
+        const nsItems = buildVarsSetNamespaceItems(
+          effectiveVarSets,
           isBareDollar,
-          isMonacoBracedNs && !includeEnvVars && !includeFlatVars,
+          serverMonacoNsOnly,
           varsMatch.token === 'vars',
         )
-        const envItems = includeEnvVars ? buildEnvItems(envVars, isBareDollar) : []
-        const ifaceItems = includeFlatVars
-          ? mode === 'mock'
-            ? [
-                ...buildInterfaceItems(req.interfaceVars, 'vars.interface.', isBareDollar),
-                ...buildInterfaceItems(req.interfaceVars, 'vars.', isBareDollar),
-              ]
-            : [
-                ...buildInterfaceItems(req.interfaceVars, 'vars.', isBareDollar),
-                ...buildInterfaceItems(req.interfaceVars, 'vars.interface.', isBareDollar),
-              ]
-          : buildInterfaceItems(req.interfaceVars, 'vars.interface.', isBareDollar)
-        const globalItems = includeFlatVars
-          ? mode === 'mock'
-            ? [
-                ...buildGlobalItems(req.globalVars, 'vars.global.', isBareDollar),
-                ...buildGlobalItems(req.globalVars, 'vars.', isBareDollar),
-              ]
-            : [
-                ...buildGlobalItems(req.globalVars, 'vars.', isBareDollar),
-                ...buildGlobalItems(req.globalVars, 'vars.global.', isBareDollar),
-              ]
-          : buildGlobalItems(req.globalVars, 'vars.global.', isBareDollar)
-
-        const serverMonacoNsOnly = isMonacoBracedNs && !includeEnvVars && !includeFlatVars
+        const setVarItems = includeFlatVars
+          ? effectiveVarSets.flatMap((set) => buildSetVarItems(set, isBareDollar))
+          : []
         const ordered = serverMonacoNsOnly
           ? nsItems
-          : mode === 'mock'
-            ? [...(varsMatch.token === 'vars' ? buildRootContextItems(isBareDollar, caps).filter((i) => i.id === 'ctx:vars.') : []), ...globalItems, ...ifaceItems, ...nsItems, ...envItems]
-            : [...(varsMatch.token === 'vars' ? buildRootContextItems(isBareDollar, caps).filter((i) => i.id === 'ctx:vars.') : []), ...envItems, ...ifaceItems, ...globalItems, ...nsItems]
+          : [
+              ...(varsMatch.token === 'vars'
+                ? buildRootContextItems(isBareDollar, caps, includeEnvCtx).filter((i) => i.id === 'ctx:vars.')
+                : []),
+              ...nsItems,
+              ...setVarItems,
+            ]
 
         const items = rankAndSlice(
           ordered,
@@ -1260,31 +1337,22 @@ export function computeTemplateSuggestions(req: TemplateSuggestRequest): Templat
         }
       }
 
-      // 2d) Root-level `${...}` or `$...`
+      // 2e) Root-level `${...}` or `$...`
       const envItems = includeEnvVars ? buildEnvItems(envVars, isBareDollar) : []
-      const ifaceItems = buildInterfaceItems(
-        req.interfaceVars,
-        includeFlatVars && mode !== 'mock' ? 'vars.' : 'vars.interface.',
-        isBareDollar,
-      )
-      const globalItems = buildGlobalItems(
-        req.globalVars,
-        includeFlatVars && mode !== 'mock' ? 'vars.' : 'vars.global.',
-        isBareDollar,
-      )
-      const nsSubItems = buildVarsNamespaceItems(isBareDollar, false, false)
-      const ctxItems = buildRootContextItems(isBareDollar, caps)
+      const setVarItems = effectiveVarSets.flatMap((set) => buildSetVarItems(set, isBareDollar))
+      const nsSubItems = buildVarsSetNamespaceItems(effectiveVarSets, isBareDollar, false, false)
+      const ctxItems = buildRootContextItems(isBareDollar, caps, includeEnvCtx)
       const fnItems = buildBuiltinFnItems(req.functions, req.locale, isBareDollar, caps)
       const fakerLocaleItems =
         caps.allowFaker && (isMonaco || lower.length > 0) ? buildFakerLocaleNamespaceItems(isBareDollar) : []
 
       const ordered = includeFlatVars
         ? mode === 'mock'
-          ? [...globalItems, ...ifaceItems, ...envItems, ...ctxItems, ...nsSubItems, ...fakerLocaleItems, ...fnItems]
-          : [...envItems, ...ifaceItems, ...globalItems, ...ctxItems, ...nsSubItems, ...fakerLocaleItems, ...fnItems]
+          ? [...setVarItems, ...envItems, ...ctxItems, ...nsSubItems, ...fakerLocaleItems, ...fnItems]
+          : [...envItems, ...setVarItems, ...ctxItems, ...nsSubItems, ...fakerLocaleItems, ...fnItems]
         : mode === 'mock'
-          ? [...ctxItems, ...globalItems, ...ifaceItems, ...envItems, ...nsSubItems, ...fakerLocaleItems, ...fnItems]
-          : [...ctxItems, ...envItems, ...ifaceItems, ...globalItems, ...nsSubItems, ...fakerLocaleItems, ...fnItems]
+          ? [...ctxItems, ...setVarItems, ...envItems, ...nsSubItems, ...fakerLocaleItems, ...fnItems]
+          : [...ctxItems, ...envItems, ...setVarItems, ...nsSubItems, ...fakerLocaleItems, ...fnItems]
 
       const items = rankAndSlice(
         ordered,
@@ -1476,8 +1544,8 @@ export function resolveVarPreview(
   inner: string,
   ctx: {
     envVars?: VarSuggestEnvEntry[]
-    globalVars: VarSuggestBankEntry[]
-    interfaceVars: VarSuggestBankEntry[]
+    globalVars?: VarSuggestBankEntry[]
+    varSets: VarSuggestSetEntry[]
     functions: VarSuggestFnEntry[]
     locale?: string
   },
@@ -1485,65 +1553,41 @@ export function resolveVarPreview(
   const expr = (inner || '').trim()
   if (!expr) return { expr, kind: 'unknown' }
 
-  if (expr.startsWith('vars.global.')) {
-    const name = expr.slice('vars.global.'.length)
-    const hit = ctx.globalVars.find((v) => v.name === name)
-    if (!hit) return { expr, kind: 'unknown' }
+  if (expr.startsWith('env.')) {
+    const key = expr.slice('env.'.length)
+    if (!key || key.includes('.')) return { expr, kind: 'unknown' }
+    const envHit = (ctx.envVars ?? []).find((v) => v.key === key)
+    if (!envHit) return { expr, kind: 'unknown' }
     return {
       expr,
-      kind: 'global',
-      isSecret: Boolean(hit.isSecret),
-      value: hit.isSecret ? null : (hit.valuePreview ?? null),
-      detail: hit.description ?? undefined,
-    }
-  }
-
-  if (expr.startsWith('vars.interface.')) {
-    const name = expr.slice('vars.interface.'.length)
-    const hit = ctx.interfaceVars.find((v) => v.name === name)
-    if (!hit) return { expr, kind: 'unknown' }
-    return {
-      expr,
-      kind: 'interface',
-      isSecret: Boolean(hit.isSecret),
-      value: hit.isSecret ? null : (hit.valuePreview ?? null),
-      detail: hit.description ?? undefined,
+      kind: 'env',
+      sourceLabel: envHit.envName,
+      isSecret: Boolean(envHit.isSecret),
+      value: envHit.isSecret ? null : (envHit.valuePreview ?? null),
+      detail: envHit.isSecret ? undefined : (envHit.description ?? undefined),
     }
   }
 
   if (expr.startsWith('vars.')) {
-    const key = expr.slice('vars.'.length)
-    const envHit = (ctx.envVars ?? []).find((v) => v.key === key)
-    if (envHit) {
-      return {
-        expr,
-        kind: 'env',
-        sourceLabel: envHit.envName,
-        isSecret: Boolean(envHit.isSecret),
-        value: envHit.isSecret ? null : (envHit.valuePreview ?? null),
-      }
+    const rest = expr.slice('vars.'.length)
+    const dotIdx = rest.indexOf('.')
+    if (dotIdx <= 0) return { expr, kind: 'unknown' }
+    const setSlug = rest.slice(0, dotIdx)
+    const varName = rest.slice(dotIdx + 1)
+    if (!varName || varName.includes('.')) return { expr, kind: 'unknown' }
+    const effectiveSets = resolveEffectiveVarSets(ctx.varSets, ctx.globalVars)
+    const set = effectiveSets.find((entry) => entry.slug === setSlug)
+    if (!set) return { expr, kind: 'unknown' }
+    const hit = set.variables.find((v) => v.name === varName)
+    if (!hit) return { expr, kind: 'unknown' }
+    return {
+      expr,
+      kind: set.slug === 'global' ? 'global' : 'var_set',
+      sourceLabel: set.name,
+      isSecret: Boolean(hit.isSecret),
+      value: hit.isSecret ? null : (hit.valuePreview ?? null),
+      detail: hit.isSecret ? undefined : (hit.description ?? undefined),
     }
-    const ifaceHit = ctx.interfaceVars.find((v) => v.name === key)
-    if (ifaceHit) {
-      return {
-        expr,
-        kind: 'interface',
-        isSecret: Boolean(ifaceHit.isSecret),
-        value: ifaceHit.isSecret ? null : (ifaceHit.valuePreview ?? null),
-        detail: ifaceHit.description ?? undefined,
-      }
-    }
-    const globalHit = ctx.globalVars.find((v) => v.name === key)
-    if (globalHit) {
-      return {
-        expr,
-        kind: 'global',
-        isSecret: Boolean(globalHit.isSecret),
-        value: globalHit.isSecret ? null : (globalHit.valuePreview ?? null),
-        detail: globalHit.description ?? undefined,
-      }
-    }
-    return { expr, kind: 'unknown' }
   }
 
   if (expr === 'path' || expr.startsWith('path.') || expr === 'request' || expr.startsWith('request.')) {
