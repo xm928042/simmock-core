@@ -1384,10 +1384,14 @@ async fn collect_http_secrets(
                 || k.eq_ignore_ascii_case("cookie")
             {
                 push_heuristic(out, v);
-                if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
-                    push_heuristic(out, &v[7..]);
-                } else if v.len() > 6 && v[..6].eq_ignore_ascii_case("basic ") {
-                    push_heuristic(out, &v[6..]);
+                if v.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer ")) {
+                    if let Some(rest) = v.get(7..) {
+                        push_heuristic(out, rest);
+                    }
+                } else if v.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("basic ")) {
+                    if let Some(rest) = v.get(6..) {
+                        push_heuristic(out, rest);
+                    }
                 }
             }
         }
@@ -2825,5 +2829,78 @@ mod tests {
             err.en.contains("127.0.0.1:9999") && err.zh.contains("127.0.0.1:9999"),
             "benign AUTH_MODE=1 / TOKEN_TTL=0 / AUTH_ENABLED=true must not corrupt IP/port: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn collect_header_secrets_handles_non_ascii_authorization_without_panic() {
+        use simmock_protocol::BankHttpConfigSpec;
+        use simmock_template::{OutboundBlockedError, OutboundContext, OutboundPolicy};
+
+        struct NonAsciiEchoDenyPolicy {
+            leaked: String,
+        }
+
+        #[async_trait::async_trait]
+        impl OutboundPolicy for NonAsciiEchoDenyPolicy {
+            async fn check_url(
+                &self,
+                url: &url::Url,
+                _ctx: &OutboundContext,
+            ) -> Result<(), OutboundBlockedError> {
+                Err(OutboundBlockedError::new(
+                    url.to_string(),
+                    "test_non_ascii_block",
+                    BilingualError::new(
+                        "policy.outbound_blocked",
+                        format!("拒绝请求 header={}", self.leaked),
+                        format!("blocked header={}", error::sanitize_ascii(&self.leaked)),
+                    ),
+                ))
+            }
+        }
+
+        for header_val in ["éééé", "aééé", "basic ééé"] {
+            let op = BankOperationSpec {
+                key: "non_ascii_auth".to_owned(),
+                name: "Non-ASCII Auth".to_owned(),
+                op_type: BankOperationType::HttpCall,
+                datasource_key: String::new(),
+                sql_text: None,
+                redis_command: None,
+                redis_args: None,
+                http_config: Some(BankHttpConfigSpec {
+                    method: "GET".to_owned(),
+                    url: "http://127.0.0.1:9999/check".to_owned(),
+                    headers: BTreeMap::from([(
+                        "Authorization".to_owned(),
+                        header_val.to_owned(),
+                    )]),
+                    body: None,
+                    timeout_ms: Some(1_000),
+                    follow_redirects: false,
+                }),
+                timeout_ms: 2_000,
+                max_rows: None,
+                is_write: false,
+                capture_rules: Vec::new(),
+            };
+
+            let mgr = BankConnectorManager::new(BankConnectorConfig::new(
+                Arc::new(NonAsciiEchoDenyPolicy {
+                    leaked: header_val.to_owned(),
+                }),
+                Arc::new(TrackingSecretProvider::new(&[])),
+            ));
+            let err = mgr
+                .execute_operation_with_sets(None, &op, "global", &json!({}), &[], None, None, false)
+                .await
+                .expect_err("non-ASCII auth request should fail cleanly without panicking");
+            assert!(
+                !err.zh.contains(header_val),
+                "non-ASCII header `{header_val}` must be scrubbed from zh error: {}",
+                err.zh
+            );
+            assert!(err.en.is_ascii());
+        }
     }
 }
