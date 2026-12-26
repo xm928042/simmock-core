@@ -68,8 +68,10 @@ pub struct ScenarioRunConfig {
     pub default_timeout_ms: u64,
     /// Optional cancellation watch receiver aborting `setup`/`main` while preserving `teardown`.
     pub cancel_rx: Option<watch::Receiver<bool>>,
-    /// Controls whether variable captures targeting Bank sets may persist to shared state.
-    /// Mock execution mode MUST always set this to `false`.
+    /// Controls whether non-secret variable mutations targeting Bank sets are collected into
+    /// [`ScenarioExecutionReport::persistent_mutations`] (never active for `OutboundCaller::LoadWorker`
+    /// or Mock mode). `ScenarioExecutor` never mutates `self.config.project.bank.sets` in place;
+    /// callers must apply `report.persistent_mutations` via `apply_mutations_to_sets`.
     pub allow_persistent_writeback: bool,
 }
 
@@ -258,7 +260,9 @@ pub struct ScenarioExecutionReport {
     #[serde(default)]
     pub main_bank_ops: Vec<String>,
     /// Non-secret persistent mutations collected when `ScenarioRunConfig::allow_persistent_writeback`
-    /// is enabled in a single-run non-load context.
+    /// is enabled in a single-run non-load context. `ScenarioExecutor` never mutates
+    /// `self.config.project.bank.sets` in place; callers must apply these via
+    /// `apply_mutations_to_sets`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub persistent_mutations: Vec<CapturedVarMutation>,
 }
@@ -1184,6 +1188,10 @@ impl ScenarioExecutor {
             return failed_step_outcome(phase, step, target, started, err);
         };
 
+        let effective_writeback = self.config.allow_persistent_writeback
+            && self.config.caller != OutboundCaller::LoadWorker;
+        let mut all_mutations: Vec<CapturedVarMutation> = Vec::new();
+
         // 1. Run api.pre_steps (mutates vars before rendering request)
         if !api.pre_steps.is_empty() {
             let pre_outcomes = self
@@ -1197,6 +1205,11 @@ impl ScenarioExecutor {
                     depth + 1,
                 )
                 .await;
+            if effective_writeback {
+                for po in &pre_outcomes {
+                    all_mutations.extend(po.captured_mutations.iter().cloned());
+                }
+            }
             if let Some(failed_pre) = pre_outcomes.into_iter().find(|o| !o.passed) {
                 let err = failed_pre.error.unwrap_or_else(|| {
                     error::scenario_failed(
@@ -1208,7 +1221,10 @@ impl ScenarioExecutor {
                         ),
                     )
                 });
-                return failed_step_outcome(phase, step, target, started, tracker.scrub_error(err));
+                let mut outcome =
+                    failed_step_outcome(phase, step, target, started, tracker.scrub_error(err));
+                outcome.captured_mutations = tracker.filter_mutations(all_mutations);
+                return outcome;
             }
         }
 
@@ -1217,7 +1233,10 @@ impl ScenarioExecutor {
         let headers = match self.render_headers(&ctx).await {
             Ok(h) => h,
             Err(err) => {
-                return failed_step_outcome(phase, step, target, started, tracker.scrub_error(err));
+                let mut outcome =
+                    failed_step_outcome(phase, step, target, started, tracker.scrub_error(err));
+                outcome.captured_mutations = tracker.filter_mutations(all_mutations);
+                return outcome;
             }
         };
 
@@ -1225,13 +1244,15 @@ impl ScenarioExecutor {
             Some(raw) => match self.render_body_template(raw, &ctx).await {
                 Ok(rendered) => Some(rendered),
                 Err(err) => {
-                    return failed_step_outcome(
+                    let mut outcome = failed_step_outcome(
                         phase,
                         step,
                         target,
                         started,
                         tracker.scrub_error(err),
                     );
+                    outcome.captured_mutations = tracker.filter_mutations(all_mutations);
+                    return outcome;
                 }
             },
             None => None,
@@ -1246,19 +1267,21 @@ impl ScenarioExecutor {
         let (view, bytes_sent, bytes_received) = match dispatch_res {
             Ok(tuple) => tuple,
             Err(err) => {
-                return failed_step_outcome(phase, step, target, started, tracker.scrub_error(err));
+                let mut outcome =
+                    failed_step_outcome(phase, step, target, started, tracker.scrub_error(err));
+                outcome.captured_mutations = tracker.filter_mutations(all_mutations);
+                return outcome;
             }
         };
 
         // 4. Evaluate variable extractions (honoring `target_set_slug`; `None` stays scenario-local).
-        let effective_writeback = self.config.allow_persistent_writeback
-            && self.config.caller != OutboundCaller::LoadWorker;
         let mut raw_extracted = BTreeMap::new();
         let mut step_mutations = Vec::new();
         for rule in &step.extract {
             let ext = match evaluate_extract_rules(std::slice::from_ref(rule), &view) {
                 Ok(ext) => ext,
                 Err(err) => {
+                    all_mutations.extend(step_mutations);
                     return StepExecutionOutcome {
                         step_id: step.id.clone(),
                         phase,
@@ -1272,7 +1295,7 @@ impl ScenarioExecutor {
                         bytes_received,
                         assertions: Vec::new(),
                         extracted_vars: BTreeMap::new(),
-                        captured_mutations: Vec::new(),
+                        captured_mutations: tracker.filter_mutations(all_mutations),
                         error: Some(tracker.scrub_error(err)),
                     };
                 }
@@ -1297,7 +1320,8 @@ impl ScenarioExecutor {
             }
         }
         let safe_extracted = tracker.filter_extracted(raw_extracted);
-        let safe_mutations = tracker.filter_mutations(step_mutations);
+        all_mutations.extend(step_mutations);
+        let safe_mutations = tracker.filter_mutations(all_mutations);
 
         // 5. Evaluate declarative assertions (api.assertions + step.assertions)
         let assert_ctx = build_template_context(vars, extra_namespaces);
@@ -1369,8 +1393,10 @@ impl ScenarioExecutor {
                     depth + 1,
                 )
                 .await;
-            for po in &post_outcomes {
-                all_mutations.extend(po.captured_mutations.iter().cloned());
+            if effective_writeback {
+                for po in &post_outcomes {
+                    all_mutations.extend(po.captured_mutations.iter().cloned());
+                }
             }
             if let Some(failed_post) = post_outcomes.into_iter().find(|o| !o.passed) {
                 passed = false;
@@ -4414,9 +4440,9 @@ service Commerce {
         // 3. LoadWorker caller forces allow_persistent_writeback off even when flag is true.
         let load_exec = ScenarioExecutor::build(
             ScenarioRunConfig::new(
-                project,
+                project.clone(),
                 Arc::new(DesktopLocalPolicy::default()),
-                secrets,
+                secrets.clone(),
             )
             .with_caller(OutboundCaller::LoadWorker)
             .with_allow_persistent_writeback(true),
@@ -4429,6 +4455,85 @@ service Commerce {
             .expect("run load scenario");
         assert!(load_report.passed);
         assert!(load_report.persistent_mutations.is_empty());
+
+        // 4. api.pre_steps mutations propagate into persistent_mutations when enabled, stay empty when false.
+        let pre_api = ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_owned(),
+            path: "/after-pre".to_owned(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "After Pre".to_owned(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: vec![ScenarioStepSpec {
+                var_name: Some("pre_token".to_owned()),
+                value: Some(json!("from-pre-step")),
+                target_set_slug: Some("uat_auth".to_owned()),
+                ..make_step("pre-set-uat", ScenarioStepKind::SetVar)
+            }],
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: Vec::new(),
+        };
+        let pre_scenario = ScenarioSpec {
+            id: "scn-pre-writeback".to_owned(),
+            name: "Pre Step Writeback".to_owned(),
+            description: String::new(),
+            variables: BTreeMap::new(),
+            setup_steps: Vec::new(),
+            main_steps: vec![ScenarioStepSpec {
+                api_key: Some("GET:/after-pre".to_owned()),
+                ..make_step("call-after-pre", ScenarioStepKind::ApiCall)
+            }],
+            teardown_steps: Vec::new(),
+        };
+        let pre_project = base_project(
+            &format!("http://127.0.0.1:{port}"),
+            vec![pre_api],
+            bank,
+            vec![pre_scenario],
+        );
+        let pre_ro = ScenarioExecutor::build(ScenarioRunConfig::new(
+            pre_project.clone(),
+            Arc::new(DesktopLocalPolicy::default()),
+            secrets.clone(),
+        ))
+        .await
+        .expect("build pre ro");
+        let pre_ro_report = pre_ro
+            .run_scenario("scn-pre-writeback")
+            .await
+            .expect("run pre ro");
+        assert!(pre_ro_report.passed);
+        assert!(pre_ro_report.persistent_mutations.is_empty());
+
+        let pre_rw = ScenarioExecutor::build(
+            ScenarioRunConfig::new(
+                pre_project,
+                Arc::new(DesktopLocalPolicy::default()),
+                secrets,
+            )
+            .with_allow_persistent_writeback(true),
+        )
+        .await
+        .expect("build pre rw");
+        let pre_rw_report = pre_rw
+            .run_scenario("scn-pre-writeback")
+            .await
+            .expect("run pre rw");
+        assert!(pre_rw_report.passed);
+        assert!(
+            pre_rw_report.persistent_mutations.iter().any(|m| {
+                m.target_set_slug == "uat_auth"
+                    && m.key == "pre_token"
+                    && m.value == json!("from-pre-step")
+            }),
+            "api.pre_steps SetVar mutation must appear in persistent_mutations: {:?}",
+            pre_rw_report.persistent_mutations
+        );
 
         server_task.abort();
     }

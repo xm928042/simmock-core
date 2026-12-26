@@ -639,14 +639,21 @@ impl BankConnectorManager {
             clamp_bank_timeout_ms(op.timeout_ms, self.config.default_timeout_ms);
 
         let (sql, redis, http, datasource_key) = if op.op_type == BankOperationType::HttpCall {
+            let mut rendered_headers = BTreeMap::new();
             let http_res = match self
-                .execute_http_operation(op, &effective_ctx, effective_timeout)
+                .execute_http_operation(op, &effective_ctx, effective_timeout, &mut rendered_headers)
                 .await
             {
                 Ok(res) => res,
                 Err(err) => {
-                    let secrets =
-                        collect_http_secrets(self.config.secret_provider.as_ref(), op, &effective_ctx, var_sets.as_deref()).await;
+                    let secrets = collect_http_secrets(
+                        self.config.secret_provider.as_ref(),
+                        op,
+                        &effective_ctx,
+                        var_sets.as_deref(),
+                        &rendered_headers,
+                    )
+                    .await;
                     return Err(scrub_error_secrets(err, &secrets));
                 }
             };
@@ -877,6 +884,7 @@ impl BankConnectorManager {
         op: &BankOperationSpec,
         template_ctx: &Value,
         default_timeout_ms: u64,
+        rendered_headers_out: &mut BTreeMap<String, String>,
     ) -> Result<BankHttpExecutionResult, BilingualError> {
         let http_cfg = op.http_config.as_ref().ok_or_else(|| {
             error::invalid_http_config(
@@ -924,6 +932,7 @@ impl BankConnectorManager {
             };
             headers.insert(rendered_k, rendered_v);
         }
+        *rendered_headers_out = headers.clone();
 
         let body_bytes = match http_cfg.body.as_deref() {
             None => None,
@@ -1252,17 +1261,51 @@ fn looks_secret_key(key: &str) -> bool {
         || lower.contains("private")
 }
 
+fn is_benign_heuristic_secret_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "true"
+            | "false"
+            | "none"
+            | "null"
+            | "bearer"
+            | "basic"
+            | "oauth"
+            | "oauth2"
+            | "oidc"
+            | "apikey"
+            | "digest"
+            | "hmac"
+            | "auto"
+            | "enabled"
+            | "disabled"
+            | "optional"
+            | "required"
+    )
+}
+
 async fn collect_http_secrets(
     secret_provider: &dyn SecretProvider,
     op: &BankOperationSpec,
     effective_ctx: &Value,
     var_sets: Option<&[BankVariableSetSpec]>,
+    rendered_headers: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let mut secrets = Vec::new();
-    let mut push_secret = |raw: &str| {
+    let push_explicit = |out: &mut Vec<String>, raw: &str| {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            secrets.push(trimmed.to_owned());
+            out.push(trimmed.to_owned());
+        }
+    };
+    let push_heuristic = |out: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim();
+        if !is_benign_heuristic_secret_value(trimmed) {
+            out.push(trimmed.to_owned());
         }
     };
 
@@ -1273,7 +1316,7 @@ async fn collect_http_secrets(
                     continue;
                 }
                 if let Some(val) = &var.value {
-                    push_secret(val);
+                    push_explicit(&mut secrets, val);
                 }
                 let sym = {
                     let name = var.name.trim();
@@ -1288,7 +1331,7 @@ async fn collect_http_secrets(
                     .and_then(|v| v.get(&set.slug))
                     .and_then(|s| s.get(sym))
                 {
-                    push_secret(val);
+                    push_explicit(&mut secrets, val);
                 }
                 let refs = [
                     format!("bank/{}/{}", set.slug, var.key),
@@ -1297,7 +1340,7 @@ async fn collect_http_secrets(
                 ];
                 for key_ref in refs {
                     if let Ok(Some(resolved)) = secret_provider.get_secret(&key_ref).await {
-                        push_secret(&resolved);
+                        push_explicit(&mut secrets, &resolved);
                     }
                 }
             }
@@ -1308,7 +1351,7 @@ async fn collect_http_secrets(
         for (k, v) in env_obj {
             if looks_secret_key(k) {
                 if let Some(s) = v.as_str() {
-                    push_secret(s);
+                    push_heuristic(&mut secrets, s);
                 }
             }
         }
@@ -1318,13 +1361,13 @@ async fn collect_http_secrets(
         for (k, v) in vars_obj {
             if let Some(s) = v.as_str() {
                 if looks_secret_key(k) {
-                    push_secret(s);
+                    push_heuristic(&mut secrets, s);
                 }
             } else if let Some(set_map) = v.as_object() {
                 for (inner_k, inner_v) in set_map {
                     if looks_secret_key(inner_k) {
                         if let Some(s) = inner_v.as_str() {
-                            push_secret(s);
+                            push_heuristic(&mut secrets, s);
                         }
                     }
                 }
@@ -1332,22 +1375,26 @@ async fn collect_http_secrets(
         }
     }
 
-    if let Some(http_cfg) = &op.http_config {
-        for (k, v) in &http_cfg.headers {
+    let collect_header_secrets = |out: &mut Vec<String>, hdrs: &BTreeMap<String, String>| {
+        for (k, v) in hdrs {
             if k.eq_ignore_ascii_case("authorization")
                 || k.eq_ignore_ascii_case("proxy-authorization")
                 || k.eq_ignore_ascii_case("x-api-key")
+                || k.eq_ignore_ascii_case("x-auth-token")
                 || k.eq_ignore_ascii_case("cookie")
             {
-                push_secret(v);
-                if let Some(rest) = v
-                    .strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-                {
-                    push_secret(rest);
+                push_heuristic(out, v);
+                if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+                    push_heuristic(out, &v[7..]);
+                } else if v.len() > 6 && v[..6].eq_ignore_ascii_case("basic ") {
+                    push_heuristic(out, &v[6..]);
                 }
             }
         }
+    };
+    collect_header_secrets(&mut secrets, rendered_headers);
+    if let Some(http_cfg) = &op.http_config {
+        collect_header_secrets(&mut secrets, &http_cfg.headers);
     }
 
     secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -2698,9 +2745,16 @@ mod tests {
 
         let env_secret = "env-super-secret-888";
         let set_secret = "set-super-secret-999";
-        let hdr_secret = "hdr-super-secret-777";
+        let jwt_secret = "eyJ-test-jwt";
+        let session_secret = "sess-998877";
         let mut env_map = serde_json::Map::new();
         env_map.insert("API_TOKEN".to_owned(), json!(env_secret));
+        env_map.insert("MY_JWT".to_owned(), json!(jwt_secret));
+        env_map.insert("SESSION_VAL".to_owned(), json!(session_secret));
+        // Benign heuristic-matching entries must NOT corrupt IPs/ports/text in error messages.
+        env_map.insert("AUTH_MODE".to_owned(), json!("1"));
+        env_map.insert("TOKEN_TTL".to_owned(), json!("0"));
+        env_map.insert("AUTH_ENABLED".to_owned(), json!("true"));
         let mut sets = vec![BankVariableSetSpec {
             slug: "uat_auth".to_owned(),
             name: "UAT Auth".to_owned(),
@@ -2726,11 +2780,13 @@ mod tests {
             redis_args: None,
             http_config: Some(BankHttpConfigSpec {
                 method: "GET".to_owned(),
-                url: format!("http://127.0.0.1:9999/?e=${{env.API_TOKEN}}&s={set_secret}&h={hdr_secret}"),
-                headers: BTreeMap::from([(
-                    "Authorization".to_owned(),
-                    format!("Bearer {hdr_secret}"),
-                )]),
+                url: format!(
+                    "http://127.0.0.1:9999/?e=${{env.API_TOKEN}}&s={set_secret}&j=${{env.MY_JWT}}&x=${{env.SESSION_VAL}}"
+                ),
+                headers: BTreeMap::from([
+                    ("Authorization".to_owned(), "Bearer ${env.MY_JWT}".to_owned()),
+                    ("X-Auth-Token".to_owned(), "${env.SESSION_VAL}".to_owned()),
+                ]),
                 body: None,
                 timeout_ms: Some(1_000),
                 follow_redirects: false,
@@ -2763,6 +2819,11 @@ mod tests {
             .expect_err("policy blocks leaky request");
         assert!(!err.zh.contains(env_secret) && !err.en.contains(env_secret));
         assert!(!err.zh.contains(set_secret) && !err.en.contains(set_secret));
-        assert!(!err.zh.contains(hdr_secret) && !err.en.contains(hdr_secret));
+        assert!(!err.zh.contains(jwt_secret) && !err.en.contains(jwt_secret));
+        assert!(!err.zh.contains(session_secret) && !err.en.contains(session_secret));
+        assert!(
+            err.en.contains("127.0.0.1:9999") && err.zh.contains("127.0.0.1:9999"),
+            "benign AUTH_MODE=1 / TOKEN_TTL=0 / AUTH_ENABLED=true must not corrupt IP/port: {err:?}"
+        );
     }
 }
