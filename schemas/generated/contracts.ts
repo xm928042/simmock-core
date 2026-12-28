@@ -259,20 +259,33 @@ export interface BankVariableSpec {
   value: string | null;
   is_secret: boolean;
   source: string;
+  description?: string | null;
+}
+
+export interface BankHttpFormFieldSpec {
+  key: string;
+  value: string;
+  enabled: boolean;
+  is_file: boolean;
+  file_path?: string | null;
 }
 
 export interface BankHttpConfigSpec {
   method: string;
   url: string;
+  query?: Record<string, string>;
   headers: Record<string, string>;
+  body_format?: string | null;
   body?: string | null;
+  form_data?: BankHttpFormFieldSpec[];
+  urlencoded?: Record<string, string>;
   timeout_ms?: number | null;
   follow_redirects: boolean;
 }
 
 export interface CaptureRuleSpec {
   var: string;
-  path: string;
+  path?: string;
   regex?: string | null;
   target_set_slug?: string | null;
 }
@@ -318,6 +331,7 @@ export interface ScenarioStepSpec {
   kind: ScenarioStepKind;
   api_key?: string | null;
   operation_key?: string | null;
+  operation_set_slug?: string | null;
   override_body?: string | null;
   var_name?: string | null;
   value?: JsonValue | null;
@@ -474,6 +488,15 @@ export interface SavedRequestSpec {
   body_mode: string;
   body?: string | null;
   binary_file_path?: string | null;
+  graphql_query?: string | null;
+  graphql_variables?: JsonValue | null;
+  grpc_message_json?: string | null;
+  grpc_metadata?: Record<string, string>;
+  ws_send_text?: string | null;
+  multipart_fields?: JsonValue[];
+  path_params?: Record<string, string>;
+  extract_rules?: JsonValue[];
+  settings?: JsonValue | null;
   auth: RequestAuthSpec;
   pre_steps: ScenarioStepSpec[];
   post_steps: ScenarioStepSpec[];

@@ -1,5 +1,6 @@
 //! Canonical project contract models, schemas, and format converters for SimMock.
 
+pub mod bank_migration;
 pub mod canonical;
 pub mod codegen;
 pub mod exchange;
@@ -8,6 +9,11 @@ pub mod model;
 pub mod secret_ref;
 pub mod sync;
 pub mod validate;
+
+pub use bank_migration::{
+    has_legacy_bank_arrays, migrate_legacy_bank_json, rewrite_legacy_template_refs_in_project,
+    LegacyBankMigrationReport, LegacyVarRewrite,
+};
 
 pub use secret_ref::{
     bank_set_secret_ref, datasource_secret_ref, env_secret_ref, personal_or_project_prefix,

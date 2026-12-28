@@ -1900,3 +1900,102 @@ fn w05_bank_symbol_validation_project_code_and_builtin_global() {
     simmock_protocol::validate_bank_spec(&dup_op_cross_set)
         .expect("cross-set duplicate op key must be allowed");
 }
+
+#[test]
+fn w09_native_import_migrates_legacy_bank_and_ignores_legacy_sync_prefix() {
+    use simmock_protocol::{
+        export_native_json, import_curl, import_native_json, ImportOptions, ImportWarningSeverity,
+    };
+    let legacy_project_json = serde_json::json!({
+        "format": "simmock-project",
+        "exported_at": "2026-12-28T00:00:00Z",
+        "project": {
+            "code": "legacy-mig",
+            "name": "Legacy Mig",
+            "description": "",
+            "faker_locale": "zh_CN",
+            "base_path": "",
+            "default_port": 9000,
+            "global_headers": {}
+        },
+        "directories": [],
+        "environments": [],
+        "apis": [{
+            "protocol": "http",
+            "directory_path": "/",
+            "method": "POST",
+            "path": "/login",
+            "match_type": "exact",
+            "priority": 0,
+            "name": "Login",
+            "description": "",
+            "sort_order": 0,
+            "pre_steps": [],
+            "post_steps": [],
+            "assertions": [],
+            "examples": [{
+                "name": "ok",
+                "match_headers": {},
+                "match_query": {},
+                "match_body": {},
+                "match_mode": "all",
+                "match_path_params": {},
+                "pre_steps": [],
+                "status_code": 200,
+                "response_headers": {},
+                "response_body": "{\"tok\":\"${vars.api_tok}\",\"other\":\"${vars.api_token}\"}",
+                "response_format": "json",
+                "response_delay": 0,
+                "delay_strategy": "fixed",
+                "delay_min": 0,
+                "delay_max": 0,
+                "asset_delivery": "inline",
+                "is_recorded": false,
+                "sort_order": 0,
+                "is_default": true
+            }]
+        }],
+        "bank": {
+            "datasources": [],
+            "variables": [
+                { "key": "api_tok", "name": "api_tok", "value": "v1", "scope": "api", "api_key": "POST:/login" },
+                { "key": "cn_var", "name": "订单号", "value": "1001", "scope": "global" }
+            ],
+            "operations": []
+        },
+        "scenarios": [],
+        "load_plans": [],
+        "assets_manifest": []
+    })
+    .to_string();
+
+    let report = import_native_json(&legacy_project_json).expect("legacy native import succeeds");
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == ImportWarningSeverity::Warning && d.code == "protocol.legacy_bank_migrated"));
+    let body = &report.project.apis[0].examples[0].response_body;
+    assert!(body.contains("${vars.api_") && body.contains(".api_tok}"), "body={body}");
+    assert!(body.contains("${vars.api_token}"), "partial prefix must not be rewritten: {body}");
+    simmock_protocol::validate_bank_spec(&report.project.bank).expect("migrated bank valid");
+
+    // Re-importing the already migrated project must emit zero migration warnings (idempotent).
+    let reexported = export_native_json(&report.project, false).expect("export migrated project");
+    let report2 = import_native_json(&reexported).expect("re-import migrated project");
+    assert!(report2.diagnostics.is_empty());
+
+    // Legacy `bank:` base_hashes keys are safely ignored without error.
+    let mut base_hashes = BTreeMap::new();
+    base_hashes.insert("bank:global".to_owned(), "deadbeef".to_owned());
+    let plan = compute_project_sync_plan(&base_hashes, &report.project, &report.project, true)
+        .expect("legacy bank: prefix in base_hashes must be ignored");
+    assert!(!plan.items.iter().any(|i| i.entity_key.starts_with("bank:")));
+
+    // Importers produce valid `bank.sets`.
+    let curl_report = import_curl(
+        "curl -X GET https://example.com/hello",
+        &ImportOptions::default(),
+    )
+    .expect("import curl");
+    simmock_protocol::validate_bank_spec(&curl_report.project.bank).expect("curl bank valid");
+}

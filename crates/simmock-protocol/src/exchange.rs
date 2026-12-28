@@ -4,7 +4,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use simmock_template::BilingualError;
 
-use crate::model::{EnvironmentScope, SimMockProjectEnvelope};
+use crate::bank_migration::{
+    has_legacy_bank_arrays, migrate_legacy_bank_json, rewrite_legacy_template_refs_in_project,
+};
+use crate::model::{ApiSpec, EnvironmentScope, SimMockProjectEnvelope};
 use crate::validate::{validate_project_json_secrets, validate_project_secrets};
 
 /// Supported import source formats for SimMock project conversion.
@@ -158,7 +161,7 @@ pub fn import_native_json(raw: &str) -> Result<ImportReport, BilingualError> {
         return Err(unsupported_jmx_error());
     }
 
-    let raw_value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+    let mut raw_value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
         BilingualError::new(
             "protocol.invalid_json",
             format!("无效的 JSON 内容：{err}"),
@@ -168,7 +171,51 @@ pub fn import_native_json(raw: &str) -> Result<ImportReport, BilingualError> {
 
     validate_project_json_secrets(&raw_value)?;
 
-    let project: SimMockProjectEnvelope = serde_json::from_value(raw_value).map_err(|err| {
+    let mut diagnostics = Vec::new();
+    let mut legacy_rewrites = Vec::new();
+    if let Some(bank_val) = raw_value.get("bank").filter(|v| has_legacy_bank_arrays(v)) {
+        let apis_preview: Vec<ApiSpec> = raw_value
+            .get("apis")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let (migrated_bank, mig_report) = migrate_legacy_bank_json(bank_val, &apis_preview)?;
+        if !mig_report.is_empty() {
+            diagnostics.push(ImportDiagnostic {
+                severity: ImportWarningSeverity::Warning,
+                code: "protocol.legacy_bank_migrated".to_owned(),
+                message_zh: format!(
+                    "已将旧版数据银行数组迁移为变量集：变量 {} 个、操作 {} 个、派生集合 [{}]、清洗符号 {} 个、重命名 {} 项",
+                    mig_report.migrated_variables,
+                    mig_report.migrated_operations,
+                    mig_report.derived_sets.join(", "),
+                    mig_report.derived_symbols.len(),
+                    mig_report.renamed_keys.len()
+                ),
+                message_en: format!(
+                    "Migrated legacy bank arrays into variable sets: {} variables, {} operations, sets [{}], {} derived symbols, {} renamed keys",
+                    mig_report.migrated_variables,
+                    mig_report.migrated_operations,
+                    mig_report.derived_sets.join(", "),
+                    mig_report.derived_symbols.len(),
+                    mig_report.renamed_keys.len()
+                ),
+                location: Some("bank".to_owned()),
+            });
+            legacy_rewrites = mig_report.rewrites;
+            let migrated_val = serde_json::to_value(&migrated_bank).map_err(|err| {
+                BilingualError::new(
+                    "protocol.invalid_project_payload",
+                    format!("序列化迁移后的数据银行失败：{err}"),
+                    format!("Failed to serialize migrated bank payload: {err}"),
+                )
+            })?;
+            if let Some(root_obj) = raw_value.as_object_mut() {
+                root_obj.insert("bank".to_owned(), migrated_val);
+            }
+        }
+    }
+
+    let mut project: SimMockProjectEnvelope = serde_json::from_value(raw_value).map_err(|err| {
         BilingualError::new(
             "protocol.invalid_project_payload",
             format!("无效的 SimMock 项目契约内容：{err}"),
@@ -176,13 +223,17 @@ pub fn import_native_json(raw: &str) -> Result<ImportReport, BilingualError> {
         )
     })?;
 
+    if !legacy_rewrites.is_empty() {
+        rewrite_legacy_template_refs_in_project(&mut project, &legacy_rewrites);
+    }
+
     validate_project_secrets(&project)?;
 
     let stats = compute_stats(&project, 0, 0);
     Ok(ImportReport {
         format: ImportFormat::Native,
         project,
-        diagnostics: Vec::new(),
+        diagnostics,
         skipped_scripts: Vec::new(),
         stats,
     })
