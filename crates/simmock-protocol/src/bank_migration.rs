@@ -266,7 +266,7 @@ pub fn migrate_legacy_bank_json(
                 .to_owned();
             let value = var_obj
                 .get("value")
-                .and_then(|v| if v.is_null() { None } else { Some(v) })
+                .filter(|v| !v.is_null())
                 .map(|v| match v {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),

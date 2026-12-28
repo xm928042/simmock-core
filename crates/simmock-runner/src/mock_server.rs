@@ -4125,13 +4125,15 @@ async fn execute_mock_steps(
     } else {
         Arc::new(NullSecretProvider)
     };
+    // Mock mode always keeps persistent bank writeback disabled.
+    let _ = state.allow_persistent_writeback;
     let mut cfg = crate::scenario::ScenarioRunConfig::new(
         snapshot.project.clone(),
         Arc::clone(&state.outbound_policy),
         secret_provider,
     )
     .with_local_mock_port(Some(state.port))
-    .with_allow_persistent_writeback(false && state.allow_persistent_writeback)
+    .with_allow_persistent_writeback(false)
     .with_set_var_default_target_global(true);
     if !snapshot.active_env_slug.is_empty() {
         cfg = cfg.with_env_slug(snapshot.active_env_slug.clone());

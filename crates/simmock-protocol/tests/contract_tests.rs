@@ -1760,7 +1760,8 @@ fn w05_bank_symbol_validation_project_code_and_builtin_global() {
     assert!(g.operations.is_empty());
 
     for ok in ["orders", "a1", "my_proj-01", "99bottles"] {
-        simmock_protocol::validate_project_code(ok).expect(&format!("valid code {ok}"));
+        simmock_protocol::validate_project_code(ok)
+            .unwrap_or_else(|err| panic!("valid code {ok} failed: {err:?}"));
     }
     for bad in [
         "a",
@@ -1782,7 +1783,8 @@ fn w05_bank_symbol_validation_project_code_and_builtin_global() {
         "metrics",
     ] {
         let err = simmock_protocol::validate_project_code(bad)
-            .expect_err(&format!("expected rejection for project code {bad}"));
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection for project code {bad}"));
         assert_eq!(err.code, simmock_protocol::ERR_INVALID_PROJECT_CODE);
     }
 

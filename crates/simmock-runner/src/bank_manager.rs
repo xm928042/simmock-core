@@ -719,7 +719,7 @@ impl BankConnectorManager {
                 .as_ref()
                 .and_then(|c| c.timeout_ms)
                 .filter(|&t| t > 0)
-                .unwrap_or_else(|| {
+                .unwrap_or({
                     if op.timeout_ms > 0 {
                         op.timeout_ms
                     } else if self.config.default_timeout_ms > 0 {

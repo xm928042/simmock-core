@@ -6047,6 +6047,6 @@ mod tests {
                 .and_then(|m| m.get("tok")),
             Some(&serde_json::json!("abc"))
         );
-        assert!(vu_vars.get("tok").is_none());
+        assert!(!vu_vars.contains_key("tok"));
     }
 }
