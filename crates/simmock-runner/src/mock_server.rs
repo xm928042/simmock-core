@@ -37,8 +37,10 @@ use simmock_matcher::{
     WsFrameMessage, WsHandshakeRequest, WsHandshakeRule, WsMessageRule, WsRulesConfig,
 };
 use simmock_protocol::{
-    ApiSpec, AssetKind, AssetManifestEntry, ExampleStub, GrpcCallType, ProtocolKind,
-    SimMockProjectEnvelope, SseEventSpec, WsFrameSpec, WsFrameType, WsRulesSpec,
+    bank_set_secret_ref, bank_var_symbol, env_secret_ref, ApiSpec, AssetKind, AssetManifestEntry,
+    BankOperationSpec, BankOperationType, ExampleStub, GrpcCallType, ProtocolKind,
+    ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope, SseEventSpec, WsFrameSpec,
+    WsFrameType, WsRulesSpec,
 };
 use simmock_template::{
     build_template_context, extract_client_ip_from_headers, mock_error_json, parse_request_body,
@@ -320,6 +322,7 @@ impl CompiledProtocolTable {
 pub(crate) struct CompiledProjectSnapshot {
     project: SimMockProjectEnvelope,
     pub(crate) normalized_base_path: String,
+    active_env_slug: String,
     active_env: serde_json::Map<String, Value>,
     bank_vars: BTreeMap<String, Value>,
     http_table: CompiledProtocolTable,
@@ -411,6 +414,14 @@ impl CompiledProjectSnapshot {
         };
 
         let normalized_base_path = normalize_base_path(&project.project.base_path);
+        let active_env_slug_resolved = project
+            .environments
+            .iter()
+            .find(|e| active_env_slug.is_some_and(|slug| e.slug == slug))
+            .or_else(|| project.environments.iter().find(|e| e.is_default))
+            .or_else(|| project.environments.first())
+            .map(|e| e.slug.clone())
+            .unwrap_or_default();
         let active_env = resolve_active_env(&project, active_env_slug);
         let bank_vars = resolve_bank_vars(&project);
 
@@ -428,6 +439,7 @@ impl CompiledProjectSnapshot {
         Ok(Self {
             project,
             normalized_base_path,
+            active_env_slug: active_env_slug_resolved,
             active_env,
             bank_vars,
             http_table,
@@ -446,10 +458,10 @@ pub(crate) struct MockServerState {
     pub(crate) port: u16,
     pub(crate) snapshot: RwLock<Arc<CompiledProjectSnapshot>>,
     pub(crate) outbound_policy: Arc<dyn OutboundPolicy>,
-    #[allow(dead_code)]
     pub(crate) secrets: Option<Arc<dyn SecretProvider>>,
-    #[allow(dead_code)]
     pub(crate) allow_persistent_writeback: bool,
+    pub(crate) resolve_mock_secrets: bool,
+    pub(crate) allow_write_steps: bool,
     pub(crate) asset_root: Option<PathBuf>,
     pub(crate) inline_assets: Arc<BTreeMap<String, Vec<u8>>>,
     pub(crate) traffic_tx: Option<mpsc::Sender<MockTrafficEvent>>,
@@ -552,6 +564,8 @@ impl MockServerHandle {
             outbound_policy: config.outbound_policy,
             secrets: config.secrets,
             allow_persistent_writeback: false,
+            resolve_mock_secrets: config.resolve_mock_secrets,
+            allow_write_steps: config.allow_write_steps,
             asset_root: config.asset_root,
             inline_assets,
             traffic_tx: config.traffic_tx,
@@ -2745,18 +2759,73 @@ async fn handle_http_request(
         match_protocol_table(&snapshot.http_table, &method, stripped_path.as_deref())
     {
         let api = &snapshot.project.apis[route_match.api_index];
+        let needs_per_request_runtime = state.resolve_mock_secrets
+            || !api.pre_steps.is_empty()
+            || !api.post_steps.is_empty()
+            || api.examples.iter().any(|ex| !ex.pre_steps.is_empty());
+
+        let (mut req_env, mut req_vars) = if needs_per_request_runtime {
+            resolve_per_request_env_and_vars(&state, &snapshot).await
+        } else {
+            (serde_json::Map::new(), BTreeMap::new())
+        };
+        let mut step_traces: Vec<String> = Vec::new();
+        let req_ns = if needs_per_request_runtime {
+            Some(BTreeMap::from([(
+                "request".to_owned(),
+                json!({
+                    "method": method,
+                    "path": effective_path,
+                    "headers": headers,
+                    "query": query,
+                    "path_params": route_match.path_params,
+                    "body": body_json,
+                }),
+            )]))
+        } else {
+            None
+        };
+        if needs_per_request_runtime && !api.pre_steps.is_empty() {
+            execute_mock_steps(
+                &state,
+                &snapshot,
+                &api.pre_steps,
+                &mut req_vars,
+                &req_env,
+                req_ns.as_ref().unwrap(),
+                &mut step_traces,
+            )
+            .await;
+        }
+
         let match_req = MatchRequest {
             method: method.clone(),
             path: effective_path.clone(),
             headers: headers.clone(),
             query: query.clone(),
             path_params: route_match.path_params.clone(),
-            vars: snapshot.bank_vars.clone(),
+            vars: if needs_per_request_runtime {
+                req_vars.clone()
+            } else {
+                snapshot.bank_vars.clone()
+            },
             ..MatchRequest::default()
         }
         .with_parsed_body(&parsed_body);
 
         if let Some(stub) = select_stub_example(api, &match_req) {
+            if needs_per_request_runtime && !stub.pre_steps.is_empty() {
+                execute_mock_steps(
+                    &state,
+                    &snapshot,
+                    &stub.pre_steps,
+                    &mut req_vars,
+                    &req_env,
+                    req_ns.as_ref().unwrap(),
+                    &mut step_traces,
+                )
+                .await;
+            }
             let delay_ms = compute_delay_ms(stub);
             if delay_ms > 0 {
                 let mut shutdown_rx = state.shutdown_rx.clone();
@@ -2767,6 +2836,11 @@ async fn handle_http_request(
                 200
             } else {
                 stub.status_code
+            };
+            let post_env = if needs_per_request_runtime && !api.post_steps.is_empty() {
+                Some(req_env.clone())
+            } else {
+                None
             };
             let ctx = build_template_context(&TemplateRequestContext {
                 method: method.clone(),
@@ -2779,8 +2853,16 @@ async fn handle_http_request(
                 raw_body: Some(request_preview.clone()),
                 form: parsed_body.form.clone(),
                 client_ip,
-                env: snapshot.active_env.clone(),
-                vars: snapshot.bank_vars.clone(),
+                env: if needs_per_request_runtime {
+                    std::mem::take(&mut req_env)
+                } else {
+                    snapshot.active_env.clone()
+                },
+                vars: if needs_per_request_runtime {
+                    req_vars.clone()
+                } else {
+                    snapshot.bank_vars.clone()
+                },
             });
             let faker_locale = non_empty_owned(&snapshot.project.project.faker_locale);
             let mut resp_headers = render_response_headers_async(
@@ -2920,6 +3002,32 @@ async fn handle_http_request(
                     "text/plain; charset=utf-8"
                 };
                 resp_headers.insert("content-type".to_owned(), default_ct.to_owned());
+            }
+
+            if needs_per_request_runtime && !api.post_steps.is_empty() {
+                let mut post_extra = req_ns.unwrap_or_default();
+                post_extra.insert(
+                    "response".to_owned(),
+                    json!({
+                        "status_code": status_code,
+                        "headers": resp_headers,
+                        "body": rendered,
+                    }),
+                );
+                let empty_env = serde_json::Map::new();
+                execute_mock_steps(
+                    &state,
+                    &snapshot,
+                    &api.post_steps,
+                    &mut req_vars,
+                    post_env.as_ref().unwrap_or(&empty_env),
+                    &post_extra,
+                    &mut step_traces,
+                )
+                .await;
+            }
+            if !step_traces.is_empty() {
+                resp_headers.insert("x-simmock-step-trace".to_owned(), step_traces.join(","));
             }
 
             emit_traffic(
@@ -3877,6 +3985,171 @@ fn resolve_active_env(
     env_map
 }
 
+struct NullSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for NullSecretProvider {
+    async fn get_secret(&self, _secret_ref: &str) -> Result<Option<String>, BilingualError> {
+        Ok(None)
+    }
+}
+
+async fn resolve_per_request_env_and_vars(
+    state: &MockServerState,
+    snapshot: &CompiledProjectSnapshot,
+) -> (serde_json::Map<String, Value>, BTreeMap<String, Value>) {
+    let mut env_map = snapshot.active_env.clone();
+    let mut vars = snapshot.bank_vars.clone();
+
+    if !state.resolve_mock_secrets {
+        return (env_map, vars);
+    }
+    let Some(provider) = state.secrets.as_ref() else {
+        return (env_map, vars);
+    };
+    let pc = Some(snapshot.project.project.code.as_str());
+
+    if let Some(env) = snapshot
+        .project
+        .environments
+        .iter()
+        .find(|e| e.slug == snapshot.active_env_slug)
+    {
+        for var in &env.variables {
+            if var.is_secret {
+                let sref = env_secret_ref("project", pc, &env.slug, &var.key);
+                if let Ok(Some(secret)) = provider.get_secret(&sref).await {
+                    env_map.insert(var.key.clone(), Value::String(secret));
+                }
+            }
+        }
+    }
+
+    for set in &snapshot.project.bank.sets {
+        for var in &set.variables {
+            if var.is_secret {
+                let sym = bank_var_symbol(var);
+                let sref = bank_set_secret_ref("project", pc, &set.slug, &var.key);
+                if let Ok(Some(secret)) = provider.get_secret(&sref).await {
+                    let entry = vars
+                        .entry(set.slug.clone())
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Value::Object(map) = entry {
+                        map.insert(sym.to_owned(), Value::String(secret.clone()));
+                    }
+                    if set.slug == "global"
+                        && !snapshot.project.bank.sets.iter().any(|s| s.slug == sym)
+                    {
+                        vars.insert(sym.to_owned(), Value::String(secret));
+                    }
+                }
+            }
+        }
+    }
+
+    (env_map, vars)
+}
+
+fn find_mock_bank_op<'a>(
+    snapshot: &'a CompiledProjectSnapshot,
+    step: &ScenarioStepSpec,
+) -> Option<&'a BankOperationSpec> {
+    let op_key = step.operation_key.as_deref()?.trim();
+    if let Some(slug) = step
+        .operation_set_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return snapshot
+            .project
+            .bank
+            .sets
+            .iter()
+            .find(|s| s.slug == slug)
+            .and_then(|s| s.operations.iter().find(|o| o.key == op_key));
+    }
+    snapshot
+        .project
+        .bank
+        .sets
+        .iter()
+        .flat_map(|s| s.operations.iter())
+        .find(|o| o.key == op_key)
+}
+
+async fn execute_mock_steps(
+    state: &MockServerState,
+    snapshot: &CompiledProjectSnapshot,
+    steps: &[ScenarioStepSpec],
+    vars: &mut BTreeMap<String, Value>,
+    env_map: &serde_json::Map<String, Value>,
+    base_extra: &BTreeMap<String, Value>,
+    trace_out: &mut Vec<String>,
+) {
+    let mut runnable = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step.kind {
+            ScenarioStepKind::BankOp => {
+                if let Some(op) = find_mock_bank_op(snapshot, step) {
+                    if op.is_write
+                        && matches!(
+                            op.op_type,
+                            BankOperationType::DbQuery | BankOperationType::RedisCmd
+                        )
+                        && !state.allow_write_steps
+                    {
+                        trace_out.push(format!("skipped_write_guard:{}", step.id));
+                        continue;
+                    }
+                }
+                runnable.push(step.clone());
+            }
+            ScenarioStepKind::Delay => {
+                let mut clamped = step.clone();
+                clamped.delay_ms = Some(step.delay_ms.unwrap_or(0).min(500));
+                runnable.push(clamped);
+            }
+            _ => runnable.push(step.clone()),
+        }
+    }
+    if runnable.is_empty() {
+        return;
+    }
+
+    let secret_provider: Arc<dyn SecretProvider> = if state.resolve_mock_secrets {
+        state
+            .secrets
+            .clone()
+            .unwrap_or_else(|| Arc::new(NullSecretProvider))
+    } else {
+        Arc::new(NullSecretProvider)
+    };
+    let mut cfg = crate::scenario::ScenarioRunConfig::new(
+        snapshot.project.clone(),
+        Arc::clone(&state.outbound_policy),
+        secret_provider,
+    )
+    .with_local_mock_port(Some(state.port))
+    .with_allow_persistent_writeback(false && state.allow_persistent_writeback)
+    .with_set_var_default_target_global(true);
+    if !snapshot.active_env_slug.is_empty() {
+        cfg = cfg.with_env_slug(snapshot.active_env_slug.clone());
+    }
+    if let Some(root) = &state.asset_root {
+        cfg = cfg.with_sqlite_root(root.clone());
+    }
+    let Ok(executor) = crate::scenario::ScenarioExecutor::build(cfg).await else {
+        return;
+    };
+    let mut extra = base_extra.clone();
+    extra.insert("env".to_owned(), Value::Object(env_map.clone()));
+    let _ = executor
+        .run_phase(crate::worker::ScenarioPhase::Main, &runnable, vars, &extra, false)
+        .await;
+    executor.close().await;
+}
+
 fn resolve_bank_vars(project: &SimMockProjectEnvelope) -> BTreeMap<String, Value> {
     let mut vars = BTreeMap::new();
 
@@ -3886,14 +4159,7 @@ fn resolve_bank_vars(project: &SimMockProjectEnvelope) -> BTreeMap<String, Value
             if bank_var.is_secret {
                 continue;
             }
-            let sym = {
-                let name = bank_var.name.trim();
-                if name.is_empty() {
-                    bank_var.key.trim()
-                } else {
-                    name
-                }
-            };
+            let sym = bank_var_symbol(bank_var);
             if sym.is_empty() {
                 continue;
             }
@@ -6620,5 +6886,284 @@ service Greeter {
 
         front.shutdown().await;
         server_task.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn w10_mock_pre_post_steps_isolation_write_guard_and_secret_toggle() {
+        use simmock_protocol::{
+            BankOperationSpec, BankOperationType, BankSpec, BankVariableSetSpec, DataSourceSpec,
+            DataSourceType, EnvVariableSpec, EnvironmentScope, EnvironmentSpec,
+        };
+
+        struct FixedSecrets;
+
+        #[async_trait::async_trait]
+        impl SecretProvider for FixedSecrets {
+            async fn get_secret(&self, secret_ref: &str) -> Result<Option<String>, BilingualError> {
+                if secret_ref == "project/w10-mock/env/dev/API_SECRET" {
+                    Ok(Some("mock-resolved-secret-777".to_owned()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "simmock-w10-mock-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let db_path = tmp_dir.join("guard.sqlite");
+
+        // Initialize SQLite table for write guard check.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}?mode=rwc", db_path.display()))
+            .await
+            .expect("sqlite open");
+        sqlx::query("CREATE TABLE hits (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT)")
+            .execute(&pool)
+            .await
+            .expect("create table");
+        pool.close().await;
+
+        let mk_project = || SimMockProjectEnvelope {
+            format: simmock_protocol::PROJECT_FORMAT.to_owned(),
+            exported_at: "2026-12-28T00:00:00Z".to_owned(),
+            project: ProjectMeta {
+                code: "w10-mock".to_owned(),
+                name: "W10 Mock".to_owned(),
+                description: String::new(),
+                faker_locale: "en_US".to_owned(),
+                base_path: String::new(),
+                default_port: 0,
+                global_headers: BTreeMap::new(),
+                upstream_proxy: None,
+            },
+            directories: Vec::new(),
+            environments: vec![EnvironmentSpec {
+                slug: "dev".to_owned(),
+                name: "Dev".to_owned(),
+                scope: EnvironmentScope::Local,
+                is_default: true,
+                variables: vec![EnvVariableSpec {
+                    key: "API_SECRET".to_owned(),
+                    default_value: None,
+                    is_secret: true,
+                    description: String::new(),
+                }],
+            }],
+            apis: vec![ApiSpec {
+                protocol: ProtocolKind::Http,
+                directory_path: "/".to_owned(),
+                method: "GET".to_owned(),
+                path: "/echo".to_owned(),
+                match_type: MatchType::Exact,
+                priority: 0,
+                name: "Echo".to_owned(),
+                description: String::new(),
+                sort_order: 0,
+                pre_steps: vec![
+                    ScenarioStepSpec {
+                        id: "pre-write".to_owned(),
+                        kind: ScenarioStepKind::BankOp,
+                        api_key: None,
+                        operation_key: Some("insert_hit".to_owned()),
+                        operation_set_slug: None,
+                        override_body: None,
+                        var_name: None,
+                        value: None,
+                        target_set_slug: None,
+                        delay_ms: None,
+                        extract: Vec::new(),
+                        assertions: Vec::new(),
+                    },
+                    ScenarioStepSpec {
+                        id: "pre-var".to_owned(),
+                        kind: ScenarioStepKind::SetVar,
+                        api_key: None,
+                        operation_key: None,
+                        operation_set_slug: None,
+                        override_body: None,
+                        var_name: Some("req_tag".to_owned()),
+                        value: Some(json!("${request.query.tag}")),
+                        target_set_slug: None,
+                        delay_ms: None,
+                        extract: Vec::new(),
+                        assertions: Vec::new(),
+                    },
+                ],
+                post_steps: vec![ScenarioStepSpec {
+                    id: "post-var".to_owned(),
+                    kind: ScenarioStepKind::SetVar,
+                    api_key: None,
+                    operation_key: None,
+                    operation_set_slug: None,
+                    override_body: None,
+                    var_name: Some("req_tag".to_owned()),
+                    value: Some(json!("mutated_post")),
+                    target_set_slug: None,
+                    delay_ms: None,
+                    extract: Vec::new(),
+                    assertions: Vec::new(),
+                }],
+                grpc: None,
+                assertions: Vec::new(),
+                examples: vec![ExampleStub {
+                    name: "ok".to_owned(),
+                    match_headers: BTreeMap::new(),
+                    match_query: BTreeMap::new(),
+                    match_body: BTreeMap::new(),
+                    match_mode: MatchMode::All,
+                    match_path_params: BTreeMap::new(),
+                    pre_steps: Vec::new(),
+                    status_code: 200,
+                    response_headers: BTreeMap::new(),
+                    response_body: r#"{"tag":"${vars.global.req_tag}","secret":"${env.API_SECRET | default('')}"}"#.to_owned(),
+                    response_format: "json".to_owned(),
+                    response_delay: 0,
+                    delay_strategy: "fixed".to_owned(),
+                    delay_min: 0,
+                    delay_max: 0,
+                    asset_delivery: "inline".to_owned(),
+                    is_recorded: false,
+                    sort_order: 0,
+                    is_default: true,
+                    sse_events: None,
+                    ws_rules: None,
+                }],
+            }],
+            bank: BankSpec {
+                datasources: vec![DataSourceSpec {
+                    key: "ds_local".to_owned(),
+                    name: "Local".to_owned(),
+                    scope: EnvironmentScope::Local,
+                    managed_by_server: false,
+                    db_type: DataSourceType::Sqlite,
+                    host: String::new(),
+                    port: None,
+                    database_name: "guard.sqlite".to_owned(),
+                    username: String::new(),
+                    secret_ref: None,
+                    is_enabled: true,
+                }],
+                sets: vec![BankVariableSetSpec {
+                    slug: "global".to_owned(),
+                    name: "Global".to_owned(),
+                    description: String::new(),
+                    is_builtin: true,
+                    variables: Vec::new(),
+                    operations: vec![BankOperationSpec {
+                        key: "insert_hit".to_owned(),
+                        name: "Insert Hit".to_owned(),
+                        op_type: BankOperationType::DbQuery,
+                        datasource_key: "ds_local".to_owned(),
+                        sql_text: Some("INSERT INTO hits (note) VALUES ('x')".to_owned()),
+                        redis_command: None,
+                        redis_args: None,
+                        http_config: None,
+                        timeout_ms: 2_000,
+                        max_rows: None,
+                        is_write: true,
+                        capture_rules: Vec::new(),
+                    }],
+                }],
+            },
+            scenarios: Vec::new(),
+            load_plans: Vec::new(),
+            assets_manifest: Vec::new(),
+        };
+
+        let client = RunnerHttpClient::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            OutboundCaller::RunnerStep,
+        );
+
+        // 1. Default mode: resolve_mock_secrets=false, allow_write_steps=false.
+        let safe_server = MockServerHandle::start(
+            MockServerConfig::new(mk_project(), Arc::new(DesktopLocalPolicy::new()))
+                .with_asset_root(tmp_dir.clone())
+                .with_secrets(Arc::new(FixedSecrets)),
+        )
+        .await
+        .expect("start safe mock");
+
+        let r1 = client
+            .execute(RunnerHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{}/echo?tag=alpha", safe_server.port()),
+            ))
+            .await
+            .expect("req 1");
+        let r2 = client
+            .execute(RunnerHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{}/echo?tag=beta", safe_server.port()),
+            ))
+            .await
+            .expect("req 2");
+        assert_eq!(r1.json().unwrap()["tag"], json!("alpha"));
+        assert_eq!(r1.json().unwrap()["secret"], json!(""));
+        assert_eq!(r2.json().unwrap()["tag"], json!("beta"));
+        assert_eq!(r2.json().unwrap()["secret"], json!(""));
+        assert!(
+            r1.headers
+                .get("x-simmock-step-trace")
+                .is_some_and(|v| v.contains("skipped_write_guard:pre-write")),
+            "expected skipped_write_guard trace, got {:?}",
+            r1.headers
+        );
+        safe_server.shutdown().await;
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .expect("reopen sqlite");
+        let count_after_safe: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hits")
+            .fetch_one(&pool)
+            .await
+            .expect("count hits");
+        assert_eq!(count_after_safe, 0, "write guard must block INSERT by default");
+        pool.close().await;
+
+        // 2. Opt-in mode: resolve_mock_secrets=true, allow_write_steps=true.
+        let opt_in_server = MockServerHandle::start(
+            MockServerConfig::new(mk_project(), Arc::new(DesktopLocalPolicy::new()))
+                .with_asset_root(tmp_dir.clone())
+                .with_secrets(Arc::new(FixedSecrets))
+                .with_resolve_mock_secrets(true)
+                .with_allow_write_steps(true),
+        )
+        .await
+        .expect("start opt-in mock");
+        let r3 = client
+            .execute(RunnerHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{}/echo?tag=gamma", opt_in_server.port()),
+            ))
+            .await
+            .expect("req 3");
+        assert_eq!(r3.json().unwrap()["tag"], json!("gamma"));
+        assert_eq!(r3.json().unwrap()["secret"], json!("mock-resolved-secret-777"));
+        assert!(!r3.headers.contains_key("x-simmock-step-trace"));
+        opt_in_server.shutdown().await;
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .expect("reopen sqlite");
+        let count_after_opt_in: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hits")
+            .fetch_one(&pool)
+            .await
+            .expect("count hits");
+        assert_eq!(count_after_opt_in, 1, "allow_write_steps=true executes INSERT");
+        pool.close().await;
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

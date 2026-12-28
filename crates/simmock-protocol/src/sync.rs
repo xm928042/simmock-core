@@ -587,6 +587,121 @@ pub fn compute_project_sync_plan(
     ))
 }
 
+/// Single entity upsert entry inside [`PersonalIncrementalPushRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonalChange {
+    /// Stable personal-space entity key (e.g. `"request:<id>"`, `"env:<slug>"`, `"bank_set:<slug>"`).
+    pub entity_key: String,
+    /// Full JSON payload for the entity.
+    pub payload: serde_json::Value,
+}
+
+/// Incremental push payload for personal-space synchronization.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonalIncrementalPushRequest {
+    /// Optional server revision on which this incremental push is based.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<i64>,
+    /// Last-synced canonical entity hashes keyed by `entity_key`.
+    #[serde(default)]
+    pub base_hashes: BTreeMap<String, String>,
+    /// Entities created or updated locally.
+    #[serde(default)]
+    pub upserts: Vec<PersonalChange>,
+    /// Entity keys deleted locally.
+    #[serde(default)]
+    pub deletes: Vec<String>,
+    /// Optional explicit conflict resolution strategy (e.g. `"prefer_local"`, `"prefer_remote"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_strategy: Option<String>,
+    /// Optional explicit full-replace request flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_full_replace: Option<bool>,
+    /// Optional confirmation required when replacing remote personal state wholesale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_replace: Option<bool>,
+}
+
+/// Input hash maps for three-way personal-space merge planning (including remote tombstones).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonalMergeInput {
+    /// Last-synced base entity hashes.
+    #[serde(default)]
+    pub base: BTreeMap<String, String>,
+    /// Current local entity hashes.
+    #[serde(default)]
+    pub local: BTreeMap<String, String>,
+    /// Current remote entity hashes.
+    #[serde(default)]
+    pub remote: BTreeMap<String, String>,
+    /// Entity keys carrying an explicit deletion tombstone on the remote side.
+    #[serde(default)]
+    pub remote_deleted: BTreeSet<String>,
+}
+
+/// Action recommended for a single entity key during personal three-way merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalMergeAction {
+    /// No change needed (unchanged or converged).
+    Skip,
+    /// Apply the remote state (including remote delete tombstones when local is unchanged).
+    TakeRemote,
+    /// Keep/push the local state.
+    TakeLocal,
+    /// Both sides diverged or local edited a remotely deleted entity; require user resolution.
+    NeedsResolution,
+}
+
+/// Computes deterministic per-entity three-way merge actions for personal-space sync,
+/// honoring remote deletion tombstones without silently discarding local edits.
+#[must_use]
+pub fn plan_personal_three_way_actions(
+    input: &PersonalMergeInput,
+) -> BTreeMap<String, PersonalMergeAction> {
+    let mut all_keys: BTreeSet<&str> = BTreeSet::new();
+    for k in input.base.keys() {
+        all_keys.insert(k.as_str());
+    }
+    for k in input.local.keys() {
+        all_keys.insert(k.as_str());
+    }
+    for k in input.remote.keys() {
+        all_keys.insert(k.as_str());
+    }
+    for k in &input.remote_deleted {
+        all_keys.insert(k.as_str());
+    }
+
+    let mut actions = BTreeMap::new();
+    for key in all_keys {
+        let base_h = input.base.get(key).map(String::as_str);
+        let local_h = input.local.get(key).map(String::as_str);
+        let remote_h = input.remote.get(key).map(String::as_str);
+        let is_remote_deleted = input.remote_deleted.contains(key);
+
+        let action = if is_remote_deleted {
+            match (base_h, local_h) {
+                (_, None) => PersonalMergeAction::Skip,
+                (Some(b), Some(l)) if b == l => PersonalMergeAction::TakeRemote,
+                _ => PersonalMergeAction::NeedsResolution,
+            }
+        } else if local_h == remote_h {
+            PersonalMergeAction::Skip
+        } else if local_h == base_h && remote_h != base_h {
+            PersonalMergeAction::TakeRemote
+        } else if remote_h == base_h && local_h != base_h {
+            PersonalMergeAction::TakeLocal
+        } else {
+            PersonalMergeAction::NeedsResolution
+        };
+
+        actions.insert(key.to_owned(), action);
+    }
+
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1204,5 +1319,76 @@ mod tests {
             "project sync plan must ignore request:* keys from base_hashes: {:?}",
             project_plan.items
         );
+    }
+
+    #[test]
+    fn plan_personal_three_way_actions_matrix() {
+        let input = PersonalMergeInput {
+            base: BTreeMap::from([
+                ("request:unchanged".to_owned(), "h1".to_owned()),
+                ("request:remote_mod".to_owned(), "h1".to_owned()),
+                ("request:local_mod".to_owned(), "h1".to_owned()),
+                ("request:converged".to_owned(), "h1".to_owned()),
+                ("request:conflict".to_owned(), "h1".to_owned()),
+                ("request:del_clean".to_owned(), "h1".to_owned()),
+                ("request:del_local_mod".to_owned(), "h1".to_owned()),
+                ("request:del_both_gone".to_owned(), "h1".to_owned()),
+            ]),
+            local: BTreeMap::from([
+                ("request:unchanged".to_owned(), "h1".to_owned()),
+                ("request:remote_mod".to_owned(), "h1".to_owned()),
+                ("request:local_mod".to_owned(), "h2".to_owned()),
+                ("request:converged".to_owned(), "h2".to_owned()),
+                ("request:conflict".to_owned(), "h2".to_owned()),
+                ("request:del_clean".to_owned(), "h1".to_owned()),
+                ("request:del_local_mod".to_owned(), "h2".to_owned()),
+                ("request:local_add".to_owned(), "ha".to_owned()),
+                ("request:del_local_add".to_owned(), "ha".to_owned()),
+            ]),
+            remote: BTreeMap::from([
+                ("request:unchanged".to_owned(), "h1".to_owned()),
+                ("request:remote_mod".to_owned(), "h3".to_owned()),
+                ("request:local_mod".to_owned(), "h1".to_owned()),
+                ("request:converged".to_owned(), "h2".to_owned()),
+                ("request:conflict".to_owned(), "h3".to_owned()),
+                ("request:remote_add".to_owned(), "hr".to_owned()),
+            ]),
+            remote_deleted: BTreeSet::from([
+                "request:del_clean".to_owned(),
+                "request:del_local_mod".to_owned(),
+                "request:del_both_gone".to_owned(),
+                "request:del_local_add".to_owned(),
+            ]),
+        };
+
+        let actions = plan_personal_three_way_actions(&input);
+        assert_eq!(actions["request:unchanged"], PersonalMergeAction::Skip);
+        assert_eq!(actions["request:remote_mod"], PersonalMergeAction::TakeRemote);
+        assert_eq!(actions["request:local_mod"], PersonalMergeAction::TakeLocal);
+        assert_eq!(actions["request:converged"], PersonalMergeAction::Skip);
+        assert_eq!(actions["request:conflict"], PersonalMergeAction::NeedsResolution);
+        assert_eq!(actions["request:del_clean"], PersonalMergeAction::TakeRemote);
+        assert_eq!(actions["request:del_local_mod"], PersonalMergeAction::NeedsResolution);
+        assert_eq!(actions["request:del_both_gone"], PersonalMergeAction::Skip);
+        assert_eq!(actions["request:local_add"], PersonalMergeAction::TakeLocal);
+        assert_eq!(actions["request:remote_add"], PersonalMergeAction::TakeRemote);
+        assert_eq!(actions["request:del_local_add"], PersonalMergeAction::NeedsResolution);
+
+        // Roundtrip PersonalIncrementalPushRequest JSON
+        let req = PersonalIncrementalPushRequest {
+            base_revision: Some(7),
+            base_hashes: BTreeMap::from([("request:r1".to_owned(), "abc".to_owned())]),
+            upserts: vec![PersonalChange {
+                entity_key: "request:r1".to_owned(),
+                payload: serde_json::json!({ "id": "r1" }),
+            }],
+            deletes: vec!["request:r2".to_owned()],
+            conflict_strategy: Some("prefer_local".to_owned()),
+            force_full_replace: Some(false),
+            confirm_replace: None,
+        };
+        let decoded: PersonalIncrementalPushRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(decoded, req);
     }
 }

@@ -37,8 +37,9 @@ pub use sync::{
     api_canonical_sha256, bank_canonical_sha256, bank_datasource_canonical_sha256,
     bank_set_canonical_sha256, classify_three_way, compute_personal_sync_plan,
     compute_project_sync_plan, environment_canonical_sha256, load_plan_canonical_sha256,
-    saved_request_canonical_sha256, scenario_canonical_sha256, SyncAction, SyncConflictStatus,
-    SyncEntityKind, SyncItemDiff, SyncPlan,
+    plan_personal_three_way_actions, saved_request_canonical_sha256, scenario_canonical_sha256,
+    PersonalChange, PersonalIncrementalPushRequest, PersonalMergeAction, PersonalMergeInput,
+    SyncAction, SyncConflictStatus, SyncEntityKind, SyncItemDiff, SyncPlan,
 };
 
 pub use model::{

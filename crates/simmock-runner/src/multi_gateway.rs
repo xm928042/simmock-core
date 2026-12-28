@@ -46,7 +46,7 @@ use crate::secrets::SecretProvider;
 static X_SIMMOCK_PROJECT_HEADER: HeaderName = HeaderName::from_static("x-simmock-project");
 
 /// Uncompiled runtime snapshot mounted for a project in [`MultiProjectMockGateway`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProjectRuntimeSnapshot {
     /// Project contract envelope (APIs, stubs, environments, bank sets, global headers).
     pub project: SimMockProjectEnvelope,
@@ -58,6 +58,27 @@ pub struct ProjectRuntimeSnapshot {
     pub inline_assets: BTreeMap<String, Vec<u8>>,
     /// Optional active environment slug overriding the default environment.
     pub active_env_slug: Option<String>,
+    /// Optional per-project secret provider override (falls back to gateway's shared provider).
+    pub secrets: Option<Arc<dyn SecretProvider>>,
+    /// Enables resolving secret variables during Mock requests (default `false`).
+    pub resolve_mock_secrets: bool,
+    /// Enables executing `is_write = true` DB/Redis steps during Mock requests (default `false`).
+    pub allow_write_steps: bool,
+}
+
+impl fmt::Debug for ProjectRuntimeSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectRuntimeSnapshot")
+            .field("project_code", &self.project.project.code)
+            .field("proto_sources_count", &self.proto_sources.len())
+            .field("asset_root", &self.asset_root)
+            .field("inline_assets_count", &self.inline_assets.len())
+            .field("active_env_slug", &self.active_env_slug)
+            .field("has_secrets", &self.secrets.is_some())
+            .field("resolve_mock_secrets", &self.resolve_mock_secrets)
+            .field("allow_write_steps", &self.allow_write_steps)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProjectRuntimeSnapshot {
@@ -70,7 +91,31 @@ impl ProjectRuntimeSnapshot {
             asset_root: None,
             inline_assets: BTreeMap::new(),
             active_env_slug: None,
+            secrets: None,
+            resolve_mock_secrets: false,
+            allow_write_steps: false,
         }
+    }
+
+    /// Supplies a per-project [`SecretProvider`] override.
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Arc<dyn SecretProvider>) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    /// Enables or disables resolving secret variables during Mock requests (default `false`).
+    #[must_use]
+    pub const fn with_resolve_mock_secrets(mut self, enabled: bool) -> Self {
+        self.resolve_mock_secrets = enabled;
+        self
+    }
+
+    /// Enables or disables executing `is_write = true` DB/Redis steps during Mock requests (default `false`).
+    #[must_use]
+    pub const fn with_allow_write_steps(mut self, enabled: bool) -> Self {
+        self.allow_write_steps = enabled;
+        self
     }
 
     /// Supplies in-memory `.proto` sources compiled for dynamic gRPC mock serving.
@@ -290,8 +335,10 @@ impl MultiProjectGatewayHandle {
         }
 
         let inline_assets = Arc::new(snapshot.inline_assets);
+        let mut project = snapshot.project;
+        project.project.base_path = base_path.clone();
         let mut compiled = compile_snapshot_blocking(
-            snapshot.project,
+            project,
             snapshot.proto_sources,
             snapshot.asset_root.clone(),
             Arc::clone(&inline_assets),
@@ -305,8 +352,14 @@ impl MultiProjectGatewayHandle {
                 port: self.state.port,
                 snapshot: RwLock::new(Arc::new(compiled)),
                 outbound_policy: Arc::clone(&self.state.outbound_policy),
-                secrets: Some(Arc::clone(&self.state.secrets)),
+                secrets: Some(
+                    snapshot
+                        .secrets
+                        .unwrap_or_else(|| Arc::clone(&self.state.secrets)),
+                ),
                 allow_persistent_writeback: false,
+                resolve_mock_secrets: snapshot.resolve_mock_secrets,
+                allow_write_steps: snapshot.allow_write_steps,
                 asset_root: snapshot.asset_root,
                 inline_assets,
                 traffic_tx: None,
@@ -415,7 +468,13 @@ fn parse_mock_path(raw_path: &str) -> Result<(String, String), (u16, BilingualEr
             } else {
                 let mut segs = Vec::new();
                 for raw_seg in trimmed_tail.split('/') {
-                    segs.push(decode_path_segment(raw_seg).map_err(|e| (400, e))?);
+                    let decoded = decode_path_segment(raw_seg).map_err(|e| (400, e))?;
+                    // Re-encode `?`, `#`, and `%` so downstream URL parsers never truncate sub_path.
+                    let reencoded = decoded
+                        .replace('%', "%25")
+                        .replace('?', "%3F")
+                        .replace('#', "%23");
+                    segs.push(reencoded);
                 }
                 let mut out = format!("/{}", segs.join("/"));
                 if has_trailing_slash && out != "/" {
@@ -599,4 +658,17 @@ async fn handle_gateway_request(
         drain_tx,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_mock_path_reencodes_query_and_fragment_delimiters() {
+        let (code, sub) =
+            parse_mock_path("/mock/orders/items/a%3Fb%23c").expect("valid encoded path");
+        assert_eq!(code, "orders");
+        assert_eq!(sub, "/items/a%3Fb%23c");
+    }
 }
