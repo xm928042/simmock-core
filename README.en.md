@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-**SimMock Core** is the upstream shared Rust kernel and canonical specification for the SimMock multi-protocol API mocking, scenario orchestration, and load testing platform. It serves as the single source of truth shared across `simmock-cli`, `simmock-desktop`, and `simmock-server`.
+**SimMock Core** is the upstream shared Rust kernel and canonical specification for the SimMock multi-protocol API mocking, scenario orchestration, and load testing platform. It serves as the single source of truth shared across `simmock-cli`, `mengdeck` (MengDeck, `xm928042/mengdeck`), and `simmock-server`.
 
 ---
 

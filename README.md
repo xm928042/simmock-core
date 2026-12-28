@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-**SimMock Core** 是 SimMock 全协议 API Mock、自动化场景编排与高性能压测平台的上游共享内核与算法真源，采用纯 Rust Workspace 构建，面向 `simmock-cli`、`simmock-desktop` 与 `simmock-server` 提供统一、无分叉的执行语义。
+**SimMock Core** 是 SimMock 全协议 API Mock、自动化场景编排与高性能压测平台的上游共享内核与算法真源，采用纯 Rust Workspace 构建，面向 `simmock-cli`、`mengdeck`（MengDeck，`xm928042/mengdeck`）与 `simmock-server` 提供统一、无分叉的执行语义。
 
 ---
 
