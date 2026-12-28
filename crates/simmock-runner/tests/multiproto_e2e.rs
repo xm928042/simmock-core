@@ -2221,3 +2221,668 @@ async fn multi_project_gateway_hot_swaps_and_routes_http_and_grpc_metadata() {
 
     gateway.shutdown().await;
 }
+
+struct NoopSecretProvider;
+
+#[async_trait::async_trait]
+impl simmock_runner::SecretProvider for NoopSecretProvider {
+    async fn get_secret(
+        &self,
+        _key: &str,
+    ) -> Result<Option<String>, simmock_template::BilingualError> {
+        Ok(None)
+    }
+}
+
+async fn start_hot_reload_gateway(
+) -> (simmock_runner::MultiProjectGatewayHandle, Arc<dyn OutboundPolicy>) {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use simmock_runner::MultiProjectMockGateway;
+
+    let policy: Arc<dyn OutboundPolicy> = Arc::new(DesktopLocalPolicy::new());
+    let secrets: Arc<dyn simmock_runner::SecretProvider> = Arc::new(NoopSecretProvider);
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let gateway = MultiProjectMockGateway::start(bind_addr, Arc::clone(&policy), secrets)
+        .await
+        .expect("start multi-project gateway for streaming hot-reload");
+    (gateway, policy)
+}
+
+fn take_complete_grpc_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut offset = 0usize;
+    while buf.len() - offset >= 5 {
+        let compressed = buf[offset];
+        assert_eq!(compressed, 0, "unexpected compressed gRPC frame flag={compressed}");
+        let len = u32::from_be_bytes([
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+            buf[offset + 4],
+        ]) as usize;
+        if buf.len() - offset - 5 < len {
+            break;
+        }
+        offset += 5;
+        frames.push(buf[offset..offset + len].to_vec());
+        offset += len;
+    }
+    if offset > 0 {
+        buf.drain(..offset);
+    }
+    frames
+}
+
+async fn read_until_first_grpc_frame(
+    body: &mut hyper::body::Incoming,
+    buf: &mut Vec<u8>,
+    frames: &mut Vec<Vec<u8>>,
+    trailers_out: &mut Option<http::HeaderMap>,
+) {
+    use http_body_util::BodyExt as _;
+
+    while frames.is_empty() {
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("first gRPC frame arrives before timeout")
+            .expect("active gRPC stream yields frame before EOF")
+            .expect("first gRPC frame has no transport error");
+        match frame.into_data() {
+            Ok(data) => {
+                buf.extend_from_slice(&data);
+                frames.extend(take_complete_grpc_frames(buf));
+            }
+            Err(frame) => {
+                if let Ok(trailers) = frame.into_trailers() {
+                    *trailers_out = Some(trailers);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn drain_grpc_stream(
+    body: &mut hyper::body::Incoming,
+    buf: &mut Vec<u8>,
+    frames: &mut Vec<Vec<u8>>,
+    trailers_out: &mut Option<http::HeaderMap>,
+) {
+    use http_body_util::BodyExt as _;
+
+    while let Some(frame_res) = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .expect("gRPC frame arrives before timeout")
+    {
+        let frame = frame_res.expect("gRPC frame has no transport error");
+        match frame.into_data() {
+            Ok(data) => {
+                buf.extend_from_slice(&data);
+                frames.extend(take_complete_grpc_frames(buf));
+            }
+            Err(frame) => {
+                if let Ok(trailers) = frame.into_trailers() {
+                    *trailers_out = Some(trailers);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sse_hot_reload_completes_active_stream_and_routes_new_requests_to_updated_snapshot() {
+    use simmock_runner::ProjectRuntimeSnapshot;
+
+    let (gateway, policy) = start_hot_reload_gateway().await;
+    let port = gateway.port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let build_snapshot = |phase: &str, rev: u64, prefix: &str, delay_ms: u64| {
+        let mut sse_stub = empty_stub(&format!("sse_{prefix}"), 200, "");
+        sse_stub.sse_events = Some(vec![
+            SseEventSpec {
+                event: "start".to_owned(),
+                id: Some(format!("{prefix}-1")),
+                delay_ms: 0,
+                data: format!("{prefix}-1:${{env.PHASE}}"),
+            },
+            SseEventSpec {
+                event: "tick".to_owned(),
+                id: Some(format!("{prefix}-2")),
+                delay_ms,
+                data: format!("{prefix}-2:${{env.PHASE}}"),
+            },
+            SseEventSpec {
+                event: "done".to_owned(),
+                id: Some(format!("{prefix}-3")),
+                delay_ms,
+                data: format!("{prefix}-3:${{env.PHASE}}"),
+            },
+        ]);
+
+        let project = base_project(
+            "alpha",
+            vec![local_env("local", true, vec![("PHASE", phase)])],
+            vec![
+                base_api(
+                    ProtocolKind::Http,
+                    "GET",
+                    "/config",
+                    MatchType::Exact,
+                    vec![empty_stub(
+                        &format!("cfg_{prefix}"),
+                        200,
+                        &format!(r#"{{"phase":"${{env.PHASE}}","rev":{rev}}}"#),
+                    )],
+                ),
+                base_api(
+                    ProtocolKind::Sse,
+                    "GET",
+                    "/events/stream",
+                    MatchType::Exact,
+                    vec![sse_stub],
+                ),
+            ],
+            None,
+        );
+        ProjectRuntimeSnapshot::new(project)
+    };
+
+    gateway
+        .upsert_project(
+            "alpha".to_owned(),
+            "/api".to_owned(),
+            build_snapshot("old", 1, "old", 140),
+        )
+        .await
+        .expect("mount initial SSE project");
+
+    let sse_client = SseClient::new(Arc::clone(&policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(port);
+    let http_client = RunnerHttpClient::new(Arc::clone(&policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(port);
+
+    // Launch the active SSE stream on the initial snapshot.
+    let (old_tx, mut old_rx) = mpsc::channel::<SseReceivedEvent>(16);
+    let old_sse_client = sse_client.clone();
+    let old_sse_url = format!("{base}/mock/alpha/api/events/stream");
+    let old_sse_task = tokio::spawn(async move {
+        old_sse_client
+            .execute_streaming(
+                SseClientRequest {
+                    url: old_sse_url,
+                    method: "GET".to_owned(),
+                    timeout_ms: Some(5_000),
+                    max_events: Some(10),
+                    ..SseClientRequest::default()
+                },
+                Some(old_tx),
+            )
+            .await
+    });
+
+    // Wait for frame 1 from the OLD snapshot while frames 2 and 3 are still pending.
+    let first_old = tokio::time::timeout(Duration::from_secs(2), old_rx.recv())
+        .await
+        .expect("first old SSE frame arrives before timeout")
+        .expect("first old SSE frame delivered");
+    let first_arrived_at = Instant::now();
+    assert_eq!(first_old.event.as_deref(), Some("start"));
+    assert_eq!(first_old.id.as_deref(), Some("old-1"));
+    assert_eq!(first_old.data, "old-1:old");
+
+    // Hot-reload atomically while the old SSE stream is actively sleeping between frames.
+    gateway
+        .upsert_project(
+            "alpha".to_owned(),
+            "/api".to_owned(),
+            build_snapshot("new", 2, "new", 120),
+        )
+        .await
+        .expect("hot-reload SSE project during active stream");
+
+    // Immediately verify new HTTP and SSE requests hit the UPDATED snapshot while the old stream finishes.
+    let new_http_resp = http_client
+        .execute(RunnerHttpRequest::new(
+            "GET",
+            format!("{base}/mock/alpha/api/config"),
+        ))
+        .await
+        .expect("HTTP request after hot-reload succeeds");
+    assert_eq!(new_http_resp.status, 200);
+    assert_eq!(
+        new_http_resp.json(),
+        Some(json!({"phase": "new", "rev": 2}))
+    );
+
+    let (new_tx, mut new_rx) = mpsc::channel::<SseReceivedEvent>(16);
+    let new_sse_client = sse_client.clone();
+    let new_sse_url = format!("{base}/mock/alpha/api/events/stream");
+    let new_sse_task = tokio::spawn(async move {
+        new_sse_client
+            .execute_streaming(
+                SseClientRequest {
+                    url: new_sse_url,
+                    method: "GET".to_owned(),
+                    timeout_ms: Some(5_000),
+                    max_events: Some(10),
+                    ..SseClientRequest::default()
+                },
+                Some(new_tx),
+            )
+            .await
+    });
+
+    let mut old_live = vec![first_old];
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), old_rx.recv())
+        .await
+        .expect("old SSE stream frame arrives without stall")
+    {
+        old_live.push(ev);
+    }
+    let old_finished_at = Instant::now();
+    let old_res = old_sse_task
+        .await
+        .expect("old SSE task joins cleanly without panic")
+        .expect("old SSE stream finishes without error");
+
+    assert_eq!(old_res.status, 200);
+    assert!(!old_res.timed_out);
+    assert!(!old_res.truncated_by_max_events);
+    assert_eq!(old_live, old_res.events);
+    assert_eq!(old_res.events.len(), 3);
+    assert_eq!(old_res.events[0].id.as_deref(), Some("old-1"));
+    assert_eq!(old_res.events[0].data, "old-1:old");
+    assert_eq!(old_res.events[1].id.as_deref(), Some("old-2"));
+    assert_eq!(old_res.events[1].data, "old-2:old");
+    assert_eq!(old_res.events[2].id.as_deref(), Some("old-3"));
+    assert_eq!(old_res.events[2].data, "old-3:old");
+    assert!(
+        old_finished_at.duration_since(first_arrived_at) >= Duration::from_millis(180),
+        "old SSE stream must have remained open across delayed frames during hot-reload"
+    );
+
+    let mut new_live = Vec::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), new_rx.recv())
+        .await
+        .expect("new SSE stream frame arrives without stall")
+    {
+        new_live.push(ev);
+    }
+    let new_res = new_sse_task
+        .await
+        .expect("new SSE task joins cleanly without panic")
+        .expect("new SSE stream finishes without error");
+
+    assert_eq!(new_res.status, 200);
+    assert!(!new_res.timed_out);
+    assert!(!new_res.truncated_by_max_events);
+    assert_eq!(new_live, new_res.events);
+    assert_eq!(new_res.events.len(), 3);
+    assert_eq!(new_res.events[0].id.as_deref(), Some("new-1"));
+    assert_eq!(new_res.events[0].data, "new-1:new");
+    assert_eq!(new_res.events[1].id.as_deref(), Some("new-2"));
+    assert_eq!(new_res.events[1].data, "new-2:new");
+    assert_eq!(new_res.events[2].id.as_deref(), Some("new-3"));
+    assert_eq!(new_res.events[2].data, "new-3:new");
+
+    tokio::time::timeout(Duration::from_secs(2), gateway.shutdown())
+        .await
+        .expect("SSE hot-reload gateway shuts down cleanly");
+}
+
+#[tokio::test]
+async fn grpc_hot_reload_completes_active_stream_and_routes_new_requests_to_updated_snapshot() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use simmock_runner::ProjectRuntimeSnapshot;
+    use tokio::net::TcpStream;
+
+    let (gateway, policy) = start_hot_reload_gateway().await;
+    let port = gateway.port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let mut proto_sources = BTreeMap::new();
+    proto_sources.insert("commerce.proto".to_owned(), COMMERCE_PROTO.to_owned());
+    let registry = DynamicProtoRegistry::from_proto_sources(&["commerce.proto"], &proto_sources)
+        .expect("compile commerce.proto for gRPC hot-reload test");
+    let stream_method = registry
+        .resolve_method("demo.Commerce", Some("StreamQuotes"))
+        .expect("resolve StreamQuotes");
+    let bidi_method = registry
+        .resolve_method("demo.Commerce", Some("ChatQuotes"))
+        .expect("resolve ChatQuotes");
+
+    let build_snapshot = |phase: &str, prefix: &str| {
+        let server_stream_stub = empty_stub(
+            &format!("stream_{prefix}"),
+            200,
+            &format!(
+                r#"[{{"sku":"${{request.body.sku}}","note":"{prefix}-1:${{env.PHASE}}"}},{{"sku":"${{request.body.sku}}","note":"{prefix}-2:${{env.PHASE}}"}},{{"sku":"${{request.body.sku}}","note":"{prefix}-3:${{env.PHASE}}"}}]"#
+            ),
+        );
+        let mut server_stream_api = base_api(
+            ProtocolKind::Grpc,
+            "POST",
+            "/demo.Commerce/StreamQuotes",
+            MatchType::Exact,
+            vec![server_stream_stub],
+        );
+        server_stream_api.grpc = Some(GrpcMethodSpec {
+            proto_asset_key: "commerce.proto".to_owned(),
+            service: "demo.Commerce".to_owned(),
+            method_name: "StreamQuotes".to_owned(),
+            call_type: GrpcCallType::ServerStreaming,
+            use_reflection: false,
+        });
+
+        let bidi_stub = empty_stub(
+            &format!("bidi_{prefix}"),
+            200,
+            &format!(
+                r#"{{"sku":"${{request.body.sku}}","note":"{prefix}-bidi-${{request.frame_index}}:${{env.PHASE}}"}}"#
+            ),
+        );
+        let mut bidi_api = base_api(
+            ProtocolKind::Grpc,
+            "POST",
+            "/demo.Commerce/ChatQuotes",
+            MatchType::Exact,
+            vec![bidi_stub],
+        );
+        bidi_api.grpc = Some(GrpcMethodSpec {
+            proto_asset_key: "commerce.proto".to_owned(),
+            service: "demo.Commerce".to_owned(),
+            method_name: "ChatQuotes".to_owned(),
+            call_type: GrpcCallType::BidiStreaming,
+            use_reflection: false,
+        });
+
+        let project = base_project(
+            "alpha",
+            vec![local_env("local", true, vec![("PHASE", phase)])],
+            vec![server_stream_api, bidi_api],
+            None,
+        );
+        ProjectRuntimeSnapshot::new(project).with_proto_sources(proto_sources.clone())
+    };
+
+    gateway
+        .upsert_project("alpha".to_owned(), "/api".to_owned(), build_snapshot("old", "old"))
+        .await
+        .expect("mount initial gRPC project");
+
+    let grpc_client = GrpcClient::new(Arc::clone(&policy), OutboundCaller::RunnerStep)
+        .with_local_mock_port(port);
+
+    // 1. Open a multiplexed HTTP/2 connection and establish active ServerStreaming + BidiStreaming calls.
+    let tcp = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect h2c gateway");
+    let (mut h2_sender, h2_conn) =
+        hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(tcp))
+            .await
+            .expect("h2c handshake");
+    let h2_driver = tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    let build_stream_req = |sku: &str| {
+        let proto = registry
+            .encode_json_to_protobuf(&stream_method.input(), &json!({"sku": sku, "quantity": 1}))
+            .expect("encode QuoteRequest");
+        http::Request::builder()
+            .method("POST")
+            .uri(format!("{base}/demo.Commerce/StreamQuotes"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("x-simmock-project", "alpha")
+            .body(Full::new(Bytes::from(simmock_runner::encode_grpc_frame(
+                &proto,
+            ))))
+            .expect("build h2 StreamQuotes request")
+    };
+    let build_bidi_req = |skus: &[&str]| {
+        let mut encoded = Vec::new();
+        for (idx, sku) in skus.iter().enumerate() {
+            let proto = registry
+                .encode_json_to_protobuf(
+                    &bidi_method.input(),
+                    &json!({"sku": sku, "quantity": (idx + 1) as i64}),
+                )
+                .expect("encode bidi QuoteRequest");
+            encoded.extend_from_slice(&simmock_runner::encode_grpc_frame(&proto));
+        }
+        http::Request::builder()
+            .method("POST")
+            .uri(format!("{base}/demo.Commerce/ChatQuotes"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("x-simmock-project", "alpha")
+            .body(Full::new(Bytes::from(encoded)))
+            .expect("build h2 ChatQuotes request")
+    };
+
+    let old_stream_resp = h2_sender
+        .send_request(build_stream_req("SKU-LIVE"))
+        .await
+        .expect("send initial StreamQuotes");
+    assert_eq!(old_stream_resp.status(), 200);
+    assert_eq!(
+        old_stream_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/grpc")
+    );
+    let mut old_stream_body = old_stream_resp.into_body();
+    let mut old_stream_buf = Vec::new();
+    let mut old_stream_frames = Vec::new();
+    let mut old_stream_trailers: Option<http::HeaderMap> = None;
+    read_until_first_grpc_frame(
+        &mut old_stream_body,
+        &mut old_stream_buf,
+        &mut old_stream_frames,
+        &mut old_stream_trailers,
+    )
+    .await;
+    assert!(
+        !old_stream_frames.is_empty(),
+        "expected at least one decoded StreamQuotes frame before hot-reload"
+    );
+    assert!(
+        old_stream_trailers.is_none(),
+        "StreamQuotes must still be open (trailers not yet received) when hot-reload triggers"
+    );
+    assert_eq!(
+        registry
+            .decode_protobuf_to_json(&stream_method.output(), &old_stream_frames[0])
+            .expect("decode first StreamQuotes reply"),
+        json!({"sku": "SKU-LIVE", "note": "old-1:old"})
+    );
+
+    let old_bidi_resp = h2_sender
+        .send_request(build_bidi_req(&["BIDI-1", "BIDI-2"]))
+        .await
+        .expect("send initial ChatQuotes");
+    assert_eq!(old_bidi_resp.status(), 200);
+    let mut old_bidi_body = old_bidi_resp.into_body();
+    let mut old_bidi_buf = Vec::new();
+    let mut old_bidi_frames = Vec::new();
+    let mut old_bidi_trailers: Option<http::HeaderMap> = None;
+    read_until_first_grpc_frame(
+        &mut old_bidi_body,
+        &mut old_bidi_buf,
+        &mut old_bidi_frames,
+        &mut old_bidi_trailers,
+    )
+    .await;
+    assert!(
+        !old_bidi_frames.is_empty(),
+        "expected at least one decoded ChatQuotes frame before hot-reload"
+    );
+    assert!(
+        old_bidi_trailers.is_none(),
+        "ChatQuotes must still be open (trailers not yet received) when hot-reload triggers"
+    );
+    assert_eq!(
+        registry
+            .decode_protobuf_to_json(&bidi_method.output(), &old_bidi_frames[0])
+            .expect("decode first ChatQuotes reply"),
+        json!({"sku": "BIDI-1", "note": "old-bidi-0:old"})
+    );
+
+    // 2. Atomically hot-reload alpha while BOTH StreamQuotes and ChatQuotes streams are open.
+    gateway
+        .upsert_project("alpha".to_owned(), "/api".to_owned(), build_snapshot("new", "new"))
+        .await
+        .expect("hot-reload gRPC project during active streams");
+
+    // 3. Immediately issue a NEW StreamQuotes call on the SAME multiplexed HTTP/2 connection
+    //    and a NEW ChatQuotes call via GrpcClient — both must hit the updated snapshot immediately.
+    let new_stream_resp = h2_sender
+        .send_request(build_stream_req("SKU-NEW"))
+        .await
+        .expect("send new StreamQuotes on same h2c connection");
+    assert_eq!(new_stream_resp.status(), 200);
+    let mut new_stream_body = new_stream_resp.into_body();
+    let mut new_buf = Vec::new();
+    let mut new_frames = Vec::new();
+    let mut new_trailers: Option<http::HeaderMap> = None;
+    drain_grpc_stream(
+        &mut new_stream_body,
+        &mut new_buf,
+        &mut new_frames,
+        &mut new_trailers,
+    )
+    .await;
+    assert!(new_buf.is_empty(), "no trailing truncated bytes in new gRPC stream");
+    assert_eq!(
+        new_trailers
+            .as_ref()
+            .and_then(|t| t.get("grpc-status"))
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    let new_decoded: Vec<Value> = new_frames
+        .iter()
+        .map(|f| {
+            registry
+                .decode_protobuf_to_json(&stream_method.output(), f)
+                .expect("decode new gRPC frame")
+        })
+        .collect();
+    assert_eq!(
+        new_decoded,
+        vec![
+            json!({"sku": "SKU-NEW", "note": "new-1:new"}),
+            json!({"sku": "SKU-NEW", "note": "new-2:new"}),
+            json!({"sku": "SKU-NEW", "note": "new-3:new"}),
+        ]
+    );
+
+    let new_bidi_resp = grpc_client
+        .invoke(
+            &registry,
+            GrpcClientRequest {
+                endpoint: base.clone(),
+                service: "demo.Commerce".to_owned(),
+                method_name: "ChatQuotes".to_owned(),
+                call_type: GrpcCallType::BidiStreaming,
+                metadata: BTreeMap::from([("x-simmock-project".to_owned(), "alpha".to_owned())]),
+                request_messages: vec![
+                    json!({"sku": "NEW-1", "quantity": 1}),
+                    json!({"sku": "NEW-2", "quantity": 2}),
+                ],
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .expect("new gRPC BidiStreaming succeeds immediately after hot-reload");
+    assert_eq!(new_bidi_resp.grpc_status, 0);
+    assert_eq!(
+        new_bidi_resp.response_messages,
+        vec![
+            json!({"sku": "NEW-1", "note": "new-bidi-0:new"}),
+            json!({"sku": "NEW-2", "note": "new-bidi-1:new"}),
+        ]
+    );
+
+    // 4. Drain the remaining frames & trailers of both initial open streams.
+    drain_grpc_stream(
+        &mut old_stream_body,
+        &mut old_stream_buf,
+        &mut old_stream_frames,
+        &mut old_stream_trailers,
+    )
+    .await;
+    assert!(
+        old_stream_buf.is_empty(),
+        "no trailing truncated bytes in old StreamQuotes stream"
+    );
+    assert_eq!(
+        old_stream_trailers
+            .as_ref()
+            .and_then(|t| t.get("grpc-status"))
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    let old_stream_decoded: Vec<Value> = old_stream_frames
+        .iter()
+        .map(|f| {
+            registry
+                .decode_protobuf_to_json(&stream_method.output(), f)
+                .expect("decode old StreamQuotes frame")
+        })
+        .collect();
+    assert_eq!(
+        old_stream_decoded,
+        vec![
+            json!({"sku": "SKU-LIVE", "note": "old-1:old"}),
+            json!({"sku": "SKU-LIVE", "note": "old-2:old"}),
+            json!({"sku": "SKU-LIVE", "note": "old-3:old"}),
+        ]
+    );
+
+    drain_grpc_stream(
+        &mut old_bidi_body,
+        &mut old_bidi_buf,
+        &mut old_bidi_frames,
+        &mut old_bidi_trailers,
+    )
+    .await;
+    assert!(
+        old_bidi_buf.is_empty(),
+        "no trailing truncated bytes in old ChatQuotes stream"
+    );
+    assert_eq!(
+        old_bidi_trailers
+            .as_ref()
+            .and_then(|t| t.get("grpc-status"))
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    let old_bidi_decoded: Vec<Value> = old_bidi_frames
+        .iter()
+        .map(|f| {
+            registry
+                .decode_protobuf_to_json(&bidi_method.output(), f)
+                .expect("decode old ChatQuotes frame")
+        })
+        .collect();
+    assert_eq!(
+        old_bidi_decoded,
+        vec![
+            json!({"sku": "BIDI-1", "note": "old-bidi-0:old"}),
+            json!({"sku": "BIDI-2", "note": "old-bidi-1:old"}),
+        ]
+    );
+
+    drop(h2_sender);
+    let _ = tokio::time::timeout(Duration::from_secs(2), h2_driver).await;
+    tokio::time::timeout(Duration::from_secs(2), gateway.shutdown())
+        .await
+        .expect("gRPC hot-reload gateway shuts down cleanly");
+}
