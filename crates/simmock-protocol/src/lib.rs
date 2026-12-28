@@ -30,25 +30,32 @@ pub use sync::{
 };
 
 pub use model::{
-    ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry, BankHttpConfigSpec, BankOperationSpec,
-    BankOperationType, BankSpec, BankVariableSetSpec, BankVariableSpec, CaptureRuleSpec,
-    DataSourceSpec, DataSourceType, DatasetBindingSpec, DatasetSharingMode, EnvVariableSpec,
-    EnvironmentScope, EnvironmentSpec, ExampleStub, ExtractRuleSpec, GrpcCallType, GrpcMethodSpec,
-    LatencySummaryMs, LoadPlanSpec, LoadProfileMode, LoadProfileSpec, LoadReportEnvelope,
-    LoadReportSource, LoadReportSummary, LoadStageSpec, LoadTimeseriesPoint,
-    PersonalSpaceEnvelope, ProjectMeta, ProtocolKind, RequestAuthKind, RequestAuthSpec,
-    SavedRequestSpec, ScenarioSpec, ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
-    SlaOperator, SlaResultEntry, SlaRuleSpec, SseEventSpec, UpstreamProxySpec, WsFrameSpec,
-    WsFrameType, WsIntervalPushSpec, WsOnMessageRule, WsRulesSpec, BANK_SET_RESERVED_SLUGS,
-    LOAD_REPORT_FORMAT, PROJECT_FORMAT,
+    bank_var_symbol, builtin_global_set_spec, validate_project_code, ApiSpec, AssertionSpec,
+    AssetKind, AssetManifestEntry, BankHttpConfigSpec, BankOperationSpec, BankOperationType,
+    BankSpec, BankVariableSetSpec, BankVariableSpec, CaptureRuleSpec, DataSourceSpec,
+    DataSourceType, DatasetBindingSpec, DatasetSharingMode, EnvVariableSpec, EnvironmentScope,
+    EnvironmentSpec, ExampleStub, ExtractRuleSpec, GrpcCallType, GrpcMethodSpec, LatencySummaryMs,
+    LoadPlanSpec, LoadProfileMode, LoadProfileSpec, LoadReportEnvelope, LoadReportSource,
+    LoadReportSummary, LoadStageSpec, LoadTimeseriesPoint, PersonalSpaceEnvelope, ProjectMeta,
+    ProtocolKind, RequestAuthKind, RequestAuthSpec, SavedRequestSpec, ScenarioSpec,
+    ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope, SlaOperator, SlaResultEntry,
+    SlaRuleSpec, SseEventSpec, UpstreamProxySpec, WsFrameSpec, WsFrameType, WsIntervalPushSpec,
+    WsOnMessageRule, WsRulesSpec, BANK_SET_RESERVED_SLUGS, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
+    RESERVED_PROJECT_CODES,
 };
 pub use validate::{
     contains_pem_private_key_in_json, contains_pem_private_key_in_str,
     contains_smp_or_smu_token_in_json, contains_smp_or_smu_token_in_str,
     has_non_templated_bearer_literal, is_sensitive_request_key, sanitize_personal_space_for_sync,
     strip_auth_scheme_prefixes, strip_template_placeholders, validate_bank_set_slug,
-    validate_load_report, validate_personal_space_json_secrets, validate_personal_space_secrets,
+    validate_bank_spec, validate_bank_var_symbol, validate_load_report,
+    validate_personal_space_json_secrets, validate_personal_space_secrets,
     validate_project_json_secrets, validate_project_secrets, ProtocolError,
+    ERR_BUILTIN_SET_IMMUTABLE, ERR_DUPLICATE_BANK_OP, ERR_DUPLICATE_BANK_VAR,
+    ERR_INVALID_BANK_SET_SLUG, ERR_INVALID_BANK_VAR_SYMBOL, ERR_INVALID_PROJECT_CODE,
+    ERR_INVALID_STEP_SPEC, ERR_KEYCHAIN_LOCKED, ERR_REMOTE_SERVER_MISMATCH,
+    ERR_SECRET_PLAINTEXT_FORBIDDEN, ERR_SYNC_BASE_REQUIRED, ERR_SYNC_CONFIRM_DELETES_REQUIRED,
+    ERR_SYNC_CONFIRM_REPLACE_REQUIRED, ERR_SYNC_CONFLICT,
 };
 
 /// Returns the crate identifier for diagnostic smoke checks.

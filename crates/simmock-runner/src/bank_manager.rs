@@ -1242,6 +1242,7 @@ pub fn apply_mutations_to_sets(
                 value: Some(value_to_bank_string(&mutation.value)),
                 is_secret: false,
                 source: "extracted".to_owned(),
+                description: None,
             });
             wrote_any = true;
         }
@@ -2432,6 +2433,7 @@ mod tests {
                     value: Some("read".to_owned()),
                     is_secret: false,
                     source: "manual".to_owned(),
+                    description: None,
                 }],
                 operations: vec![op.clone()],
             },
@@ -2597,6 +2599,7 @@ mod tests {
                 value: Some("0".to_owned()),
                 is_secret: false,
                 source: "manual".to_owned(),
+                description: None,
             }],
             operations: vec![op.clone()],
         }];
@@ -2784,6 +2787,7 @@ mod tests {
                 value: None,
                 is_secret: true,
                 source: "manual".to_owned(),
+                description: None,
             }],
             operations: Vec::new(),
         }];
@@ -3069,6 +3073,7 @@ mod tests {
                 value: None,
                 is_secret: true,
                 source: "manual".to_owned(),
+                description: None,
             }],
             operations: Vec::new(),
         }];

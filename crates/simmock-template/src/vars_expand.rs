@@ -733,4 +733,32 @@ mod tests {
         assert!(err.en.contains("vars.a.x"), "en={}", err.en);
         assert!(err.en.contains("vars.b.y"), "en={}", err.en);
     }
+
+    #[test]
+    fn default_three_wave_limit_and_non_recursive_env_expansion() {
+        assert_eq!(DEFAULT_MAX_VAR_EXPAND_DEPTH, 3);
+        let mut engine = TemplateEngine::new();
+        let ctx = json!({
+            "env": {
+                "RAW_ENV": "${env.NESTED}",
+                "NESTED": "should-not-expand"
+            },
+            "vars": {
+                "global": {
+                    "d0": "base",
+                    "d1": "${vars.global.d0}-1",
+                    "d2": "${vars.global.d1}-2",
+                    "d3": "${vars.global.d2}-3",
+                    "d4": "${vars.global.d3}-4",
+                    "from_env": "${env.RAW_ENV}"
+                }
+            }
+        });
+        let expanded = expand_context_vars(&mut engine, &ctx, VarExpandOptions::default()).unwrap();
+        assert_eq!(expanded["vars"]["global"]["d3"], json!("base-1-2-3"));
+        assert_eq!(expanded["vars"]["global"]["d4"], json!("${vars.global.d3}-4"));
+        // `env` entries themselves are never recursively expanded in place.
+        assert_eq!(expanded["env"]["RAW_ENV"], json!("${env.NESTED}"));
+        assert_eq!(expanded["env"]["NESTED"], json!("should-not-expand"));
+    }
 }

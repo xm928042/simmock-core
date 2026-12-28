@@ -1920,6 +1920,7 @@ mod tests {
                         value: None,
                         is_secret: true,
                         source: String::new(),
+                        description: None,
                     }],
                     operations: Vec::new(),
                 }],

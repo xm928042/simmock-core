@@ -2627,6 +2627,7 @@ mod tests {
                     kind: ScenarioStepKind::ApiCall,
                     api_key: Some("GET:/ping?u=${csv.uid}".to_owned()),
                     operation_key: None,
+                    operation_set_slug: None,
                     override_body: None,
                     var_name: None,
                     value: None,

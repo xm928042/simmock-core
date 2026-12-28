@@ -6,12 +6,42 @@ use serde_json::Value;
 use simmock_template::BilingualError;
 
 use crate::model::{
-    BankSpec, EnvironmentSpec, LoadReportEnvelope, PersonalSpaceEnvelope, ScenarioStepSpec,
-    SimMockProjectEnvelope, BANK_SET_RESERVED_SLUGS, LOAD_REPORT_FORMAT, PROJECT_FORMAT,
+    bank_var_symbol, BankSpec, EnvironmentSpec, LoadReportEnvelope, PersonalSpaceEnvelope,
+    ScenarioStepSpec, SimMockProjectEnvelope, BANK_SET_RESERVED_SLUGS, LOAD_REPORT_FORMAT,
+    PROJECT_FORMAT,
 };
 
 /// Canonical contract validation error type for `simmock-protocol`.
 pub type ProtocolError = BilingualError;
+
+/// Unified error code when plaintext credentials appear in persisted or synced payloads.
+pub const ERR_SECRET_PLAINTEXT_FORBIDDEN: &str = "protocol.secret_plaintext_forbidden";
+/// Unified error code for invalid bank variable set slugs.
+pub const ERR_INVALID_BANK_SET_SLUG: &str = "protocol.invalid_bank_set_slug";
+/// Unified error code for invalid bank variable template symbols.
+pub const ERR_INVALID_BANK_VAR_SYMBOL: &str = "protocol.invalid_bank_var_symbol";
+/// Unified error code for duplicate bank variable keys or symbols within the same set.
+pub const ERR_DUPLICATE_BANK_VAR: &str = "protocol.duplicate_bank_var";
+/// Unified error code for duplicate bank operation keys within the same set.
+pub const ERR_DUPLICATE_BANK_OP: &str = "protocol.duplicate_bank_op";
+/// Unified error code for invalid or reserved project codes.
+pub const ERR_INVALID_PROJECT_CODE: &str = "protocol.invalid_project_code";
+/// Unified error code when attempting to delete or mutate an immutable built-in set.
+pub const ERR_BUILTIN_SET_IMMUTABLE: &str = "bank.builtin_set_immutable";
+/// Unified error code for invalid server-side scenario/request step specifications.
+pub const ERR_INVALID_STEP_SPEC: &str = "server.invalid_step_spec";
+/// Unified error code when desktop sync targets a mismatched remote server identity.
+pub const ERR_REMOTE_SERVER_MISMATCH: &str = "desktop.remote_server_mismatch";
+/// Unified error code when incremental sync omits required base revision/hashes.
+pub const ERR_SYNC_BASE_REQUIRED: &str = "server.sync_base_required";
+/// Unified error code when sync deletes exceed confirmation threshold without confirmation.
+pub const ERR_SYNC_CONFIRM_DELETES_REQUIRED: &str = "server.sync_confirm_deletes_required";
+/// Unified error code when force-replacing personal space without explicit confirmation.
+pub const ERR_SYNC_CONFIRM_REPLACE_REQUIRED: &str = "server.sync_confirm_replace_required";
+/// Unified error code for three-way sync conflicts requiring explicit resolution.
+pub const ERR_SYNC_CONFLICT: &str = "server.sync_conflict";
+/// Unified error code when OS keychain/secret store is locked or unavailable on desktop.
+pub const ERR_KEYCHAIN_LOCKED: &str = "desktop.keychain_locked";
 
 const ALLOWED_SECRET_REF_SCHEMES: [&str; 4] = [
     "keychain://",
@@ -697,11 +727,34 @@ fn validate_steps_target_sets(steps: &[ScenarioStepSpec]) -> Result<(), Protocol
         if let Some(slug) = step.target_set_slug.as_deref() {
             validate_bank_set_slug(slug)?;
         }
+        if let Some(slug) = step.operation_set_slug.as_deref() {
+            validate_bank_set_slug(slug)?;
+        }
         for rule in &step.extract {
             if let Some(slug) = rule.target_set_slug.as_deref() {
                 validate_bank_set_slug(slug)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Validates that a bank variable template symbol matches `^[a-zA-Z_][a-zA-Z0-9_]*$` (length 1..=64).
+pub fn validate_bank_var_symbol(symbol: &str) -> Result<(), ProtocolError> {
+    let bytes = symbol.as_bytes();
+    let valid_format = (1..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !valid_format {
+        return Err(ProtocolError::new(
+            ERR_INVALID_BANK_VAR_SYMBOL,
+            format!("变量符号 `{symbol}` 非法，仅允许匹配 ^[a-zA-Z_][a-zA-Z0-9_]*$（长度 1..=64）"),
+            format!(
+                "Invalid bank variable symbol `{symbol}`; must match ^[a-zA-Z_][a-zA-Z0-9_]*$ (length 1..=64)"
+            ),
+        ));
     }
     Ok(())
 }
@@ -759,7 +812,10 @@ fn validate_environment_secrets(environments: &[EnvironmentSpec]) -> Result<(), 
     Ok(())
 }
 
-fn validate_bank_secrets(bank: &BankSpec) -> Result<(), ProtocolError> {
+/// Validates bank variable set slugs, built-in invariants, variable symbols, per-set
+/// uniqueness (`var.key`, `bank_var_symbol(var)`, and `op.key`), and secret hygiene.
+/// Duplicate `op.key` values across *different* variable sets are intentionally allowed.
+pub fn validate_bank_spec(bank: &BankSpec) -> Result<(), ProtocolError> {
     let mut seen_slugs = BTreeSet::new();
     for set in &bank.sets {
         validate_bank_set_slug(&set.slug)?;
@@ -783,10 +839,35 @@ fn validate_bank_secrets(bank: &BankSpec) -> Result<(), ProtocolError> {
                 format!("Duplicate bank variable set slug detected: `{}`", set.slug),
             ));
         }
+        let mut seen_var_keys = BTreeSet::new();
+        let mut seen_var_symbols = BTreeSet::new();
         for var in &set.variables {
+            let symbol = bank_var_symbol(var);
+            validate_bank_var_symbol(symbol)?;
+            let var_key = var.key.trim();
+            if !seen_var_keys.insert(var_key) {
+                return Err(ProtocolError::new(
+                    ERR_DUPLICATE_BANK_VAR,
+                    format!("变量集 `{}` 内检测到重复的变量 key：`{var_key}`", set.slug),
+                    format!(
+                        "Duplicate bank variable key `{var_key}` detected in set `{}`",
+                        set.slug
+                    ),
+                ));
+            }
+            if !seen_var_symbols.insert(symbol) {
+                return Err(ProtocolError::new(
+                    ERR_DUPLICATE_BANK_VAR,
+                    format!("变量集 `{}` 内检测到重复的变量符号：`{symbol}`", set.slug),
+                    format!(
+                        "Duplicate bank variable symbol `{symbol}` detected in set `{}`",
+                        set.slug
+                    ),
+                ));
+            }
             if var.is_secret && var.value.is_some() {
                 return Err(ProtocolError::new(
-                    "protocol.secret_plaintext_forbidden",
+                    ERR_SECRET_PLAINTEXT_FORBIDDEN,
                     format!(
                         "数据银行变量 `{}.{}` 标记为密钥，禁止包含明文 value",
                         set.slug, var.key
@@ -798,7 +879,19 @@ fn validate_bank_secrets(bank: &BankSpec) -> Result<(), ProtocolError> {
                 ));
             }
         }
+        let mut seen_op_keys = BTreeSet::new();
         for op in &set.operations {
+            let op_key = op.key.trim();
+            if !seen_op_keys.insert(op_key) {
+                return Err(ProtocolError::new(
+                    ERR_DUPLICATE_BANK_OP,
+                    format!("变量集 `{}` 内检测到重复的操作 key：`{op_key}`", set.slug),
+                    format!(
+                        "Duplicate bank operation key `{op_key}` detected in set `{}`",
+                        set.slug
+                    ),
+                ));
+            }
             for rule in &op.capture_rules {
                 if let Some(slug) = rule.target_set_slug.as_deref() {
                     validate_bank_set_slug(slug)?;
@@ -855,6 +948,10 @@ fn validate_bank_secrets(bank: &BankSpec) -> Result<(), ProtocolError> {
     }
 
     Ok(())
+}
+
+fn validate_bank_secrets(bank: &BankSpec) -> Result<(), ProtocolError> {
+    validate_bank_spec(bank)
 }
 
 fn validate_auth_credential_ref(

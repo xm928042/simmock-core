@@ -645,6 +645,7 @@ mod tests {
                 kind: ScenarioStepKind::Delay,
                 api_key: None,
                 operation_key: None,
+                operation_set_slug: None,
                 override_body: None,
                 var_name: None,
                 value: None,

@@ -5,6 +5,32 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use simmock_matcher::{MatchMode, MatchOperator, MatchType};
+use simmock_template::BilingualError;
+
+/// System-reserved project codes that conflict with platform API or gateway namespaces.
+pub const RESERVED_PROJECT_CODES: &[&str] = &[
+    "api",
+    "mock",
+    "health",
+    "admin",
+    "auth",
+    "assets",
+    "static",
+    "login",
+    "desktop-auth",
+    "personal",
+    "settings",
+    "system",
+    "users",
+    "projects",
+    "audit-logs",
+    "sync",
+    "ws",
+    "sse",
+    "grpc",
+    "graphql",
+    "metrics",
+];
 
 /// Canonical format identifier for [`SimMockProjectEnvelope`].
 pub const PROJECT_FORMAT: &str = "simmock-project";
@@ -496,6 +522,65 @@ pub struct BankVariableSpec {
     /// Origin of this variable (`"manual"`, `"extracted"`, etc.).
     #[serde(default)]
     pub source: String,
+    /// Optional human-readable variable description (also preserves legacy display names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Returns the canonical template symbol for a [`BankVariableSpec`].
+#[must_use]
+pub fn bank_var_symbol(var: &BankVariableSpec) -> &str {
+    let name = var.name.trim();
+    if name.is_empty() {
+        var.key.trim()
+    } else {
+        name
+    }
+}
+
+/// Returns the single canonical built-in `"global"` variable set specification.
+#[must_use]
+pub fn builtin_global_set_spec() -> BankVariableSetSpec {
+    BankVariableSetSpec {
+        slug: "global".to_owned(),
+        name: "Global".to_owned(),
+        description: "Built-in global variable set".to_owned(),
+        is_builtin: true,
+        variables: Vec::new(),
+        operations: Vec::new(),
+    }
+}
+
+/// Validates a project slug code against `^[a-z0-9][a-z0-9_-]{1,62}$` and reserved namespaces.
+pub fn validate_project_code(code: &str) -> Result<(), BilingualError> {
+    let bytes = code.as_bytes();
+    let len_ok = (2..=63).contains(&bytes.len());
+    let first_ok = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let rest_ok = bytes
+        .iter()
+        .skip(1)
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !len_ok || !first_ok || !rest_ok {
+        return Err(BilingualError::new(
+            crate::validate::ERR_INVALID_PROJECT_CODE,
+            format!(
+                "项目编码 `{code}` 非法：长度须为 2..=63，首字符须为小写字母或数字，且仅允许匹配 ^[a-z0-9][a-z0-9_-]{{1,62}}$（禁止包含 ?、#、%、. 或 ..）"
+            ),
+            format!(
+                "Invalid project code `{code}`: must be 2..=63 chars matching ^[a-z0-9][a-z0-9_-]{{1,62}}$ (no ?, #, %, ., or ..)"
+            ),
+        ));
+    }
+    if RESERVED_PROJECT_CODES.contains(&code) {
+        return Err(BilingualError::new(
+            crate::validate::ERR_INVALID_PROJECT_CODE,
+            format!("项目编码 `{code}` 属于平台保留字，禁止使用"),
+            format!("Project code `{code}` is reserved and cannot be used"),
+        ));
+    }
+    Ok(())
 }
 
 /// Kind of operation executed by a [`BankOperationSpec`].
@@ -649,6 +734,9 @@ pub struct ScenarioStepSpec {
     /// Referenced bank operation key when `kind == ScenarioStepKind::BankOp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_key: Option<String>,
+    /// Optional bank variable set slug qualifying `operation_key` when `kind == ScenarioStepKind::BankOp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_set_slug: Option<String>,
     /// Optional body template overriding the target API default payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_body: Option<String>,
@@ -1026,6 +1114,33 @@ pub struct SavedRequestSpec {
     /// Local filesystem path for binary upload bodies (cleared before sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_file_path: Option<String>,
+    /// Optional GraphQL query document for `ProtocolKind::Graphql` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_query: Option<String>,
+    /// Optional GraphQL variables payload for `ProtocolKind::Graphql` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_variables: Option<serde_json::Value>,
+    /// Optional gRPC JSON request message for `ProtocolKind::Grpc` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_message_json: Option<String>,
+    /// Optional gRPC metadata headers map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grpc_metadata: BTreeMap<String, String>,
+    /// Optional WebSocket outbound payload template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_send_text: Option<String>,
+    /// Optional multipart form field entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multipart_fields: Vec<serde_json::Value>,
+    /// Optional URL path parameter template values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_params: BTreeMap<String, String>,
+    /// Optional standalone extraction rules associated with this saved request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extract_rules: Vec<serde_json::Value>,
+    /// Optional per-request execution settings payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
     /// Authentication configuration (credentials must reference `${env.*}` or `${vars.*}`).
     #[serde(default)]
     pub auth: RequestAuthSpec,

@@ -440,6 +440,13 @@
     "BankVariableSpec": {
       "description": "Reusable variable owned by a [`BankVariableSetSpec`].",
       "properties": {
+        "description": {
+          "description": "Optional human-readable variable description (also preserves legacy display names).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "is_secret": {
           "default": false,
           "description": "Marks this bank variable as a secret.",
@@ -1523,6 +1530,13 @@
         },
         "operation_key": {
           "description": "Referenced bank operation key when `kind == ScenarioStepKind::BankOp`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operation_set_slug": {
+          "description": "Optional bank variable set slug qualifying `operation_key` when `kind == ScenarioStepKind::BankOp`.",
           "type": [
             "string",
             "null"

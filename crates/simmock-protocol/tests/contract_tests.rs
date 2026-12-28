@@ -651,6 +651,7 @@ fn reject_bank_secret_with_plaintext_value_and_invalid_datasource_scope() {
         value: Some(String::new()),
         is_secret: true,
         source: "manual".to_string(),
+        description: None,
     });
     let err = validate_project_secrets(&project).expect_err("bank secret with value must fail");
     assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
@@ -1116,6 +1117,7 @@ fn bank_http_call_capture_extract_and_set_var_target_set_roundtrip() {
         kind: ScenarioStepKind::SetVar,
         api_key: None,
         operation_key: None,
+        operation_set_slug: None,
         override_body: None,
         var_name: Some("token".to_string()),
         value: Some(serde_json::json!("${uuid()}")),
@@ -1144,6 +1146,15 @@ fn sample_personal_space() -> PersonalSpaceEnvelope {
             body_mode: "binary".to_string(),
             body: None,
             binary_file_path: Some("/Users/dev/secret-local.bin".to_string()),
+            graphql_query: None,
+            graphql_variables: None,
+            grpc_message_json: None,
+            grpc_metadata: BTreeMap::new(),
+            ws_send_text: None,
+            multipart_fields: Vec::new(),
+            path_params: BTreeMap::new(),
+            extract_rules: Vec::new(),
+            settings: None,
             auth: RequestAuthSpec {
                 kind: RequestAuthKind::Bearer,
                 token: Some("${env.API_TOKEN}".to_string()),
@@ -1191,6 +1202,7 @@ fn sample_personal_space() -> PersonalSpaceEnvelope {
                     value: None,
                     is_secret: true,
                     source: "manual".to_string(),
+                    description: None,
                 }],
                 operations: Vec::new(),
             }],
@@ -1346,6 +1358,7 @@ fn validate_builtin_global_invariant_and_target_set_slugs() {
             kind: ScenarioStepKind::SetVar,
             api_key: None,
             operation_key: None,
+            operation_set_slug: None,
             override_body: None,
             var_name: Some("k".to_string()),
             value: Some(serde_json::json!("v")),
@@ -1366,6 +1379,7 @@ fn validate_builtin_global_invariant_and_target_set_slugs() {
             kind: ScenarioStepKind::ApiCall,
             api_key: None,
             operation_key: None,
+            operation_set_slug: None,
             override_body: None,
             var_name: None,
             value: None,
@@ -1729,4 +1743,156 @@ fn personal_secret_scanners_detect_bypasses_and_stay_linear() {
     });
     validate_personal_space_json_secrets(&valid_payload)
         .expect("valid templated personal space JSON must pass");
+}
+
+#[test]
+fn w05_bank_symbol_validation_project_code_and_builtin_global() {
+    let g = simmock_protocol::builtin_global_set_spec();
+    assert_eq!(g.slug, "global");
+    assert_eq!(g.name, "Global");
+    assert_eq!(g.description, "Built-in global variable set");
+    assert!(g.is_builtin);
+    assert!(g.variables.is_empty());
+    assert!(g.operations.is_empty());
+
+    for ok in ["orders", "a1", "my_proj-01", "99bottles"] {
+        simmock_protocol::validate_project_code(ok).expect(&format!("valid code {ok}"));
+    }
+    for bad in [
+        "a",
+        "BadCase",
+        "-lead",
+        "_lead",
+        "a?b",
+        "a#b",
+        "a%20b",
+        "a.b",
+        "..",
+        "api",
+        "mock",
+        "desktop-auth",
+        "personal",
+        "sync",
+        "ws",
+        "graphql",
+        "metrics",
+    ] {
+        let err = simmock_protocol::validate_project_code(bad)
+            .expect_err(&format!("expected rejection for project code {bad}"));
+        assert_eq!(err.code, simmock_protocol::ERR_INVALID_PROJECT_CODE);
+    }
+
+    let mk_var = |key: &str, name: &str| BankVariableSpec {
+        key: key.to_owned(),
+        name: name.to_owned(),
+        value: Some("v".to_owned()),
+        is_secret: false,
+        source: "manual".to_owned(),
+        description: None,
+    };
+    let mk_op = |key: &str| BankOperationSpec {
+        key: key.to_owned(),
+        name: key.to_owned(),
+        op_type: BankOperationType::HttpCall,
+        datasource_key: String::new(),
+        sql_text: None,
+        redis_command: None,
+        redis_args: None,
+        http_config: None,
+        timeout_ms: 1000,
+        max_rows: None,
+        is_write: false,
+        capture_rules: Vec::new(),
+    };
+
+    // Invalid symbols (Chinese, hyphen, leading digit, >64 chars)
+    for bad_sym in ["中文变量", "my-var", "1abc", "a b", &"x".repeat(65)] {
+        let bank = BankSpec {
+            datasources: Vec::new(),
+            sets: vec![BankVariableSetSpec {
+                slug: "global".to_owned(),
+                name: "Global".to_owned(),
+                description: String::new(),
+                is_builtin: true,
+                variables: vec![mk_var("k1", bad_sym)],
+                operations: Vec::new(),
+            }],
+        };
+        let err = simmock_protocol::validate_bank_spec(&bank).expect_err("bad symbol must fail");
+        assert_eq!(err.code, simmock_protocol::ERR_INVALID_BANK_VAR_SYMBOL);
+    }
+
+    // Duplicate var key and duplicate var symbol in same set fail
+    let dup_key_bank = BankSpec {
+        datasources: Vec::new(),
+        sets: vec![BankVariableSetSpec {
+            slug: "global".to_owned(),
+            name: "Global".to_owned(),
+            description: String::new(),
+            is_builtin: true,
+            variables: vec![mk_var("dup", "a"), mk_var("dup", "b")],
+            operations: Vec::new(),
+        }],
+    };
+    assert_eq!(
+        simmock_protocol::validate_bank_spec(&dup_key_bank).unwrap_err().code,
+        simmock_protocol::ERR_DUPLICATE_BANK_VAR
+    );
+
+    let dup_sym_bank = BankSpec {
+        datasources: Vec::new(),
+        sets: vec![BankVariableSetSpec {
+            slug: "global".to_owned(),
+            name: "Global".to_owned(),
+            description: String::new(),
+            is_builtin: true,
+            variables: vec![mk_var("k1", "same"), mk_var("k2", "same")],
+            operations: Vec::new(),
+        }],
+    };
+    assert_eq!(
+        simmock_protocol::validate_bank_spec(&dup_sym_bank).unwrap_err().code,
+        simmock_protocol::ERR_DUPLICATE_BANK_VAR
+    );
+
+    // Same-set duplicate op.key rejected; cross-set duplicate op.key allowed
+    let dup_op_same_set = BankSpec {
+        datasources: Vec::new(),
+        sets: vec![BankVariableSetSpec {
+            slug: "global".to_owned(),
+            name: "Global".to_owned(),
+            description: String::new(),
+            is_builtin: true,
+            variables: Vec::new(),
+            operations: vec![mk_op("login"), mk_op("login")],
+        }],
+    };
+    assert_eq!(
+        simmock_protocol::validate_bank_spec(&dup_op_same_set).unwrap_err().code,
+        simmock_protocol::ERR_DUPLICATE_BANK_OP
+    );
+
+    let dup_op_cross_set = BankSpec {
+        datasources: Vec::new(),
+        sets: vec![
+            BankVariableSetSpec {
+                slug: "set_a".to_owned(),
+                name: "Set A".to_owned(),
+                description: String::new(),
+                is_builtin: false,
+                variables: Vec::new(),
+                operations: vec![mk_op("login")],
+            },
+            BankVariableSetSpec {
+                slug: "set_b".to_owned(),
+                name: "Set B".to_owned(),
+                description: String::new(),
+                is_builtin: false,
+                variables: Vec::new(),
+                operations: vec![mk_op("login")],
+            },
+        ],
+    };
+    simmock_protocol::validate_bank_spec(&dup_op_cross_set)
+        .expect("cross-set duplicate op key must be allowed");
 }

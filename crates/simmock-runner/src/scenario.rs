@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use simmock_matcher::WsFrameMessage;
 use simmock_protocol::{
-    ApiSpec, EnvironmentSpec, GrpcCallType, ProtocolKind, ScenarioSpec, ScenarioStepKind,
-    ScenarioStepSpec, SimMockProjectEnvelope,
+    bank_var_symbol, ApiSpec, EnvironmentSpec, GrpcCallType, ProtocolKind, ScenarioSpec,
+    ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
 };
 use simmock_template::{
     BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine,
@@ -73,6 +73,10 @@ pub struct ScenarioRunConfig {
     /// or Mock mode). `ScenarioExecutor` never mutates `self.config.project.bank.sets` in place;
     /// callers must apply `report.persistent_mutations` via `apply_mutations_to_sets`.
     pub allow_persistent_writeback: bool,
+    /// When `true`, `SetVar` steps with `target_set_slug: None` default to `"global"`
+    /// (writing `vars["global"]` + flat compatible slot and recording persistent mutation if enabled).
+    /// When `false` (default), `SetVar` writes only to scenario-local scope.
+    pub set_var_default_target_global: bool,
 }
 
 impl fmt::Debug for ScenarioRunConfig {
@@ -88,6 +92,10 @@ impl fmt::Debug for ScenarioRunConfig {
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("has_cancel_rx", &self.cancel_rx.is_some())
             .field("allow_persistent_writeback", &self.allow_persistent_writeback)
+            .field(
+                "set_var_default_target_global",
+                &self.set_var_default_target_global,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -113,7 +121,15 @@ impl ScenarioRunConfig {
             default_timeout_ms: DEFAULT_HTTP_TIMEOUT_MS,
             cancel_rx: None,
             allow_persistent_writeback: false,
+            set_var_default_target_global: false,
         }
+    }
+
+    /// Configures whether `SetVar` steps omitting `target_set_slug` default to `"global"`.
+    #[must_use]
+    pub const fn with_set_var_default_target_global(mut self, enabled: bool) -> Self {
+        self.set_var_default_target_global = enabled;
+        self
     }
 
     /// Overrides the target environment slug.
@@ -288,7 +304,7 @@ impl SecretTracker {
         for set in &project.bank.sets {
             for bank_var in &set.variables {
                 if bank_var.is_secret {
-                    let symbol = bank_variable_symbol(bank_var);
+                    let symbol = bank_var_symbol(bank_var);
                     tracker.keys.insert(symbol.to_owned());
                     tracker.keys.insert(bank_var.key.clone());
                 }
@@ -639,7 +655,7 @@ impl ScenarioExecutor {
         for set in &self.config.project.bank.sets {
             let mut set_obj = Map::new();
             for bank_var in &set.variables {
-                let symbol = bank_variable_symbol(bank_var).to_owned();
+                let symbol = bank_var_symbol(bank_var).to_owned();
                 if bank_var.is_secret {
                     tracker.register_secret_key(symbol.clone(), None);
                     tracker.register_secret_key(bank_var.key.clone(), None);
@@ -1742,24 +1758,18 @@ impl ScenarioExecutor {
             .unwrap_or("")
             .to_owned();
 
-        let Some((owning_set_slug, op)) = self
-            .config
-            .project
-            .bank
-            .sets
-            .iter()
-            .flat_map(|s| s.operations.iter().map(move |o| (s.slug.as_str(), o)))
-            .find(|(_, o)| o.key == op_key)
-        else {
-            let err = tracker.scrub_error(error::scenario_failed(
-                format!("未找到步骤 `{}` 引用的数据银行操作 `{op_key}`", step.id),
-                format!(
-                    "bank operation `{}` referenced by step `{}` was not found",
-                    error::sanitize_ascii(&op_key),
-                    error::sanitize_ascii(&step.id)
-                ),
-            ));
-            return failed_step_outcome(phase, step, op_key, started, err);
+        let op_lookup = resolve_bank_operation(
+            &self.config.project.bank.sets,
+            &op_key,
+            step.operation_set_slug.as_deref(),
+            step.target_set_slug.as_deref(),
+            &step.id,
+        );
+        let (owning_set_slug, op) = match op_lookup {
+            Ok(found) => found,
+            Err(err) => {
+                return failed_step_outcome(phase, step, op_key, started, tracker.scrub_error(err));
+            }
         };
 
         let ds = if op.op_type == simmock_protocol::BankOperationType::HttpCall {
@@ -2005,12 +2015,14 @@ impl ScenarioExecutor {
             }
         };
 
-        apply_var_mutation(
-            vars,
-            step.target_set_slug.as_deref(),
-            &var_name,
-            rendered.clone(),
-        );
+        let effective_target_slug = step
+            .target_set_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.config.set_var_default_target_global.then_some("global"));
+
+        apply_var_mutation(vars, effective_target_slug, &var_name, rendered.clone());
 
         let mut single_extracted = BTreeMap::new();
         single_extracted.insert(var_name.clone(), rendered.clone());
@@ -2018,12 +2030,7 @@ impl ScenarioExecutor {
         let effective_writeback = self.config.allow_persistent_writeback
             && self.config.caller != OutboundCaller::LoadWorker;
         let safe_mutations = if effective_writeback {
-            if let Some(slug) = step
-                .target_set_slug
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(slug) = effective_target_slug {
                 tracker.filter_mutations(vec![CapturedVarMutation {
                     target_set_slug: slug.to_owned(),
                     key: var_name.clone(),
@@ -2403,12 +2410,91 @@ fn apply_var_mutation(
     }
 }
 
-fn bank_variable_symbol(bv: &simmock_protocol::BankVariableSpec) -> &str {
-    let name = bv.name.trim();
-    if name.is_empty() {
-        bv.key.trim()
-    } else {
-        name
+fn resolve_bank_operation<'a>(
+    sets: &'a [simmock_protocol::BankVariableSetSpec],
+    op_key: &str,
+    operation_set_slug: Option<&str>,
+    target_set_slug: Option<&str>,
+    step_id: &str,
+) -> Result<(&'a str, &'a simmock_protocol::BankOperationSpec), BilingualError> {
+    if let Some(explicit_slug) = operation_set_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return sets
+            .iter()
+            .find(|s| s.slug == explicit_slug)
+            .and_then(|s| {
+                s.operations
+                    .iter()
+                    .find(|o| o.key == op_key)
+                    .map(|o| (s.slug.as_str(), o))
+            })
+            .ok_or_else(|| {
+                error::scenario_failed(
+                    format!(
+                        "未在变量集 `{explicit_slug}` 中找到步骤 `{step_id}` 引用的数据银行操作 `{op_key}`"
+                    ),
+                    format!(
+                        "bank operation `{}` referenced by step `{}` was not found in set `{}`",
+                        error::sanitize_ascii(op_key),
+                        error::sanitize_ascii(step_id),
+                        error::sanitize_ascii(explicit_slug)
+                    ),
+                )
+            });
+    }
+
+    if let Some(pref_slug) = target_set_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = sets.iter().find(|s| s.slug == pref_slug).and_then(|s| {
+            s.operations
+                .iter()
+                .find(|o| o.key == op_key)
+                .map(|o| (s.slug.as_str(), o))
+        }) {
+            return Ok(found);
+        }
+    }
+
+    if let Some(found) = sets.iter().find(|s| s.slug == "global").and_then(|s| {
+        s.operations
+            .iter()
+            .find(|o| o.key == op_key)
+            .map(|o| (s.slug.as_str(), o))
+    }) {
+        return Ok(found);
+    }
+
+    let matches: Vec<(&str, &simmock_protocol::BankOperationSpec)> = sets
+        .iter()
+        .flat_map(|s| s.operations.iter().map(move |o| (s.slug.as_str(), o)))
+        .filter(|(_, o)| o.key == op_key)
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok(*single),
+        [] => Err(error::scenario_failed(
+            format!("未找到步骤 `{step_id}` 引用的数据银行操作 `{op_key}`"),
+            format!(
+                "bank operation `{}` referenced by step `{}` was not found",
+                error::sanitize_ascii(op_key),
+                error::sanitize_ascii(step_id)
+            ),
+        )),
+        many => {
+            let slugs: Vec<&str> = many.iter().map(|(slug, _)| *slug).collect();
+            let joined = slugs.join(", ");
+            Err(error::scenario_failed(
+                format!(
+                    "步骤 `{step_id}` 引用的数据银行操作 `{op_key}` 在多个变量集中重复（{joined}），请显式指定 operation_set_slug"
+                ),
+                format!(
+                    "bank operation `{}` referenced by step `{}` is ambiguous across sets ({}); specify operation_set_slug",
+                    error::sanitize_ascii(op_key),
+                    error::sanitize_ascii(step_id),
+                    error::sanitize_ascii(&joined)
+                ),
+            ))
+        }
     }
 }
 
@@ -2993,6 +3079,7 @@ service Commerce {
             kind,
             api_key: None,
             operation_key: None,
+            operation_set_slug: None,
             override_body: None,
             var_name: None,
             value: None,
@@ -3533,6 +3620,7 @@ service Commerce {
                         value: None,
                         is_secret: true,
                         source: "manual".to_owned(),
+                        description: None,
                     }],
                     operations: Vec::new(),
                 }],
@@ -4338,6 +4426,7 @@ service Commerce {
                         value: None,
                         is_secret: true,
                         source: "manual".to_owned(),
+                        description: None,
                     }],
                     operations: Vec::new(),
                 },
@@ -4644,5 +4733,162 @@ service Commerce {
         assert!(!empty_err.zh.contains(leaked) && !empty_err.en.contains(leaked));
 
         executor.close().await;
+    }
+
+    #[tokio::test]
+    async fn set_var_default_target_global_flag_controls_scope_and_writeback() {
+        let project = SimMockProjectEnvelope {
+            format: PROJECT_FORMAT.to_owned(),
+            exported_at: "2026-12-28T00:00:00Z".to_owned(),
+            project: ProjectMeta {
+                code: "set-var-scope".to_owned(),
+                name: "Set Var Scope".to_owned(),
+                description: String::new(),
+                faker_locale: "en_US".to_owned(),
+                base_path: String::new(),
+                default_port: 9000,
+                global_headers: BTreeMap::new(),
+                upstream_proxy: None,
+            },
+            directories: Vec::new(),
+            environments: Vec::new(),
+            apis: Vec::new(),
+            bank: BankSpec {
+                datasources: Vec::new(),
+                sets: vec![simmock_protocol::builtin_global_set_spec()],
+            },
+            scenarios: vec![ScenarioSpec {
+                id: "scn-scope".to_owned(),
+                name: "Scope Test".to_owned(),
+                description: String::new(),
+                variables: BTreeMap::new(),
+                setup_steps: Vec::new(),
+                main_steps: vec![ScenarioStepSpec {
+                    var_name: Some("session_tag".to_owned()),
+                    value: Some(json!("abc")),
+                    ..make_step("s1", ScenarioStepKind::SetVar)
+                }],
+                teardown_steps: Vec::new(),
+            }],
+            load_plans: Vec::new(),
+            assets_manifest: Vec::new(),
+        };
+
+        let scenario = project.scenarios[0].clone();
+
+        // Default false: writes only to scenario-local flat scope, no persistent mutation.
+        let local_exec = ScenarioExecutor::build(
+            ScenarioRunConfig::new(
+                project.clone(),
+                Arc::new(DesktopLocalPolicy::default()),
+                Arc::new(MemorySecretProvider::new(&[])),
+            )
+            .with_allow_persistent_writeback(true),
+        )
+        .await
+        .expect("build local executor");
+        let local_report = local_exec
+            .run_scenario(&scenario.id)
+            .await
+            .expect("run local scenario");
+        assert!(local_report.passed);
+        assert_eq!(local_report.final_vars.get("session_tag"), Some(&json!("abc")));
+        assert!(local_report
+            .final_vars
+            .get("global")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("session_tag"))
+            .is_none());
+        assert!(local_report.persistent_mutations.is_empty());
+        local_exec.close().await;
+
+        // Enabled true: writes to vars.global.<k> + flat slot + records mutation for global.
+        let global_exec = ScenarioExecutor::build(
+            ScenarioRunConfig::new(
+                project,
+                Arc::new(DesktopLocalPolicy::default()),
+                Arc::new(MemorySecretProvider::new(&[])),
+            )
+            .with_allow_persistent_writeback(true)
+            .with_set_var_default_target_global(true),
+        )
+        .await
+        .expect("build global executor");
+        let global_report = global_exec
+            .run_scenario(&scenario.id)
+            .await
+            .expect("run global scenario");
+        assert!(global_report.passed);
+        assert_eq!(global_report.final_vars.get("session_tag"), Some(&json!("abc")));
+        assert_eq!(
+            global_report
+                .final_vars
+                .get("global")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("session_tag")),
+            Some(&json!("abc"))
+        );
+        assert_eq!(global_report.persistent_mutations.len(), 1);
+        assert_eq!(global_report.persistent_mutations[0].target_set_slug, "global");
+        assert_eq!(global_report.persistent_mutations[0].key, "session_tag");
+        global_exec.close().await;
+    }
+
+    #[test]
+    fn resolve_bank_operation_honors_explicit_target_global_and_rejects_ambiguity() {
+        let mk_op = |key: &str| BankOperationSpec {
+            key: key.to_owned(),
+            name: key.to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: None,
+            timeout_ms: 1000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: Vec::new(),
+        };
+        let sets = vec![
+            BankVariableSetSpec {
+                slug: "set_a".to_owned(),
+                name: "Set A".to_owned(),
+                description: String::new(),
+                is_builtin: false,
+                variables: Vec::new(),
+                operations: vec![mk_op("dup_op"), mk_op("only_a")],
+            },
+            BankVariableSetSpec {
+                slug: "set_b".to_owned(),
+                name: "Set B".to_owned(),
+                description: String::new(),
+                is_builtin: false,
+                variables: Vec::new(),
+                operations: vec![mk_op("dup_op")],
+            },
+        ];
+
+        assert_eq!(
+            resolve_bank_operation(&sets, "dup_op", Some("set_b"), None, "s1")
+                .unwrap()
+                .0,
+            "set_b"
+        );
+        assert_eq!(
+            resolve_bank_operation(&sets, "dup_op", None, Some("set_a"), "s1")
+                .unwrap()
+                .0,
+            "set_a"
+        );
+        assert_eq!(
+            resolve_bank_operation(&sets, "only_a", None, None, "s1")
+                .unwrap()
+                .0,
+            "set_a"
+        );
+        let ambig = resolve_bank_operation(&sets, "dup_op", None, None, "s1")
+            .expect_err("ambiguous op across sets must error");
+        assert!(ambig.en.contains("operation_set_slug"), "en={}", ambig.en);
     }
 }
