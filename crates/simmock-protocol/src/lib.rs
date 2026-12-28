@@ -5,6 +5,7 @@ pub mod codegen;
 pub mod exchange;
 pub mod importers;
 pub mod model;
+pub mod secret_scanner;
 pub mod sync;
 pub mod validate;
 
@@ -42,6 +43,7 @@ pub use model::{
     WsFrameType, WsIntervalPushSpec, WsOnMessageRule, WsRulesSpec, BANK_SET_RESERVED_SLUGS,
     LOAD_REPORT_FORMAT, PROJECT_FORMAT,
 };
+pub use secret_scanner::validate_saved_request_local_storage;
 pub use validate::{
     contains_pem_private_key_in_json, contains_pem_private_key_in_str,
     contains_smp_or_smu_token_in_json, contains_smp_or_smu_token_in_str,

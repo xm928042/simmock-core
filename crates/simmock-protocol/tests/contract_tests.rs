@@ -1508,12 +1508,19 @@ fn personal_secret_scanners_detect_bypasses_and_stay_linear() {
     assert_eq!(strip_auth_scheme_prefixes("Digest   "), "");
     assert_eq!(strip_auth_scheme_prefixes("Token  ${env.T}"), "${env.T}");
 
-    assert!(contains_smp_or_smu_token_in_str("smp_abcd1234"));
-    assert!(contains_smp_or_smu_token_in_str("前缀smu_9876xyz"));
+    let smp_44 = format!("smp_{}", "a".repeat(40));
+    let smu_44 = format!("smu_{}", "9".repeat(40));
+    assert!(contains_smp_or_smu_token_in_str(&smp_44));
+    assert!(contains_smp_or_smu_token_in_str(&format!("前缀{smu_44}")));
     assert!(!contains_smp_or_smu_token_in_str("smp_12"));
-    assert!(!contains_smp_or_smu_token_in_str("xsmp_abcd1234"));
+    assert!(!contains_smp_or_smu_token_in_str("smp_abcd1234"));
+    assert!(!contains_smp_or_smu_token_in_str("smp_tokens"));
+    assert!(!contains_smp_or_smu_token_in_str("smp_client_stats"));
+    assert!(!contains_smp_or_smu_token_in_str(&format!("x{smp_44}")));
+    let mut nested_key_map = serde_json::Map::new();
+    nested_key_map.insert(smp_44.clone(), json!("ok"));
     assert!(contains_smp_or_smu_token_in_json(&json!({
-        "nested": [{ "smp_key_9999": "ok" }]
+        "nested": [serde_json::Value::Object(nested_key_map)]
     })));
 
     assert!(contains_pem_private_key_in_str(
