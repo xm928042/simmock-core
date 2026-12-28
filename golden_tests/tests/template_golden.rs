@@ -885,3 +885,134 @@ fn vars_expand_golden_suite_executes_every_case() {
         }
     }
 }
+
+#[test]
+fn multi_bank_set_same_var_isolation_golden() {
+    let mut engine = TemplateEngine::new().with_locale("zh_CN").with_seed(2026);
+
+    // Same variable key `token` lives independently under distinct bank sets `test` and `uat`.
+    let ctx = json!({
+        "vars": {
+            "test": {
+                "token": "TEST_TOK",
+                "auth": "Bearer ${vars.test.token}",
+                "cross_ref": "${vars.uat.token}",
+                "chain": "${vars.uat.mid}"
+            },
+            "uat": {
+                "token": "UAT_TOK",
+                "auth": "Bearer ${vars.uat.token}",
+                "mid": "uat-${vars.staging.leaf}"
+            },
+            "staging": {
+                "leaf": "STAGE_LEAF"
+            }
+        }
+    });
+
+    assert_eq!(
+        engine
+            .render_string("${vars.test.token}", &ctx)
+            .expect("vars.test.token must resolve"),
+        json!("TEST_TOK")
+    );
+    assert_eq!(
+        engine
+            .render_string("${vars.uat.token}", &ctx)
+            .expect("vars.uat.token must resolve"),
+        json!("UAT_TOK")
+    );
+
+    let expanded = engine
+        .expand_context_vars(
+            &ctx,
+            simmock_template::VarExpandOptions {
+                max_depth: simmock_template::DEFAULT_MAX_VAR_EXPAND_DEPTH,
+                strict: true,
+            },
+        )
+        .expect("recursive cross-set expansion must succeed");
+
+    assert_eq!(expanded["vars"]["test"]["token"], json!("TEST_TOK"));
+    assert_eq!(expanded["vars"]["uat"]["token"], json!("UAT_TOK"));
+    assert_eq!(expanded["vars"]["test"]["auth"], json!("Bearer TEST_TOK"));
+    assert_eq!(expanded["vars"]["uat"]["auth"], json!("Bearer UAT_TOK"));
+    assert_eq!(expanded["vars"]["test"]["cross_ref"], json!("UAT_TOK"));
+    assert_eq!(expanded["vars"]["test"]["chain"], json!("uat-STAGE_LEAF"));
+
+    // Expanded values remain strictly isolated per set namespace during template rendering.
+    assert_eq!(
+        engine
+            .render_string("${vars.test.auth}|${vars.uat.auth}", &expanded)
+            .expect("combined isolated render must succeed"),
+        json!("Bearer TEST_TOK|Bearer UAT_TOK")
+    );
+
+    // Cross-set circular dependency must fail fast with bilingual template.var_cycle_detected.
+    let cycle_ctx = json!({
+        "vars": {
+            "test": {
+                "token": "${vars.uat.token}"
+            },
+            "uat": {
+                "token": "${vars.test.token}"
+            }
+        }
+    });
+    let cycle_err = engine
+        .expand_context_vars(
+            &cycle_ctx,
+            simmock_template::VarExpandOptions {
+                max_depth: simmock_template::DEFAULT_MAX_VAR_EXPAND_DEPTH,
+                strict: true,
+            },
+        )
+        .expect_err("cross-set cycle must return error");
+    assert_eq!(cycle_err.code, "template.var_cycle_detected");
+    assert_bilingual_non_empty("multi_bank_set_cross_cycle", &cycle_err);
+    assert!(
+        cycle_err.zh.contains("vars.test.token") && cycle_err.zh.contains("vars.uat.token"),
+        "zh cycle diagnostic should name both sets: {}",
+        cycle_err.zh
+    );
+    assert!(
+        cycle_err.en.contains("vars.test.token") && cycle_err.en.contains("vars.uat.token"),
+        "en cycle diagnostic should name both sets: {}",
+        cycle_err.en
+    );
+}
+
+#[test]
+fn vars_interface_removed_golden() {
+    let mut engine = TemplateEngine::new().with_locale("zh_CN").with_seed(2026);
+    let ctx = json!({
+        "interface": {
+            "token": "TOP_LEVEL_IFACE_TOK"
+        },
+        "vars": {
+            "test": {
+                "token": "TEST_TOK"
+            }
+        }
+    });
+
+    for expr in ["${vars.interface.token}", "${vars.interface}"] {
+        let err_val = engine
+            .render_string(expr, &ctx)
+            .expect_err(&format!("{expr} must fail as undefined variable"));
+        assert_eq!(
+            err_val.code, "template.undefined_variable",
+            "render_string({expr}) returned unexpected code: {err_val:?}"
+        );
+        assert_bilingual_non_empty(expr, &err_val);
+
+        let err_text = engine
+            .render_text(expr, &ctx)
+            .expect_err(&format!("render_text({expr}) must fail as undefined variable"));
+        assert_eq!(
+            err_text.code, "template.undefined_variable",
+            "render_text({expr}) returned unexpected code: {err_text:?}"
+        );
+        assert_bilingual_non_empty(expr, &err_text);
+    }
+}

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use golden_tests::{assert_no_version_markers, load_fixture_array};
 use serde_json::{json, Value};
@@ -6,16 +6,20 @@ use simmock_matcher::{MatchMode, MatchType};
 use simmock_protocol::codegen::contains_forbidden_version_token;
 use simmock_protocol::{
     api_canonical_sha256, bank_datasource_canonical_sha256, bank_set_canonical_sha256,
-    canonical_sha256, classify_three_way, compute_project_sync_plan, detect_import_format,
-    environment_canonical_sha256, export_api_to_curl, export_native_json, export_openapi_json,
-    export_openapi_yaml, export_postman_collection, export_proto, import_auto, import_curl,
-    import_har, import_native_json, import_openapi, import_postman_collection,
-    import_postman_environment, import_proto, load_plan_canonical_sha256, parse_curl,
-    project_canonical_sha256, scenario_canonical_sha256, validate_project_secrets, ApiSpec,
-    AssetKind, BankSpec, BankVariableSetSpec, DataSourceSpec, DataSourceType, EnvVariableSpec,
-    EnvironmentScope, EnvironmentSpec, GrpcCallType, ImportFormat, ImportOptions,
-    ImportWarningSeverity, LoadPlanSpec, LoadProfileMode, LoadProfileSpec, ProjectMeta,
-    ProtocolKind, ScenarioSpec, SimMockProjectEnvelope, SyncAction, SyncConflictStatus,
+    canonical_sha256, classify_three_way, compute_personal_sync_plan, compute_project_sync_plan,
+    detect_import_format, environment_canonical_sha256, export_api_to_curl, export_native_json,
+    export_openapi_json, export_openapi_yaml, export_postman_collection, export_proto,
+    import_auto, import_curl, import_har, import_native_json, import_openapi,
+    import_postman_collection, import_postman_environment, import_proto,
+    load_plan_canonical_sha256, parse_curl, plan_personal_three_way_actions,
+    project_canonical_sha256, saved_request_canonical_sha256, scenario_canonical_sha256,
+    validate_project_secrets, ApiSpec, AssetKind, BankHttpConfigSpec, BankHttpFormFieldSpec,
+    BankOperationSpec, BankOperationType, BankSpec, BankVariableSetSpec, BankVariableSpec,
+    CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvVariableSpec, EnvironmentScope,
+    EnvironmentSpec, GrpcCallType, ImportFormat, ImportOptions, ImportWarningSeverity,
+    LoadPlanSpec, LoadProfileMode, LoadProfileSpec, PersonalMergeAction, PersonalMergeInput,
+    PersonalSpaceEnvelope, ProjectMeta, ProtocolKind, RequestAuthKind, RequestAuthSpec,
+    SavedRequestSpec, ScenarioSpec, SimMockProjectEnvelope, SyncAction, SyncConflictStatus,
     SyncEntityKind, PROJECT_FORMAT,
 };
 use simmock_template::BilingualError;
@@ -1183,5 +1187,363 @@ fn import_auto_all_six_formats_and_jmx_rejection_golden() {
         "jmx_import_native",
         &import_native_json(jmx_payload).expect_err("import_native_json must reject JMX"),
         "protocol.unsupported_format_jmx",
+    );
+}
+
+#[test]
+fn http_call_extended_and_personal_space_roundtrip_golden() {
+    let op = BankOperationSpec {
+        key: "fetch_session_token".to_owned(),
+        name: "Fetch Session Token".to_owned(),
+        op_type: BankOperationType::HttpCall,
+        datasource_key: String::new(),
+        sql_text: None,
+        redis_command: None,
+        redis_args: None,
+        http_config: Some(BankHttpConfigSpec {
+            method: "POST".to_owned(),
+            url: "${env.AUTH_BASE}/oauth/token".to_owned(),
+            query: BTreeMap::from([
+                ("scope".to_owned(), "read write".to_owned()),
+                ("tenant".to_owned(), "acme".to_owned()),
+            ]),
+            headers: BTreeMap::from([
+                ("X-Client".to_owned(), "simmock-core".to_owned()),
+                ("Accept".to_owned(), "application/json".to_owned()),
+            ]),
+            body_format: Some("urlencoded".to_owned()),
+            body: Some("{\"fallback\":true}".to_owned()),
+            form_data: vec![BankHttpFormFieldSpec {
+                key: "note".to_owned(),
+                value: "golden".to_owned(),
+                enabled: true,
+                is_file: false,
+                file_path: None,
+            }],
+            urlencoded: BTreeMap::from([
+                ("grant_type".to_owned(), "client_credentials".to_owned()),
+                ("audience".to_owned(), "orders".to_owned()),
+            ]),
+            timeout_ms: Some(15_000),
+            follow_redirects: true,
+        }),
+        timeout_ms: 15_000,
+        max_rows: None,
+        is_write: false,
+        capture_rules: vec![CaptureRuleSpec {
+            var: "token".to_owned(),
+            path: "$.access_token".to_owned(),
+            regex: Some(r"^(tok_[a-z0-9]+)$".to_owned()),
+            target_set_slug: Some("uat".to_owned()),
+        }],
+    };
+
+    let op_json = serde_json::to_string(&op).expect("serialize extended BankOperationSpec");
+    let op_val: Value = serde_json::from_str(&op_json).expect("parse serialized op JSON");
+    assert_eq!(op_val["http_config"]["query"]["tenant"], json!("acme"));
+    assert_eq!(op_val["http_config"]["body_format"], json!("urlencoded"));
+    assert_eq!(op_val["http_config"]["form_data"][0]["key"], json!("note"));
+    assert_eq!(
+        op_val["http_config"]["urlencoded"]["grant_type"],
+        json!("client_credentials")
+    );
+    assert_eq!(op_val["http_config"]["timeout_ms"], json!(15_000));
+    assert_eq!(op_val["http_config"]["follow_redirects"], json!(true));
+    let op_roundtrip: BankOperationSpec =
+        serde_json::from_str(&op_json).expect("deserialize extended BankOperationSpec");
+    assert_eq!(op_roundtrip, op, "extended HttpCall roundtrip must preserve every field");
+
+    let saved_req = SavedRequestSpec {
+        id: "req-multi-proto".to_owned(),
+        folder_path: "/protocols".to_owned(),
+        protocol: ProtocolKind::Graphql,
+        method: "POST".to_owned(),
+        url: "${env.API_BASE}/graphql".to_owned(),
+        name: "Multi-Protocol Request".to_owned(),
+        description: "Preserves non-HTTP fields across personal space sync".to_owned(),
+        headers: BTreeMap::from([("Content-Type".to_owned(), "application/json".to_owned())]),
+        query: BTreeMap::from([("trace".to_owned(), "enabled".to_owned())]),
+        body_mode: "graphql".to_owned(),
+        body: Some("{\"query\":\"{ ping }\"}".to_owned()),
+        binary_file_path: Some("/local/device/sample.bin".to_owned()),
+        graphql_query: Some("query FetchOrder($id: ID!) { order(id: $id) { id status } }".to_owned()),
+        graphql_variables: Some(json!({ "id": "ord-42" })),
+        grpc_message_json: Some("{\"order_id\":\"ord-42\"}".to_owned()),
+        grpc_metadata: BTreeMap::from([("x-grpc-tenant".to_owned(), "acme".to_owned())]),
+        ws_send_text: Some("{\"event\":\"subscribe\",\"channel\":\"orders\"}".to_owned()),
+        multipart_fields: vec![json!({ "key": "meta", "value": "golden", "enabled": true })],
+        path_params: BTreeMap::from([("orderId".to_owned(), "ord-42".to_owned())]),
+        extract_rules: vec![json!({ "var": "order_status", "path": "$.data.order.status" })],
+        settings: Some(json!({ "timeout_ms": 8000, "follow_redirects": false })),
+        auth: RequestAuthSpec {
+            kind: RequestAuthKind::Bearer,
+            token: Some("${vars.uat.token}".to_owned()),
+            username: None,
+            password: None,
+            api_key_name: None,
+            api_key_value: None,
+            api_key_in: None,
+        },
+        pre_steps: Vec::new(),
+        post_steps: Vec::new(),
+        assertions: Vec::new(),
+        sort_order: 3,
+    };
+
+    let envelope = PersonalSpaceEnvelope {
+        requests: vec![saved_req.clone()],
+        environments: vec![sync_sample_env(
+            "personal-uat",
+            EnvironmentScope::Server,
+            "https://uat.example.com",
+        )],
+        bank: BankSpec {
+            datasources: Vec::new(),
+            sets: vec![BankVariableSetSpec {
+                slug: "uat".to_owned(),
+                name: "UAT".to_owned(),
+                description: "UAT credentials metadata".to_owned(),
+                is_builtin: false,
+                variables: Vec::new(),
+                operations: vec![op],
+            }],
+        },
+        updated_at: "2026-12-28T00:00:00Z".to_owned(),
+    };
+
+    let env_json =
+        serde_json::to_string(&envelope).expect("serialize PersonalSpaceEnvelope");
+    let env_val: Value = serde_json::from_str(&env_json).expect("parse serialized envelope JSON");
+    let req_val = &env_val["requests"][0];
+    for field in [
+        "graphql_query",
+        "graphql_variables",
+        "grpc_message_json",
+        "grpc_metadata",
+        "ws_send_text",
+        "multipart_fields",
+        "path_params",
+        "extract_rules",
+        "settings",
+    ] {
+        assert!(
+            req_val.get(field).is_some_and(|v| !v.is_null()),
+            "serialized SavedRequestSpec must retain `{field}`"
+        );
+    }
+
+    let env_roundtrip: PersonalSpaceEnvelope =
+        serde_json::from_str(&env_json).expect("deserialize PersonalSpaceEnvelope");
+    assert_eq!(
+        env_roundtrip, envelope,
+        "PersonalSpaceEnvelope roundtrip must lose zero fields"
+    );
+
+    let hash_first =
+        saved_request_canonical_sha256(&saved_req).expect("saved_request_canonical_sha256");
+    let hash_second =
+        saved_request_canonical_sha256(&saved_req).expect("repeat saved_request_canonical_sha256");
+    let hash_roundtrip = saved_request_canonical_sha256(&env_roundtrip.requests[0])
+        .expect("roundtrip saved_request_canonical_sha256");
+    assert_hex_sha256("saved_request_canonical", &hash_first);
+    assert_eq!(hash_first, hash_second, "canonical hash must be deterministic");
+    assert_eq!(hash_first, hash_roundtrip, "canonical hash must survive JSON roundtrip");
+
+    // Device-local binary_file_path must not alter canonical hash.
+    let mut moved_local_file = saved_req.clone();
+    moved_local_file.binary_file_path = Some("/other/machine/sample.bin".to_owned());
+    assert_eq!(
+        saved_request_canonical_sha256(&moved_local_file).unwrap(),
+        hash_first,
+        "binary_file_path must be excluded from saved_request_canonical_sha256"
+    );
+
+    // Non-HTTP protocol fields MUST participate in canonical hash.
+    let mut edited_gql = saved_req;
+    edited_gql.graphql_query = Some("query FetchOrder($id: ID!) { order(id: $id) { id } }".to_owned());
+    assert_ne!(
+        saved_request_canonical_sha256(&edited_gql).unwrap(),
+        hash_first,
+        "editing graphql_query must alter saved_request_canonical_sha256"
+    );
+}
+
+#[test]
+fn bank_set_canonical_hash_and_personal_three_way_golden() {
+    let bank_set = BankVariableSetSpec {
+        slug: "uat_auth".to_owned(),
+        name: "UAT Auth".to_owned(),
+        description: "Shared UAT authentication variable set".to_owned(),
+        is_builtin: false,
+        variables: vec![BankVariableSpec {
+            key: "token".to_owned(),
+            name: "token".to_owned(),
+            value: None,
+            is_secret: true,
+            source: "extracted".to_owned(),
+            description: Some("Session bearer token".to_owned()),
+        }],
+        operations: vec![BankOperationSpec {
+            key: "refresh".to_owned(),
+            name: "Refresh Token".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "POST".to_owned(),
+                url: "${env.AUTH_BASE}/refresh".to_owned(),
+                query: BTreeMap::from([("mode".to_owned(), "silent".to_owned())]),
+                headers: BTreeMap::new(),
+                body_format: Some("urlencoded".to_owned()),
+                body: None,
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::from([("grant_type".to_owned(), "refresh_token".to_owned())]),
+                timeout_ms: Some(10_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 10_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: Vec::new(),
+        }],
+    };
+
+    let set_hash_a = bank_set_canonical_sha256(&bank_set).expect("bank_set_canonical_sha256");
+    let set_hash_b =
+        bank_set_canonical_sha256(&bank_set).expect("repeat bank_set_canonical_sha256");
+    assert_hex_sha256("bank_set_canonical", &set_hash_a);
+    assert_eq!(set_hash_a, set_hash_b, "bank_set hash must be stable and idempotent");
+
+    let roundtrip_set: BankVariableSetSpec =
+        serde_json::from_str(&serde_json::to_string(&bank_set).unwrap()).unwrap();
+    assert_eq!(
+        bank_set_canonical_sha256(&roundtrip_set).unwrap(),
+        set_hash_a,
+        "bank_set hash must survive JSON roundtrip"
+    );
+
+    let mut desc_changed = bank_set.clone();
+    desc_changed.description = "Updated UAT authentication variable set".to_owned();
+    assert_ne!(
+        bank_set_canonical_sha256(&desc_changed).unwrap(),
+        set_hash_a,
+        "changing BankVariableSetSpec.description must change bank_set_canonical_sha256"
+    );
+
+    // Verify `bank_ds:<key>` and `bank_set:<slug>` entity key conventions in personal sync plan.
+    let space = PersonalSpaceEnvelope {
+        requests: Vec::new(),
+        environments: Vec::new(),
+        bank: BankSpec {
+            datasources: vec![DataSourceSpec {
+                key: "ds-qa-pg".to_owned(),
+                name: "QA PG".to_owned(),
+                scope: EnvironmentScope::Server,
+                managed_by_server: true,
+                db_type: DataSourceType::Postgres,
+                host: "<server-managed>".to_owned(),
+                port: None,
+                database_name: "qa_db".to_owned(),
+                username: String::new(),
+                secret_ref: Some("server-preset://qa-pg".to_owned()),
+                is_enabled: true,
+            }],
+            sets: vec![bank_set],
+        },
+        updated_at: "2026-12-28T00:00:00Z".to_owned(),
+    };
+    let base_hashes = BTreeMap::from([
+        (
+            "bank_ds:ds-qa-pg".to_owned(),
+            bank_datasource_canonical_sha256(&space.bank.datasources[0]).unwrap(),
+        ),
+        ("bank_set:uat_auth".to_owned(), set_hash_a.clone()),
+    ]);
+    let plan = compute_personal_sync_plan(&base_hashes, &space, &space)
+        .expect("compute_personal_sync_plan must succeed");
+    let ds_item = plan
+        .items
+        .iter()
+        .find(|i| i.entity_key == "bank_ds:ds-qa-pg")
+        .expect("expected bank_ds:<key> entity key");
+    assert_eq!(ds_item.kind, SyncEntityKind::BankDatasource);
+    assert!(ds_item.readonly_server_managed);
+    assert_eq!(ds_item.status, SyncConflictStatus::Unchanged);
+    assert_eq!(ds_item.action, SyncAction::Skip);
+
+    let set_item = plan
+        .items
+        .iter()
+        .find(|i| i.entity_key == "bank_set:uat_auth")
+        .expect("expected bank_set:<slug> entity key");
+    assert_eq!(set_item.kind, SyncEntityKind::BankSet);
+    assert!(!set_item.readonly_server_managed);
+    assert_eq!(set_item.status, SyncConflictStatus::Unchanged);
+    assert_eq!(set_item.action, SyncAction::Skip);
+
+    // Verify full `plan_personal_three_way_actions` matrix including tombstones.
+    let merge_input = PersonalMergeInput {
+        base: BTreeMap::from([
+            ("bank_set:unchanged".to_owned(), "b0".to_owned()),
+            ("bank_set:converged".to_owned(), "b0".to_owned()),
+            ("bank_set:remote_edit".to_owned(), "b0".to_owned()),
+            ("bank_set:local_edit".to_owned(), "b0".to_owned()),
+            ("bank_set:conflict".to_owned(), "b0".to_owned()),
+            ("bank_set:remote_tombstone_clean".to_owned(), "b0".to_owned()),
+            ("bank_set:remote_tombstone_dirty".to_owned(), "b0".to_owned()),
+            ("bank_set:remote_tombstone_both_absent".to_owned(), "b0".to_owned()),
+        ]),
+        local: BTreeMap::from([
+            ("bank_set:unchanged".to_owned(), "b0".to_owned()),
+            ("bank_set:converged".to_owned(), "c1".to_owned()),
+            ("bank_set:remote_edit".to_owned(), "b0".to_owned()),
+            ("bank_set:local_edit".to_owned(), "l1".to_owned()),
+            ("bank_set:conflict".to_owned(), "l1".to_owned()),
+            ("bank_set:remote_tombstone_clean".to_owned(), "b0".to_owned()),
+            ("bank_set:remote_tombstone_dirty".to_owned(), "l1".to_owned()),
+            ("bank_set:local_added".to_owned(), "la".to_owned()),
+            ("bank_set:remote_tombstone_local_added".to_owned(), "la".to_owned()),
+        ]),
+        remote: BTreeMap::from([
+            ("bank_set:unchanged".to_owned(), "b0".to_owned()),
+            ("bank_set:converged".to_owned(), "c1".to_owned()),
+            ("bank_set:remote_edit".to_owned(), "r1".to_owned()),
+            ("bank_set:local_edit".to_owned(), "b0".to_owned()),
+            ("bank_set:conflict".to_owned(), "r1".to_owned()),
+            ("bank_set:remote_added".to_owned(), "ra".to_owned()),
+        ]),
+        remote_deleted: BTreeSet::from([
+            "bank_set:remote_tombstone_clean".to_owned(),
+            "bank_set:remote_tombstone_dirty".to_owned(),
+            "bank_set:remote_tombstone_both_absent".to_owned(),
+            "bank_set:remote_tombstone_local_added".to_owned(),
+        ]),
+    };
+
+    let actions = plan_personal_three_way_actions(&merge_input);
+    assert_eq!(actions["bank_set:unchanged"], PersonalMergeAction::Skip);
+    assert_eq!(actions["bank_set:converged"], PersonalMergeAction::Skip);
+    assert_eq!(actions["bank_set:remote_edit"], PersonalMergeAction::TakeRemote);
+    assert_eq!(actions["bank_set:local_edit"], PersonalMergeAction::TakeLocal);
+    assert_eq!(actions["bank_set:conflict"], PersonalMergeAction::NeedsResolution);
+    assert_eq!(
+        actions["bank_set:remote_tombstone_clean"],
+        PersonalMergeAction::TakeRemote
+    );
+    assert_eq!(
+        actions["bank_set:remote_tombstone_dirty"],
+        PersonalMergeAction::NeedsResolution
+    );
+    assert_eq!(
+        actions["bank_set:remote_tombstone_both_absent"],
+        PersonalMergeAction::Skip
+    );
+    assert_eq!(actions["bank_set:local_added"], PersonalMergeAction::TakeLocal);
+    assert_eq!(actions["bank_set:remote_added"], PersonalMergeAction::TakeRemote);
+    assert_eq!(
+        actions["bank_set:remote_tombstone_local_added"],
+        PersonalMergeAction::NeedsResolution
     );
 }
