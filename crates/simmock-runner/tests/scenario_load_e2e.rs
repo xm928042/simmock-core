@@ -819,7 +819,7 @@ async fn three_phase_multiproto_sqlite_scenario_e2e_and_junit_xml() {
     };
 
     let secrets: Arc<dyn SecretProvider> = Arc::new(MapSecretProvider::from_pairs(&[(
-        "env/local-e2e/API_TOKEN",
+        "project/multiproto-e2e/env/local-e2e/API_TOKEN",
         secret_token,
     )]));
 

@@ -109,6 +109,9 @@ struct MockServeArgs {
     /// Bind on all interfaces (0.0.0.0) for LAN access instead of loopback only.
     #[arg(long)]
     lan: bool,
+    /// Allow resolving mock secret variables from process environment variables (disabled by default).
+    #[arg(long)]
+    allow_env_secrets: bool,
 }
 
 #[derive(Debug, Args)]
@@ -581,10 +584,15 @@ async fn execute_mock_serve(args: &MockServeArgs) -> Result<CliOutcome, Bilingua
     };
     let bind_addr = SocketAddr::new(IpAddr::V4(ip), args.port);
 
-    let cfg = MockServerConfig::new(ws.project, Arc::new(DesktopLocalPolicy::default()))
+    let mut cfg = MockServerConfig::new(ws.project, Arc::new(DesktopLocalPolicy::default()))
         .with_bind_addr(bind_addr)
         .with_asset_root(ws.workspace_dir)
         .with_proto_sources(ws.proto_sources);
+    if args.allow_env_secrets {
+        cfg = cfg
+            .with_secrets(Arc::new(EnvSecretProvider))
+            .with_resolve_mock_secrets(true);
+    }
 
     let handle = MockServerHandle::start(cfg).await?;
 

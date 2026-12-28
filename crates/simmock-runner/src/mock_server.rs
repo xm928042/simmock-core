@@ -157,6 +157,12 @@ pub struct MockServerConfig {
     pub traffic_tx: Option<mpsc::Sender<MockTrafficEvent>>,
     /// Optional active environment slug overriding the default `is_default` environment.
     pub active_env_slug: Option<String>,
+    /// Optional runtime secret provider injected into mock request resolution when enabled.
+    pub secrets: Option<Arc<dyn SecretProvider>>,
+    /// Enables per-request secret resolution via `secrets` (default `false` for security isolation).
+    pub resolve_mock_secrets: bool,
+    /// Allows `is_write = true` DB/Redis steps during Mock pre/post pipelines (default `false`).
+    pub allow_write_steps: bool,
 }
 
 impl fmt::Debug for MockServerConfig {
@@ -169,6 +175,9 @@ impl fmt::Debug for MockServerConfig {
             .field("inline_assets_count", &self.inline_assets.len())
             .field("has_traffic_tx", &self.traffic_tx.is_some())
             .field("active_env_slug", &self.active_env_slug)
+            .field("has_secrets", &self.secrets.is_some())
+            .field("resolve_mock_secrets", &self.resolve_mock_secrets)
+            .field("allow_write_steps", &self.allow_write_steps)
             .finish_non_exhaustive()
     }
 }
@@ -186,6 +195,9 @@ impl MockServerConfig {
             inline_assets: BTreeMap::new(),
             traffic_tx: None,
             active_env_slug: None,
+            secrets: None,
+            resolve_mock_secrets: false,
+            allow_write_steps: false,
         }
     }
 
@@ -228,6 +240,27 @@ impl MockServerConfig {
     #[must_use]
     pub fn with_active_env(mut self, slug: impl Into<String>) -> Self {
         self.active_env_slug = Some(slug.into());
+        self
+    }
+
+    /// Injects a runtime [`SecretProvider`] for Mock request execution.
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Arc<dyn SecretProvider>) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    /// Enables or disables resolving secret variables during Mock requests (default `false`).
+    #[must_use]
+    pub const fn with_resolve_mock_secrets(mut self, enabled: bool) -> Self {
+        self.resolve_mock_secrets = enabled;
+        self
+    }
+
+    /// Enables or disables executing `is_write = true` DB/Redis steps during Mock requests (default `false`).
+    #[must_use]
+    pub const fn with_allow_write_steps(mut self, enabled: bool) -> Self {
+        self.allow_write_steps = enabled;
         self
     }
 }
@@ -517,7 +550,7 @@ impl MockServerHandle {
             port: local_addr.port(),
             snapshot: RwLock::new(Arc::new(initial_snapshot)),
             outbound_policy: config.outbound_policy,
-            secrets: None,
+            secrets: config.secrets,
             allow_persistent_writeback: false,
             asset_root: config.asset_root,
             inline_assets,

@@ -1185,6 +1185,58 @@ pub async fn run_distributed_load_plan(
 /// # Errors
 ///
 /// Returns [`BilingualError`] if `endpoints` is empty, URLs fail outbound policy, or execution fails.
+/// Checks whether a project contains `is_secret = true` variables with locally resolved values
+/// that will be stripped/isolated when dispatching work to remote gRPC workers.
+pub async fn detect_distributed_secret_isolation_warnings(
+    project: &SimMockProjectEnvelope,
+    active_env_slug: Option<&str>,
+    secret_provider: &dyn SecretProvider,
+) -> Vec<BilingualError> {
+    let mut isolated_refs: Vec<String> = Vec::new();
+    let code = Some(project.project.code.as_str());
+
+    let selected_env = active_env_slug
+        .and_then(|slug| project.environments.iter().find(|e| e.slug == slug))
+        .or_else(|| project.environments.iter().find(|e| e.is_default))
+        .or_else(|| project.environments.first());
+    if let Some(env) = selected_env {
+        for var in &env.variables {
+            if var.is_secret {
+                let sref = simmock_protocol::env_secret_ref("project", code, &env.slug, &var.key);
+                if matches!(secret_provider.get_secret(&sref).await, Ok(Some(v)) if !v.is_empty()) {
+                    isolated_refs.push(format!("env.{}.{}", env.slug, var.key));
+                }
+            }
+        }
+    }
+
+    for set in &project.bank.sets {
+        for var in &set.variables {
+            if var.is_secret {
+                let sref =
+                    simmock_protocol::bank_set_secret_ref("project", code, &set.slug, &var.key);
+                if matches!(secret_provider.get_secret(&sref).await, Ok(Some(v)) if !v.is_empty()) {
+                    isolated_refs.push(format!("bank.{}.{}", set.slug, var.key));
+                }
+            }
+        }
+    }
+
+    if isolated_refs.is_empty() {
+        return Vec::new();
+    }
+    let joined = isolated_refs.join(", ");
+    vec![BilingualError::new(
+        "runner.distributed_secrets_isolated",
+        format!(
+            "检测到项目包含已解析的本地密钥变量（{joined}）；远程 Worker 默认隔离密钥且不会接收本地明文值"
+        ),
+        format!(
+            "Detected locally resolved secret variables ({joined}); remote workers isolate secrets by default and will not receive local plaintext values"
+        ),
+    )]
+}
+
 pub async fn run_distributed_remote_load_plan(
     config: LoadControllerConfig,
     endpoints: &[RemoteWorkerEndpoint],
@@ -1194,6 +1246,28 @@ pub async fn run_distributed_remote_load_plan(
             "启用分布式远端压测时至少需要 1 个 Worker 地址",
             "distributed remote load plan requires at least 1 endpoint",
         ));
+    }
+
+    let env_slug = config
+        .project
+        .load_plans
+        .iter()
+        .find(|p| p.id == config.plan_id)
+        .map(|p| p.target_env_slug.as_str());
+    let warnings = detect_distributed_secret_isolation_warnings(
+        &config.project,
+        env_slug,
+        config.secret_provider.as_ref(),
+    )
+    .await;
+    for warning in &warnings {
+        let notice = serde_json::json!({
+            "level": "warning",
+            "code": warning.code,
+            "zh": warning.zh,
+            "en": warning.en,
+        });
+        eprintln!("{notice}");
     }
 
     let policy = Arc::clone(&config.outbound_policy);
@@ -1964,5 +2038,69 @@ mod tests {
         let err = validate_grpc_response_preamble(404, &headers)
             .expect_err("404 HTML must fail before frame decoding");
         assert!(err.en.contains("gRPC error status 12"), "got: {}", err.en);
+    }
+
+    #[tokio::test]
+    async fn distributed_preflight_warns_when_local_secret_exists() {
+        use simmock_protocol::{
+            BankSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, ProjectMeta,
+            PROJECT_FORMAT,
+        };
+        struct OneSecretProvider;
+
+        #[async_trait::async_trait]
+        impl SecretProvider for OneSecretProvider {
+            async fn get_secret(&self, secret_ref: &str) -> Result<Option<String>, BilingualError> {
+                if secret_ref == "project/dist-warn/env/dev/API_SECRET" {
+                    Ok(Some("super-secret-value".to_owned()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let project = SimMockProjectEnvelope {
+            format: PROJECT_FORMAT.to_owned(),
+            exported_at: "2026-12-28T00:00:00Z".to_owned(),
+            project: ProjectMeta {
+                code: "dist-warn".to_owned(),
+                name: "Dist Warn".to_owned(),
+                description: String::new(),
+                faker_locale: "en_US".to_owned(),
+                base_path: String::new(),
+                default_port: 9000,
+                global_headers: BTreeMap::new(),
+                upstream_proxy: None,
+            },
+            directories: Vec::new(),
+            environments: vec![EnvironmentSpec {
+                slug: "dev".to_owned(),
+                name: "Dev".to_owned(),
+                scope: EnvironmentScope::Local,
+                is_default: true,
+                variables: vec![EnvVariableSpec {
+                    key: "API_SECRET".to_owned(),
+                    default_value: None,
+                    is_secret: true,
+                    description: String::new(),
+                }],
+            }],
+            apis: Vec::new(),
+            bank: BankSpec::default(),
+            scenarios: Vec::new(),
+            load_plans: Vec::new(),
+            assets_manifest: Vec::new(),
+        };
+
+        let warnings = detect_distributed_secret_isolation_warnings(
+            &project,
+            Some("dev"),
+            &OneSecretProvider,
+        )
+        .await;
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "runner.distributed_secrets_isolated");
+        assert!(warnings[0].en.contains("env.dev.API_SECRET"));
+        assert!(!warnings[0].en.contains("super-secret-value"));
     }
 }

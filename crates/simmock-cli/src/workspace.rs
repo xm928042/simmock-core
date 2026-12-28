@@ -382,6 +382,7 @@ pub struct EnvSecretProvider;
 
 impl EnvSecretProvider {
     /// Derives prioritized environment variable lookup keys for a `secret_ref`.
+    /// Never falls back to bare tail keys (`SIMMOCK_SECRET_<TAIL>`) to prevent cross-scope collisions.
     #[must_use]
     pub fn candidate_env_vars(secret_ref: &str) -> Vec<String> {
         let trimmed = secret_ref.trim();
@@ -389,24 +390,10 @@ impl EnvSecretProvider {
             return Vec::new();
         }
 
-        let mut candidates = Vec::with_capacity(3);
-        let full_norm = normalize_env_segment(trimmed);
-        if !full_norm.is_empty() {
-            candidates.push(format!("SIMMOCK_SECRET_{full_norm}"));
-        }
-
-        if let Some(tail) = trimmed
-            .rsplit(['/', ':'])
-            .next()
-            .filter(|segment| !segment.is_empty() && *segment != trimmed)
-        {
-            let tail_norm = normalize_env_segment(tail);
-            if !tail_norm.is_empty() {
-                let key = format!("SIMMOCK_SECRET_{tail_norm}");
-                if !candidates.contains(&key) {
-                    candidates.push(key);
-                }
-            }
+        let mut candidates = Vec::with_capacity(2);
+        let full_key = simmock_protocol::secret_ref_env_var_name(trimmed);
+        if !full_key.is_empty() {
+            candidates.push(full_key);
         }
 
         if is_valid_direct_env_name(trimmed) {
@@ -418,24 +405,6 @@ impl EnvSecretProvider {
 
         candidates
     }
-}
-
-fn normalize_env_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_was_underscore = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_uppercase());
-            last_was_underscore = false;
-        } else if !last_was_underscore && !out.is_empty() {
-            out.push('_');
-            last_was_underscore = true;
-        }
-    }
-    while out.ends_with('_') {
-        out.pop();
-    }
-    out
 }
 
 fn is_valid_direct_env_name(raw: &str) -> bool {
@@ -545,14 +514,12 @@ mod tests {
 
     #[test]
     fn env_secret_provider_maps_ref_keys_deterministically() {
-        let keys = EnvSecretProvider::candidate_env_vars("env/local/API_TOKEN");
+        let keys = EnvSecretProvider::candidate_env_vars("project/orders/env/local/API_TOKEN");
         assert_eq!(
             keys,
-            vec![
-                "SIMMOCK_SECRET_ENV_LOCAL_API_TOKEN".to_string(),
-                "SIMMOCK_SECRET_API_TOKEN".to_string(),
-            ]
+            vec!["SIMMOCK_SECRET_PROJECT_ORDERS_ENV_LOCAL_API_TOKEN".to_string()]
         );
+        assert!(!keys.iter().any(|k| k == "SIMMOCK_SECRET_API_TOKEN"));
 
         let direct = EnvSecretProvider::candidate_env_vars("DB_PASS_1");
         assert_eq!(

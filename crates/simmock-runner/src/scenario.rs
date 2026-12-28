@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use simmock_matcher::WsFrameMessage;
 use simmock_protocol::{
-    bank_var_symbol, ApiSpec, EnvironmentSpec, GrpcCallType, ProtocolKind, ScenarioSpec,
-    ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
+    bank_set_secret_ref, bank_var_symbol, env_secret_ref, ApiSpec, EnvironmentSpec, GrpcCallType,
+    ProtocolKind, ScenarioSpec, ScenarioStepKind, ScenarioStepSpec, SimMockProjectEnvelope,
 };
 use simmock_template::{
     BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine,
@@ -77,6 +77,8 @@ pub struct ScenarioRunConfig {
     /// (writing `vars["global"]` + flat compatible slot and recording persistent mutation if enabled).
     /// When `false` (default), `SetVar` writes only to scenario-local scope.
     pub set_var_default_target_global: bool,
+    /// Canonical secret namespace domain (`"project"` or `"personal"`). Defaults to `"project"`.
+    pub domain: String,
 }
 
 impl fmt::Debug for ScenarioRunConfig {
@@ -84,6 +86,7 @@ impl fmt::Debug for ScenarioRunConfig {
         f.debug_struct("ScenarioRunConfig")
             .field("project_code", &self.project.project.code)
             .field("env_slug", &self.env_slug)
+            .field("domain", &self.domain)
             .field("caller", &self.caller)
             .field("local_mock_port", &self.local_mock_port)
             .field("proto_sources_count", &self.proto_sources.len())
@@ -122,7 +125,20 @@ impl ScenarioRunConfig {
             cancel_rx: None,
             allow_persistent_writeback: false,
             set_var_default_target_global: false,
+            domain: "project".to_owned(),
         }
+    }
+
+    /// Overrides the canonical secret namespace domain (`"project"` or `"personal"`).
+    #[must_use]
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        let trimmed = domain.into();
+        self.domain = if trimmed.trim().is_empty() {
+            "project".to_owned()
+        } else {
+            trimmed.trim().to_owned()
+        };
+        self
     }
 
     /// Configures whether `SetVar` steps omitting `target_set_slug` default to `"global"`.
@@ -668,7 +684,12 @@ impl ScenarioExecutor {
             for env_var in &env.variables {
                 if env_var.is_secret {
                     tracker.register_scoped_secret_key("env", env_var.key.clone(), None);
-                    let secret_ref = format!("env/{}/{}", env.slug, env_var.key);
+                    let secret_ref = env_secret_ref(
+                        &self.config.domain,
+                        Some(&self.config.project.project.code),
+                        &env.slug,
+                        &env_var.key,
+                    );
                     let resolved = self
                         .config
                         .secret_provider
@@ -733,32 +754,18 @@ impl ScenarioExecutor {
                             .scoped_secret_keys
                             .insert((String::new(), symbol.clone()));
                     }
-                    let primary_ref = if set.slug == "global" {
-                        format!("bank/{}", bank_var.key)
-                    } else {
-                        format!("bank/{}/{}", set.slug, bank_var.key)
-                    };
-                    let mut resolved = self
+                    let canonical_ref = bank_set_secret_ref(
+                        &self.config.domain,
+                        Some(&self.config.project.project.code),
+                        &set.slug,
+                        &bank_var.key,
+                    );
+                    let resolved = self
                         .config
                         .secret_provider
-                        .get_secret(&primary_ref)
+                        .get_secret(&canonical_ref)
                         .await
                         .map_err(|err| tracker.scrub_error(err))?;
-                    if resolved.is_none() {
-                        let fallback_ref = if set.slug == "global" && symbol != bank_var.key {
-                            format!("bank/{symbol}")
-                        } else {
-                            format!("bank/{}", bank_var.key)
-                        };
-                        if fallback_ref != primary_ref {
-                            resolved = self
-                                .config
-                                .secret_provider
-                                .get_secret(&fallback_ref)
-                                .await
-                                .map_err(|err| tracker.scrub_error(err))?;
-                        }
-                    }
                     if let Some(secret) = resolved {
                         tracker.register_scoped_secret_key(
                             &set.slug,
@@ -3722,8 +3729,8 @@ service Commerce {
         });
 
         let secrets = Arc::new(MemorySecretProvider::new(&[
-            ("env/local/API_TOKEN", secret_token),
-            ("bank/bank_key", bank_secret),
+            ("project/scenario-test/env/local/API_TOKEN", secret_token),
+            ("project/scenario-test/bank-set/global/bank_key", bank_secret),
         ]));
         let config =
             ScenarioRunConfig::new(project, policy, secrets).with_local_mock_port(mock.port());
@@ -4564,7 +4571,7 @@ service Commerce {
             vec![scenario, err_scenario],
         );
         let secrets = Arc::new(MemorySecretProvider::new(&[(
-            "bank/uat_auth/existing_secret",
+            "project/scenario-test/bank-set/uat_auth/existing_secret",
             secret_val,
         )]));
 
@@ -5072,5 +5079,122 @@ service Commerce {
                 .and_then(|m| m.get("token")),
             Some(&json!("public-test-token"))
         );
+    }
+
+    #[tokio::test]
+    async fn recording_secret_provider_uses_only_single_canonical_ref() {
+        #[derive(Default)]
+        struct RecordingSecretProvider {
+            calls: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SecretProvider for RecordingSecretProvider {
+            async fn get_secret(&self, secret_ref: &str) -> Result<Option<String>, BilingualError> {
+                self.calls.lock().unwrap().push(secret_ref.to_owned());
+                Ok(None)
+            }
+        }
+
+        let project = SimMockProjectEnvelope {
+            format: PROJECT_FORMAT.to_owned(),
+            exported_at: "2026-12-28T00:00:00Z".to_owned(),
+            project: ProjectMeta {
+                code: "canon-proj".to_owned(),
+                name: "Canon".to_owned(),
+                description: String::new(),
+                faker_locale: "en_US".to_owned(),
+                base_path: String::new(),
+                default_port: 9000,
+                global_headers: BTreeMap::new(),
+                upstream_proxy: None,
+            },
+            directories: Vec::new(),
+            environments: vec![EnvironmentSpec {
+                slug: "dev".to_owned(),
+                name: "Dev".to_owned(),
+                scope: EnvironmentScope::Local,
+                is_default: true,
+                variables: vec![EnvVariableSpec {
+                    key: "API_TOKEN".to_owned(),
+                    default_value: None,
+                    is_secret: true,
+                    description: String::new(),
+                }],
+            }],
+            apis: Vec::new(),
+            bank: BankSpec {
+                datasources: Vec::new(),
+                sets: vec![
+                    BankVariableSetSpec {
+                        slug: "global".to_owned(),
+                        name: "Global".to_owned(),
+                        description: String::new(),
+                        is_builtin: true,
+                        variables: vec![BankVariableSpec {
+                            key: "g_key".to_owned(),
+                            name: "G_SYM".to_owned(),
+                            value: None,
+                            is_secret: true,
+                            source: "manual".to_owned(),
+                            description: None,
+                        }],
+                        operations: Vec::new(),
+                    },
+                    BankVariableSetSpec {
+                        slug: "uat".to_owned(),
+                        name: "UAT".to_owned(),
+                        description: String::new(),
+                        is_builtin: false,
+                        variables: vec![BankVariableSpec {
+                            key: "u_key".to_owned(),
+                            name: "U_SYM".to_owned(),
+                            value: None,
+                            is_secret: true,
+                            source: "manual".to_owned(),
+                            description: None,
+                        }],
+                        operations: Vec::new(),
+                    },
+                ],
+            },
+            scenarios: Vec::new(),
+            load_plans: Vec::new(),
+            assets_manifest: Vec::new(),
+        };
+
+        let recorder = Arc::new(RecordingSecretProvider::default());
+        let exec = ScenarioExecutor::build(
+            ScenarioRunConfig::new(
+                project,
+                Arc::new(DesktopLocalPolicy::default()),
+                recorder.clone(),
+            )
+            .with_domain("project"),
+        )
+        .await
+        .expect("build executor");
+        let empty_scenario = ScenarioSpec {
+            id: "s".to_owned(),
+            name: "s".to_owned(),
+            description: String::new(),
+            variables: BTreeMap::new(),
+            setup_steps: Vec::new(),
+            main_steps: Vec::new(),
+            teardown_steps: Vec::new(),
+        };
+        let _ = exec.init_env().await.unwrap();
+        let _ = exec.init_variables(&empty_scenario).await.unwrap();
+
+        let recorded = recorder.calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "project/canon-proj/env/dev/API_TOKEN".to_owned(),
+                "project/canon-proj/bank-set/global/g_key".to_owned(),
+                "project/canon-proj/bank-set/uat/u_key".to_owned(),
+            ]
+        );
+        exec.close().await;
     }
 }

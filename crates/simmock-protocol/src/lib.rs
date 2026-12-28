@@ -5,8 +5,14 @@ pub mod codegen;
 pub mod exchange;
 pub mod importers;
 pub mod model;
+pub mod secret_ref;
 pub mod sync;
 pub mod validate;
+
+pub use secret_ref::{
+    bank_set_secret_ref, datasource_secret_ref, env_secret_ref, personal_or_project_prefix,
+    secret_ref_env_var_name, server_profile_secret_ref,
+};
 
 pub use canonical::{canonical_sha256, personal_space_canonical_sha256, project_canonical_sha256};
 pub use codegen::{render_project_schema_json, render_typescript_contracts};

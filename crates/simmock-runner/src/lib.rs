@@ -66,8 +66,9 @@ pub use multi_gateway::{
     MultiProjectGatewayHandle, MultiProjectMockGateway, ProjectRuntimeSnapshot,
 };
 pub use remote_worker::{
-    run_distributed_load_plan, run_distributed_remote_load_plan, GrpcRemoteWorker,
-    GrpcRemoteWorkerServer, RemoteWorkerConfig, RemoteWorkerEndpoint, RemoteWorkerRuntimeContext,
+    detect_distributed_secret_isolation_warnings, run_distributed_load_plan,
+    run_distributed_remote_load_plan, GrpcRemoteWorker, GrpcRemoteWorkerServer,
+    RemoteWorkerConfig, RemoteWorkerEndpoint, RemoteWorkerRuntimeContext,
     RemoteWorkerServerConfig, RemoteWorkerServerHandle, MAX_GRPC_FRAME_BYTES,
     WORKER_SERVICE_EXECUTE_PATH, WORKER_SERVICE_HEALTH_PATH, WORKER_SERVICE_STOP_PATH,
 };

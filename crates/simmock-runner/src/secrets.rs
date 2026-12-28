@@ -10,6 +10,19 @@ pub trait SecretProvider: Send + Sync {
     /// Retrieves a secret by its `secret_ref` key, returning `Ok(None)` if not configured.
     async fn get_secret(&self, secret_ref: &str) -> Result<Option<String>, BilingualError>;
 
+    /// Queries ordered candidate `secret_ref` keys and returns the first configured value.
+    async fn get_secret_candidates(
+        &self,
+        refs: &[String],
+    ) -> Result<Option<String>, BilingualError> {
+        for secret_ref in refs {
+            if let Some(val) = self.get_secret(secret_ref).await? {
+                return Ok(Some(val));
+            }
+        }
+        Ok(None)
+    }
+
     /// Retrieves a required secret, returning a bilingual error if missing.
     async fn require_secret(&self, secret_ref: &str) -> Result<String, BilingualError> {
         match self.get_secret(secret_ref).await? {
