@@ -2,16 +2,19 @@ use std::collections::BTreeMap;
 
 use simmock_protocol::{
     bank_datasource_canonical_sha256, bank_set_canonical_sha256, canonical_sha256,
-    compute_personal_sync_plan, compute_project_sync_plan, project_canonical_sha256,
-    render_project_schema_json, render_typescript_contracts, sanitize_personal_space_for_sync,
-    validate_bank_set_slug, validate_load_report, validate_personal_space_secrets,
-    validate_project_json_secrets, validate_project_secrets, BankHttpConfigSpec,
-    BankOperationSpec, BankOperationType, BankSpec, BankVariableSetSpec, BankVariableSpec,
-    CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvVariableSpec, EnvironmentScope,
-    EnvironmentSpec, ExtractRuleSpec, LoadReportEnvelope, PersonalSpaceEnvelope, ProtocolKind,
-    RequestAuthKind, RequestAuthSpec, SavedRequestSpec, ScenarioStepKind, ScenarioStepSpec,
-    SimMockProjectEnvelope, SyncAction, SyncConflictStatus, SyncEntityKind, WsFrameType,
-    WsIntervalPushSpec, BANK_SET_RESERVED_SLUGS,
+    compute_personal_sync_plan, compute_project_sync_plan, contains_pem_private_key_in_json,
+    contains_pem_private_key_in_str, contains_smp_or_smu_token_in_json,
+    contains_smp_or_smu_token_in_str, has_non_templated_bearer_literal, is_sensitive_request_key,
+    project_canonical_sha256, render_project_schema_json, render_typescript_contracts,
+    sanitize_personal_space_for_sync, strip_auth_scheme_prefixes, strip_template_placeholders,
+    validate_bank_set_slug, validate_load_report, validate_personal_space_json_secrets,
+    validate_personal_space_secrets, validate_project_json_secrets, validate_project_secrets,
+    BankHttpConfigSpec, BankOperationSpec, BankOperationType, BankSpec, BankVariableSetSpec,
+    BankVariableSpec, CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvVariableSpec,
+    EnvironmentScope, EnvironmentSpec, ExtractRuleSpec, LoadReportEnvelope, PersonalSpaceEnvelope,
+    ProtocolKind, RequestAuthKind, RequestAuthSpec, SavedRequestSpec, ScenarioStepKind,
+    ScenarioStepSpec, SimMockProjectEnvelope, SyncAction, SyncConflictStatus, SyncEntityKind,
+    WsFrameType, WsIntervalPushSpec, BANK_SET_RESERVED_SLUGS,
 };
 
 const FULL_PROJECT_JSON: &str = r#"{
@@ -1483,4 +1486,247 @@ fn sync_plan_splits_bank_datasource_and_bank_set_and_diffs_personal_space() {
             .action,
         SyncAction::Pull
     );
+}
+
+#[test]
+fn personal_secret_scanners_detect_bypasses_and_stay_linear() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    // Individual scanner unit checks
+    assert!(is_sensitive_request_key("Authorization"));
+    assert!(is_sensitive_request_key(" X-API-KEY "));
+    assert!(is_sensitive_request_key("x-custom-secret"));
+    assert!(is_sensitive_request_key("proxy-authorization"));
+    assert!(!is_sensitive_request_key("Content-Type"));
+    assert!(!is_sensitive_request_key("   "));
+
+    assert_eq!(
+        strip_auth_scheme_prefixes("  Bearer Basic  sk_live_abc  "),
+        "sk_live_abc"
+    );
+    assert_eq!(strip_auth_scheme_prefixes("Digest   "), "");
+    assert_eq!(strip_auth_scheme_prefixes("Token  ${env.T}"), "${env.T}");
+
+    assert!(contains_smp_or_smu_token_in_str("smp_abcd1234"));
+    assert!(contains_smp_or_smu_token_in_str("前缀smu_9876xyz"));
+    assert!(!contains_smp_or_smu_token_in_str("smp_12"));
+    assert!(!contains_smp_or_smu_token_in_str("xsmp_abcd1234"));
+    assert!(contains_smp_or_smu_token_in_json(&json!({
+        "nested": [{ "smp_key_9999": "ok" }]
+    })));
+
+    assert!(contains_pem_private_key_in_str(
+        "-----begin rsa private key-----"
+    ));
+    assert!(!contains_pem_private_key_in_str("-----BEGIN PUBLIC KEY-----"));
+    assert!(contains_pem_private_key_in_json(&json!({
+        "X-Header------BEGIN PRIVATE KEY-----MII_HDR": "v"
+    })));
+
+    // Template stripping edge cases + UTF-8 safety
+    assert_eq!(
+        strip_template_placeholders("Bearer ${env.API_TOKEN}"),
+        "Bearer "
+    );
+    assert_eq!(strip_template_placeholders("${vars.auth.key}"), "");
+    assert_eq!(strip_template_placeholders("{{ vars.auth.key }}"), "");
+    assert_eq!(
+        strip_template_placeholders("Bearer ${secrets.prod.token}"),
+        "Bearer "
+    );
+    assert_eq!(strip_template_placeholders("${${vars.x}"), "${");
+    assert_eq!(strip_template_placeholders("中文${vars.x}结束"), "中文结束");
+    assert_eq!(
+        strip_template_placeholders("Bearer {{ 'sk_live_12345' }}"),
+        "Bearer {{ 'sk_live_12345' }}"
+    );
+    assert_eq!(
+        strip_template_placeholders("Bearer ${sk_live_REAL_SECRET}"),
+        "Bearer ${sk_live_REAL_SECRET}"
+    );
+    assert_eq!(
+        strip_template_placeholders("${env.API_KEY:sk_live_fallback}"),
+        "${env.API_KEY:sk_live_fallback}"
+    );
+
+    // Bearer literal scanner catches unquoted, template-wrapped, and bare-quoted tokens
+    for bad in [
+        "Bearer sk_live_123",
+        "Bearer {{ 'sk_live_12345' }}",
+        "Bearer ${sk_live_REAL_SECRET}",
+        "Bearer 'sk_live_quoted'",
+        r#"Bearer "sk_live_dquoted""#,
+        "中文 bearer 'sk_live_utf8'",
+    ] {
+        assert!(
+            has_non_templated_bearer_literal(bad),
+            "expected bearer literal detection for: {bad}"
+        );
+    }
+    for ok in [
+        "Bearer ${env.API_TOKEN}",
+        "Bearer ${vars.auth.key}",
+        "Bearer {{ vars.auth.key }}",
+        "Bearer '${env.API_TOKEN}'",
+        r#"Bearer "${vars.auth.key}""#,
+        "Bearer ''",
+        r#"Bearer """#,
+        "mybearer sk_not_bearer",
+    ] {
+        assert!(
+            !has_non_templated_bearer_literal(ok),
+            "unexpected bearer false positive for: {ok}"
+        );
+    }
+
+    // Linear O(n) scan on ~1 MiB unclosed prefixes
+    let dollar_payload = format!("{}{}", "${".repeat(500_000), "}");
+    let start = Instant::now();
+    assert_eq!(strip_template_placeholders(&dollar_payload), dollar_payload);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "unclosed `${{` scan exceeded 5s"
+    );
+
+    let brace_payload = format!("{}{}", "{{".repeat(500_000), "}}");
+    let start = Instant::now();
+    assert_eq!(strip_template_placeholders(&brace_payload), brace_payload);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "unclosed `{{{{` scan exceeded 5s"
+    );
+
+    // End-to-end validate_personal_space_json_secrets bypasses (no secret echo!)
+    let reject_cases = [
+        (
+            "Bearer Jinja string literal",
+            "sk_live_REAL_SECRET",
+            json!({ "requests": [{ "id": "r1", "headers": { "Authorization": "Bearer {{ 'sk_live_REAL_SECRET' }}" } }] }),
+        ),
+        (
+            "X-Api-Key Jinja string literal",
+            "secret123",
+            json!({ "requests": [{ "id": "r2", "headers": { "X-Api-Key": "{{ 'secret123' }}" } }] }),
+        ),
+        (
+            "Authorization unsafe dollar expr",
+            "sk_live_REAL_SECRET",
+            json!({ "requests": [{ "id": "r3", "headers": { "Authorization": "Bearer ${sk_live_REAL_SECRET}" } }] }),
+        ),
+        (
+            "X-Api-Key fallback expr",
+            "sk_live_fallback",
+            json!({ "requests": [{ "id": "r4", "headers": { "X-Api-Key": "${env.API_KEY:sk_live_fallback}" } }] }),
+        ),
+        (
+            "Bearer single-quoted literal",
+            "sk_live_quoted",
+            json!({ "requests": [{ "id": "r5", "headers": { "X-Custom": "Bearer 'sk_live_quoted'" } }] }),
+        ),
+        (
+            "Bearer double-quoted literal",
+            "sk_live_dquoted",
+            json!({ "requests": [{ "id": "r6", "body_text": r#"{"a":"Bearer \"sk_live_dquoted\""}"# }] }),
+        ),
+        (
+            "PEM in header key",
+            "MII_KEY_IN_HEADER",
+            json!({ "requests": [{ "id": "r7", "headers": { "X-----BEGIN PRIVATE KEY-----MII_KEY_IN_HEADER": "x" } }] }),
+        ),
+        (
+            "PEM in datasource name with forbidden password field",
+            "MII_DS_PEM",
+            json!({ "bank": { "datasources": [{ "name": "-----BEGIN PRIVATE KEY-----MII_DS_PEM", "password": "pw" }] } }),
+        ),
+        (
+            "smp token in datasource key with forbidden field",
+            "smp_ds_secret_9999",
+            json!({ "bank": { "datasources": [{ "key": "smp_ds_secret_9999", "password": "pw" }] } }),
+        ),
+        (
+            "smu token in request id",
+            "smu_req_secret_8888",
+            json!({ "requests": [{ "id": "smu_req_secret_8888", "headers": { "Authorization": "raw" } }] }),
+        ),
+        (
+            "non-secret env var containing Bearer literal",
+            "sk_live_env_bearer",
+            json!({ "environments": [{ "slug": "dev", "variables": [{ "key": "AUTH", "is_secret": false, "default_value": "Bearer sk_live_env_bearer" }] }] }),
+        ),
+        (
+            "non-secret bank var containing Bearer literal",
+            "sk_live_bank_bearer",
+            json!({ "bank": { "sets": [{ "slug": "global", "variables": [{ "key": "AUTH", "is_secret": false, "value": "Bearer sk_live_bank_bearer" }] }] } }),
+        ),
+        (
+            "array header with plaintext value",
+            "sk_live_arr_hdr",
+            json!({ "requests": [{ "id": "r8", "headers": [{ "key": "X-Custom", "is_secret": true, "value": "sk_live_arr_hdr" }] }] }),
+        ),
+        (
+            "pre_steps nested Bearer literal",
+            "sk_live_step_999",
+            json!({ "requests": [{ "id": "r9", "pre_steps": [{ "id": "s1", "value": "Bearer 'sk_live_step_999'" }] }] }),
+        ),
+        (
+            "graphql_variables Bearer literal",
+            "sk_live_gql_111",
+            json!({ "requests": [{ "id": "r10", "graphql_variables": "{\"t\":\"Bearer sk_live_gql_111\"}" }] }),
+        ),
+        (
+            "grpc_metadata sensitive key",
+            "sk_live_grpc_222",
+            json!({ "requests": [{ "id": "r11", "grpc_metadata": [{ "key": "authorization", "value": "sk_live_grpc_222" }] }] }),
+        ),
+    ];
+
+    for (label, secret, payload) in reject_cases {
+        let err = validate_personal_space_json_secrets(&payload)
+            .expect_err(&format!("expected rejection for {label}"));
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden", "{label}");
+        assert!(
+            !err.zh.contains(secret) && !err.en.contains(secret),
+            "{label}: error leaked secret `{secret}`: {err:?}"
+        );
+    }
+
+    // Valid personal space JSON with safe templates and null secret entries passes
+    let valid_payload = json!({
+        "environments": [{
+            "slug": "dev",
+            "variables": [
+                { "key": "API_TOKEN", "is_secret": true, "default_value": null },
+                { "key": "AUTH_HDR", "is_secret": false, "default_value": "Bearer ${env.API_TOKEN}" }
+            ]
+        }],
+        "bank": {
+            "datasources": [{ "key": "pg_main", "name": "Main PG", "secret_ref": "keychain://pg_main" }],
+            "sets": [{
+                "slug": "global",
+                "variables": [
+                    { "key": "TOK", "is_secret": true, "value": null },
+                    { "key": "HDR", "is_secret": false, "value": "Bearer {{ vars.TOK }}" }
+                ]
+            }]
+        },
+        "requests": [{
+            "id": "r-ok",
+            "headers": [
+                { "key": "Authorization", "value": "Bearer ${env.API_TOKEN}", "is_secret": false },
+                { "key": "X-Api-Key", "value": "${vars.auth.key}", "is_secret": false },
+                { "key": "X-Alt-Key", "value": "{{ vars.auth.key }}", "is_secret": false },
+                { "key": "X-Secret-Null", "value": null, "is_secret": true }
+            ],
+            "grpc_metadata": { "authorization": "Bearer ${env.GRPC_TOKEN}" },
+            "query": { "api_key": "${env.QUERY_KEY}" },
+            "params": [{ "key": "token", "value": null, "is_secret": true }],
+            "url": "https://example.com/api",
+            "body_text": r#"{"auth":"Bearer ${env.API_TOKEN}"}"#,
+            "pre_steps": [{ "id": "p1", "value": "Bearer {{ vars.auth.key }}" }],
+            "post_steps": []
+        }]
+    });
+    validate_personal_space_json_secrets(&valid_payload)
+        .expect("valid templated personal space JSON must pass");
 }

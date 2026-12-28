@@ -43,9 +43,12 @@ pub use model::{
     LOAD_REPORT_FORMAT, PROJECT_FORMAT,
 };
 pub use validate::{
-    sanitize_personal_space_for_sync, validate_bank_set_slug, validate_load_report,
-    validate_personal_space_secrets, validate_project_json_secrets, validate_project_secrets,
-    ProtocolError,
+    contains_pem_private_key_in_json, contains_pem_private_key_in_str,
+    contains_smp_or_smu_token_in_json, contains_smp_or_smu_token_in_str,
+    has_non_templated_bearer_literal, is_sensitive_request_key, sanitize_personal_space_for_sync,
+    strip_auth_scheme_prefixes, strip_template_placeholders, validate_bank_set_slug,
+    validate_load_report, validate_personal_space_json_secrets, validate_personal_space_secrets,
+    validate_project_json_secrets, validate_project_secrets, ProtocolError,
 };
 
 /// Returns the crate identifier for diagnostic smoke checks.

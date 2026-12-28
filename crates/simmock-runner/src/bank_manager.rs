@@ -1334,11 +1334,18 @@ async fn collect_http_secrets(
                 {
                     push_explicit(&mut secrets, val);
                 }
-                let refs = [
+                let mut refs = Vec::with_capacity(5);
+                for candidate in [
+                    format!("bank-set/{}/{}", set.slug, var.key),
+                    format!("bank-set/{}/{sym}", set.slug),
                     format!("bank/{}/{}", set.slug, var.key),
                     format!("bank/{}", var.key),
                     format!("bank/{sym}"),
-                ];
+                ] {
+                    if !refs.contains(&candidate) {
+                        refs.push(candidate);
+                    }
+                }
                 for key_ref in refs {
                     if let Ok(Some(resolved)) = secret_provider.get_secret(&key_ref).await {
                         push_explicit(&mut secrets, &resolved);
@@ -3021,6 +3028,100 @@ mod tests {
         assert!(
             !err_missing.zh.contains("[REDACTED]") && !err_missing.en.contains("[REDACTED]"),
             "unrendered template header must not trigger [REDACTED]: {err_missing:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_http_secrets_scrubs_bank_set_secret_by_var_key_when_name_differs() {
+        use simmock_protocol::{BankHttpConfigSpec, BankVariableSetSpec, BankVariableSpec};
+        use simmock_template::{OutboundBlockedError, OutboundContext, OutboundPolicy};
+
+        let secret_val = "bank_set_key_secret_4242";
+        struct EchoUrlDenyPolicy;
+
+        #[async_trait::async_trait]
+        impl OutboundPolicy for EchoUrlDenyPolicy {
+            async fn check_url(
+                &self,
+                url: &url::Url,
+                _ctx: &OutboundContext,
+            ) -> Result<(), OutboundBlockedError> {
+                Err(OutboundBlockedError::new(
+                    url.to_string(),
+                    "test_bank_set_block",
+                    BilingualError::new(
+                        "policy.outbound_blocked",
+                        format!("拒绝请求 {url}"),
+                        format!("blocked {url}"),
+                    ),
+                ))
+            }
+        }
+
+        let mut sets = vec![BankVariableSetSpec {
+            slug: "billing".to_owned(),
+            name: "Billing".to_owned(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![BankVariableSpec {
+                key: "stripe_key".to_owned(),
+                name: "STRIPE_DISPLAY_TOKEN".to_owned(),
+                value: None,
+                is_secret: true,
+                source: "manual".to_owned(),
+            }],
+            operations: Vec::new(),
+        }];
+
+        let op = BankOperationSpec {
+            key: "bank_set_scrub".to_owned(),
+            name: "Bank Set Scrub".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "GET".to_owned(),
+                url: format!("http://127.0.0.1:9999/?leaked={secret_val}"),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(1_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 2_000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: Vec::new(),
+        };
+
+        let mgr = BankConnectorManager::new(BankConnectorConfig::new(
+            Arc::new(EchoUrlDenyPolicy),
+            Arc::new(TrackingSecretProvider::new(&[(
+                "bank-set/billing/stripe_key",
+                secret_val,
+            )])),
+        ));
+        let err = mgr
+            .execute_operation_with_sets(
+                None,
+                &op,
+                "billing",
+                &json!({}),
+                &[],
+                None,
+                Some(&mut sets),
+                false,
+            )
+            .await
+            .expect_err("policy should block request and scrub bank-set secret");
+        assert!(
+            !err.zh.contains(secret_val) && !err.en.contains(secret_val),
+            "secret stored at bank-set/<slug>/<var.key> must be scrubbed when var.name != var.key: {err:?}"
+        );
+        assert!(
+            err.zh.contains("[REDACTED]") && err.en.contains("[REDACTED]"),
+            "expected [REDACTED] placeholder in scrubbed error: {err:?}"
         );
     }
 }
