@@ -1250,6 +1250,8 @@ struct MergedHistState {
     sample_errors: Vec<BilingualError>,
 }
 
+const MERGED_SHARDS: usize = 16;
+
 struct SliceMetrics {
     window_requests: AtomicU64,
     window_failed: AtomicU64,
@@ -1257,7 +1259,7 @@ struct SliceMetrics {
     total_failed: AtomicU64,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
-    merged: Mutex<MergedHistState>,
+    merged_shards: [Mutex<MergedHistState>; MERGED_SHARDS],
 }
 
 impl SliceMetrics {
@@ -1269,11 +1271,13 @@ impl SliceMetrics {
             total_failed: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
-            merged: Mutex::new(MergedHistState {
-                total_hist: new_latency_histogram(),
-                window_hist: new_latency_histogram(),
-                error_breakdown: BTreeMap::new(),
-                sample_errors: Vec::new(),
+            merged_shards: std::array::from_fn(|_| {
+                Mutex::new(MergedHistState {
+                    total_hist: new_latency_histogram(),
+                    window_hist: new_latency_histogram(),
+                    error_breakdown: BTreeMap::new(),
+                    sample_errors: Vec::new(),
+                })
             }),
         }
     }
@@ -1327,15 +1331,15 @@ impl VuLocalMetrics {
         }
     }
 
-    fn maybe_flush(&mut self, shared: &SliceMetrics) {
+    fn maybe_flush(&mut self, shared: &SliceMetrics, shard_idx: usize) {
         if self.pending_requests >= VU_FLUSH_BATCH_REQUESTS
             || (self.pending_requests > 0 && self.last_flush.elapsed() >= VU_FLUSH_INTERVAL)
         {
-            self.flush(shared);
+            self.flush(shared, shard_idx);
         }
     }
 
-    fn flush(&mut self, shared: &SliceMetrics) {
+    fn flush(&mut self, shared: &SliceMetrics, shard_idx: usize) {
         if self.pending_requests == 0 && self.pending_bilingual.is_empty() {
             return;
         }
@@ -1359,7 +1363,7 @@ impl VuLocalMetrics {
             .bytes_received
             .fetch_add(self.pending_bytes_received, Ordering::Relaxed);
 
-        if let Ok(mut guard) = shared.merged.lock() {
+        if let Ok(mut guard) = shared.merged_shards[shard_idx % MERGED_SHARDS].lock() {
             if !self.hist.is_empty() {
                 let _ = guard.total_hist.add(&self.hist);
                 let _ = guard.window_hist.add(&self.hist);
@@ -1792,17 +1796,28 @@ impl LoadWorker for LocalLoadWorker {
         let bytes_received = metrics.bytes_received.load(Ordering::Acquire);
 
         let (hist_b64, latency_summary, error_breakdown, mut errors) = {
-            let guard = metrics.merged.lock().map_err(|_| {
-                error::histogram_error("聚合直方图锁异常", "merged histogram mutex poisoned")
-            })?;
-            let encoded = encode_hdr_histogram_b64(&guard.total_hist)?;
-            let summary = histogram_to_latency_summary(&guard.total_hist);
-            (
-                encoded,
-                summary,
-                guard.error_breakdown.clone(),
-                guard.sample_errors.clone(),
-            )
+            let mut total_hist = new_latency_histogram();
+            let mut error_breakdown: BTreeMap<String, u64> = BTreeMap::new();
+            let mut sample_errors: Vec<BilingualError> = Vec::new();
+            for shard in &metrics.merged_shards {
+                let guard = shard.lock().map_err(|_| {
+                    error::histogram_error("聚合直方图锁异常", "merged histogram mutex poisoned")
+                })?;
+                if !guard.total_hist.is_empty() {
+                    let _ = total_hist.add(&guard.total_hist);
+                }
+                for (cat, count) in &guard.error_breakdown {
+                    *error_breakdown.entry(cat.clone()).or_insert(0) += count;
+                }
+                for err in &guard.sample_errors {
+                    if sample_errors.len() < MAX_STORED_SLICE_ERRORS {
+                        sample_errors.push(err.clone());
+                    }
+                }
+            }
+            let encoded = encode_hdr_histogram_b64(&total_hist)?;
+            let summary = histogram_to_latency_summary(&total_hist);
+            (encoded, summary, error_breakdown, sample_errors)
         };
 
         // Ensure short (<1s) or early-cancelled slices still emit at least one telemetry tick.
@@ -2066,18 +2081,34 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
                     has_status_assertion,
                 } => {
                     let step_started = Instant::now();
-                    let tmpl_ctx = build_template_context(&vu_vars, &extra_namespaces);
-                    let rendered_url_and_payload = render_fast_http_request(
+                    let rendered_url_and_payload = if fast_http_needs_template(
                         raw_path,
-                        base_path,
                         global_headers,
                         override_body.as_deref(),
-                        Some(ctx.base_env.as_ref()),
-                        &vu_vars,
-                        ctx.local_mock_port,
-                        &tmpl_ctx,
-                        &mut template_engine,
-                    );
+                    ) {
+                        let tmpl_ctx = build_template_context(&vu_vars, &extra_namespaces);
+                        render_fast_http_request(
+                            raw_path,
+                            base_path,
+                            global_headers,
+                            override_body.as_deref(),
+                            Some(ctx.base_env.as_ref()),
+                            &vu_vars,
+                            ctx.local_mock_port,
+                            &tmpl_ctx,
+                            &mut template_engine,
+                        )
+                    } else {
+                        render_fast_http_request_static(
+                            raw_path,
+                            base_path,
+                            global_headers,
+                            override_body.as_deref(),
+                            Some(ctx.base_env.as_ref()),
+                            &vu_vars,
+                            ctx.local_mock_port,
+                        )
+                    };
                     match rendered_url_and_payload {
                         Ok(rendered) => {
                             let needs_payload = !extract.is_empty() || !assertions.is_empty();
@@ -2196,10 +2227,10 @@ async fn run_vu_loop(mut ctx: VuTaskContext) {
             }
         }
 
-        local_metrics.maybe_flush(&ctx.metrics);
+        local_metrics.maybe_flush(&ctx.metrics, ctx.vu_idx as usize % MERGED_SHARDS);
     }
 
-    local_metrics.flush(&ctx.metrics);
+    local_metrics.flush(&ctx.metrics, ctx.vu_idx as usize % MERGED_SHARDS);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2218,23 +2249,30 @@ fn handle_fast_http_result(
     match http_res {
         Ok(resp) => {
             if !extract.is_empty() {
-                match evaluate_extract_rules(extract, &resp.view) {
-                    Ok(extracted) => {
-                        for (k, v) in extracted {
-                            vu_vars.insert(k, v);
+                for rule in extract {
+                    match evaluate_extract_rules(std::slice::from_ref(rule), &resp.view) {
+                        Ok(extracted) => {
+                            for (k, v) in extracted {
+                                crate::scenario::apply_var_mutation(
+                                    vu_vars,
+                                    rule.target_set_slug.as_deref(),
+                                    &k,
+                                    v,
+                                );
+                            }
                         }
-                    }
-                    Err(err) => {
-                        let scrubbed = scrub_error_with_secrets(err, secret_values);
-                        let cat = classify_error_code(&scrubbed.code);
-                        local_metrics.record_request(
-                            resp.latency_us,
-                            resp.bytes_sent,
-                            resp.bytes_received,
-                            Some(&cat),
-                            Some(scrubbed),
-                        );
-                        return false;
+                        Err(err) => {
+                            let scrubbed = scrub_error_with_secrets(err, secret_values);
+                            let cat = classify_error_code(&scrubbed.code);
+                            local_metrics.record_request(
+                                resp.latency_us,
+                                resp.bytes_sent,
+                                resp.bytes_received,
+                                Some(&cat),
+                                Some(scrubbed),
+                            );
+                            return false;
+                        }
                     }
                 }
             }
@@ -2679,6 +2717,7 @@ fn spawn_metrics_reporter(
         let mut last_tick_at = started;
         let mut peak_rps: f64 = 0.0;
         let mut ticks_emitted: usize = 0;
+        let mut reporter_total_hist = new_latency_histogram();
 
         loop {
             if *done_rx.borrow() {
@@ -2709,15 +2748,18 @@ fn spawn_metrics_reporter(
                     let rps = sanitize_finite(win_reqs as f64 / dt);
                     peak_rps = peak_rps.max(rps);
 
-                    let (win_summary, cum_summary) = if let Ok(mut guard) = metrics.merged.lock() {
-                        let w = histogram_to_latency_summary(&guard.window_hist);
-                        guard.window_hist.reset();
-                        let c = histogram_to_latency_summary(&guard.total_hist);
-                        (w, c)
-                    } else {
-                        let zero = histogram_to_latency_summary(&new_latency_histogram());
-                        (zero.clone(), zero)
-                    };
+                    let mut window_hist = new_latency_histogram();
+                    for shard in &metrics.merged_shards {
+                        if let Ok(mut guard) = shard.try_lock() {
+                            if !guard.window_hist.is_empty() {
+                                let _ = window_hist.add(&guard.window_hist);
+                                let _ = reporter_total_hist.add(&guard.window_hist);
+                                guard.window_hist.reset();
+                            }
+                        }
+                    }
+                    let win_summary = histogram_to_latency_summary(&window_hist);
+                    let cum_summary = histogram_to_latency_summary(&reporter_total_hist);
 
                     let tick = MetricsTick {
                         slice_id: slice_id.clone(),
@@ -3485,6 +3527,62 @@ struct RenderedFastHttp {
     url: String,
     headers: BTreeMap<String, String>,
     body: Option<Vec<u8>>,
+}
+
+fn fast_http_needs_template(
+    raw_path: &str,
+    global_headers: &BTreeMap<String, String>,
+    override_body: Option<&str>,
+) -> bool {
+    if raw_path.contains("${") {
+        return true;
+    }
+    if global_headers
+        .iter()
+        .any(|(k, v)| k.contains("${") || v.contains("${"))
+    {
+        return true;
+    }
+    if let Some(body) = override_body {
+        if body.contains("${")
+            || body.contains("$$")
+            || body.contains("http_")
+            || body.contains("\"$")
+            || body.contains("repeat(")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn render_fast_http_request_static(
+    raw_path: &str,
+    base_path: &str,
+    global_headers: &BTreeMap<String, String>,
+    override_body: Option<&str>,
+    env: Option<&Map<String, Value>>,
+    vars: &BTreeMap<String, Value>,
+    local_mock_port: Option<u16>,
+) -> Result<RenderedFastHttp, BilingualError> {
+    let url = resolve_target_url(raw_path, base_path, env, vars, local_mock_port)?;
+    let mut headers = BTreeMap::new();
+    for (k, v) in global_headers {
+        if k.trim().is_empty() {
+            continue;
+        }
+        headers.insert(k.clone(), v.clone());
+    }
+    let body = override_body.map(|raw| {
+        let trimmed = raw.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && !headers.keys().any(|k| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+        }
+        raw.as_bytes().to_vec()
+    });
+    Ok(RenderedFastHttp { url, headers, body })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5888,5 +5986,67 @@ mod tests {
         assert!(!scrubbed.en.contains(secret));
         assert!(scrubbed.zh.contains("[REDACTED]"));
         assert!(scrubbed.en.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn fast_http_extract_honors_target_set_slug_and_static_short_circuit() {
+        assert!(!fast_http_needs_template(
+            "http://127.0.0.1:9000/ping",
+            &BTreeMap::from([("X-Static".to_owned(), "1".to_owned())]),
+            Some(r#"{"ok":true}"#),
+        ));
+        assert!(fast_http_needs_template(
+            "http://127.0.0.1:9000/${vars.global.path}",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert!(fast_http_needs_template(
+            "http://127.0.0.1:9000/ping",
+            &BTreeMap::new(),
+            Some("http_get('https://example.com')"),
+        ));
+
+        let resp = KeepAliveHttpResponse {
+            view: StepResponseView {
+                status_code: Some(200),
+                grpc_status: None,
+                latency_ms: 1.0,
+                headers: BTreeMap::new(),
+                body_text: r#"{"tok":"abc"}"#.to_owned(),
+                body_json: Some(serde_json::json!({ "tok": "abc" })),
+            },
+            latency_us: 1000,
+            bytes_sent: 10,
+            bytes_received: 13,
+        };
+        let rules = vec![simmock_protocol::ExtractRuleSpec {
+            var: "tok".to_owned(),
+            source: "jsonpath".to_owned(),
+            expr: "$.tok".to_owned(),
+            target_set_slug: Some("uat".to_owned()),
+        }];
+        let mut vu_vars = BTreeMap::new();
+        let mut engine = TemplateEngine::new();
+        let mut metrics = VuLocalMetrics::new();
+        assert!(handle_fast_http_result(
+            Ok(resp),
+            1000,
+            &rules,
+            &[],
+            false,
+            &mut vu_vars,
+            &BTreeMap::new(),
+            &mut engine,
+            &[],
+            &mut metrics,
+        ));
+        assert_eq!(
+            vu_vars
+                .get("uat")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("tok")),
+            Some(&serde_json::json!("abc"))
+        );
+        assert!(vu_vars.get("tok").is_none());
     }
 }

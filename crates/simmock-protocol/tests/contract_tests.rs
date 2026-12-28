@@ -1082,8 +1082,12 @@ fn bank_http_call_capture_extract_and_set_var_target_set_roundtrip() {
         http_config: Some(BankHttpConfigSpec {
             method: "POST".to_string(),
             url: "https://auth.example.com/token".to_string(),
+            query: BTreeMap::new(),
             headers,
+            body_format: None,
             body: Some(r#"{"grant":"client_credentials"}"#.to_string()),
+            form_data: Vec::new(),
+            urlencoded: BTreeMap::new(),
             timeout_ms: Some(2500),
             follow_redirects: false,
         }),

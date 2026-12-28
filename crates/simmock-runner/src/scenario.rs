@@ -285,7 +285,11 @@ pub struct ScenarioExecutionReport {
 
 #[derive(Debug, Default)]
 struct SecretTracker {
+    /// Flat/env/legacy secret key names returned by `init_env` / `init_variables` for error scrubbing.
     keys: HashSet<String>,
+    /// Scoped `(scope, key)` pairs preventing cross-set false positives in `filter_mutations` and `strip_final_vars`.
+    /// `scope` is a bank set slug (e.g. `"uat"`, `"global"`), `"env"`, or `""` for flat scenario-local vars.
+    scoped_secret_keys: HashSet<(String, String)>,
     values: Vec<String>,
 }
 
@@ -298,15 +302,43 @@ impl SecretTracker {
     ) -> Self {
         let mut tracker = Self::default();
         if let Some(extra) = extra_keys {
-            tracker.keys.extend(extra.iter().cloned());
+            for k in extra {
+                tracker.keys.insert(k.clone());
+                tracker
+                    .scoped_secret_keys
+                    .insert((String::new(), k.clone()));
+            }
         }
 
         for set in &project.bank.sets {
             for bank_var in &set.variables {
                 if bank_var.is_secret {
                     let symbol = bank_var_symbol(bank_var);
-                    tracker.keys.insert(symbol.to_owned());
-                    tracker.keys.insert(bank_var.key.clone());
+                    tracker.register_scoped_secret_key(&set.slug, symbol.to_owned(), None);
+                    tracker.register_scoped_secret_key(&set.slug, bank_var.key.clone(), None);
+                    if set.slug == "global"
+                        && !project.bank.sets.iter().any(|s| s.slug == symbol)
+                    {
+                        tracker
+                            .scoped_secret_keys
+                            .insert((String::new(), symbol.to_owned()));
+                    }
+                    if let Some(Value::Object(set_map)) = vars.get(&set.slug) {
+                        for k in [symbol, bank_var.key.as_str()] {
+                            if let Some(Value::String(s)) = set_map.get(k) {
+                                if !s.is_empty() {
+                                    tracker.values.push(s.clone());
+                                }
+                            }
+                        }
+                    }
+                    if set.slug == "global" {
+                        if let Some(Value::String(s)) = vars.get(symbol) {
+                            if !s.is_empty() {
+                                tracker.values.push(s.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -318,23 +350,16 @@ impl SecretTracker {
         {
             for ev in &env.variables {
                 if ev.is_secret {
-                    tracker.keys.insert(ev.key.clone());
+                    tracker.register_scoped_secret_key("env", ev.key.clone(), None);
                 }
             }
         }
 
-        for key in &tracker.keys {
-            if let Some(Value::String(s)) = vars.get(key) {
-                if !s.is_empty() {
-                    tracker.values.push(s.clone());
-                }
-            }
-            for val in vars.values() {
-                if let Value::Object(set_map) = val {
-                    if let Some(Value::String(s)) = set_map.get(key) {
-                        if !s.is_empty() {
-                            tracker.values.push(s.clone());
-                        }
+        for (scope, key) in &tracker.scoped_secret_keys {
+            if scope.is_empty() || scope == "env" {
+                if let Some(Value::String(s)) = vars.get(key) {
+                    if !s.is_empty() {
+                        tracker.values.push(s.clone());
                     }
                 }
             }
@@ -351,11 +376,26 @@ impl SecretTracker {
     }
 
     fn register_secret_key(&mut self, key: String, value: Option<&str>) {
-        self.keys.insert(key);
+        self.keys.insert(key.clone());
+        self.scoped_secret_keys.insert((String::new(), key));
         if let Some(v) = value.filter(|s| !s.is_empty()) {
             self.values.push(v.to_owned());
             self.normalize_values();
         }
+    }
+
+    fn register_scoped_secret_key(&mut self, scope: &str, key: String, value: Option<&str>) {
+        self.keys.insert(key.clone());
+        self.scoped_secret_keys.insert((scope.to_owned(), key));
+        if let Some(v) = value.filter(|s| !s.is_empty()) {
+            self.values.push(v.to_owned());
+            self.normalize_values();
+        }
+    }
+
+    fn is_scoped_secret(&self, scope: &str, key: &str) -> bool {
+        self.scoped_secret_keys
+            .contains(&(scope.to_owned(), key.to_owned()))
     }
 
     fn value_contains_secret(&self, val: &Value) -> bool {
@@ -423,14 +463,15 @@ impl SecretTracker {
     fn filter_extracted(&mut self, extracted: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
         let mut safe = BTreeMap::new();
         for (k, v) in extracted {
-            if self.keys.contains(&k) {
+            if self.is_scoped_secret("", &k) {
                 if let Value::String(s) = &v {
                     self.register_secret_key(k, Some(s));
                 }
                 continue;
             }
             if self.value_contains_secret(&v) {
-                self.keys.insert(k);
+                self.keys.insert(k.clone());
+                self.scoped_secret_keys.insert((String::new(), k));
                 continue;
             }
             safe.insert(k, v);
@@ -443,7 +484,7 @@ impl SecretTracker {
             Value::Object(map) => {
                 let mut clean = Map::new();
                 for (k, v) in map {
-                    if self.keys.contains(k) || self.values.iter().any(|s| k.contains(s)) {
+                    if self.values.iter().any(|s| k.contains(s)) {
                         continue;
                     }
                     if let Some(filtered) = self.strip_secret_value(v) {
@@ -459,10 +500,23 @@ impl SecretTracker {
     fn strip_final_vars(&self, vars: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
         let mut safe = BTreeMap::new();
         for (k, v) in vars {
-            if self.keys.contains(k) || self.values.iter().any(|s| k.contains(s)) {
+            if self.is_scoped_secret("", k) || self.values.iter().any(|s| k.contains(s)) {
                 continue;
             }
-            if let Some(filtered) = self.strip_secret_value(v) {
+            if let Value::Object(set_map) = v {
+                let mut clean = Map::new();
+                for (inner_k, inner_v) in set_map {
+                    if self.is_scoped_secret(k, inner_k)
+                        || self.values.iter().any(|s| inner_k.contains(s))
+                    {
+                        continue;
+                    }
+                    if let Some(filtered) = self.strip_secret_value(inner_v) {
+                        clean.insert(inner_k.clone(), filtered);
+                    }
+                }
+                safe.insert(k.clone(), Value::Object(clean));
+            } else if let Some(filtered) = self.strip_secret_value(v) {
                 safe.insert(k.clone(), filtered);
             }
         }
@@ -472,7 +526,10 @@ impl SecretTracker {
     fn filter_mutations(&self, mutations: Vec<CapturedVarMutation>) -> Vec<CapturedVarMutation> {
         mutations
             .into_iter()
-            .filter(|m| !self.keys.contains(&m.key) && !self.value_contains_secret(&m.value))
+            .filter(|m| {
+                !self.is_scoped_secret(&m.target_set_slug, &m.key)
+                    && !self.value_contains_secret(&m.value)
+            })
             .collect()
     }
 }
@@ -610,7 +667,7 @@ impl ScenarioExecutor {
         if let Some(env) = self.active_env() {
             for env_var in &env.variables {
                 if env_var.is_secret {
-                    tracker.register_secret_key(env_var.key.clone(), None);
+                    tracker.register_scoped_secret_key("env", env_var.key.clone(), None);
                     let secret_ref = format!("env/{}/{}", env.slug, env_var.key);
                     let resolved = self
                         .config
@@ -619,7 +676,11 @@ impl ScenarioExecutor {
                         .await
                         .map_err(|err| tracker.scrub_error(err))?;
                     if let Some(secret) = resolved {
-                        tracker.register_secret_key(env_var.key.clone(), Some(&secret));
+                        tracker.register_scoped_secret_key(
+                            "env",
+                            env_var.key.clone(),
+                            Some(&secret),
+                        );
                         env_map.insert(env_var.key.clone(), Value::String(secret));
                     }
                 } else if let Some(val) = &env_var.default_value {
@@ -657,8 +718,21 @@ impl ScenarioExecutor {
             for bank_var in &set.variables {
                 let symbol = bank_var_symbol(bank_var).to_owned();
                 if bank_var.is_secret {
-                    tracker.register_secret_key(symbol.clone(), None);
-                    tracker.register_secret_key(bank_var.key.clone(), None);
+                    tracker.register_scoped_secret_key(&set.slug, symbol.clone(), None);
+                    tracker.register_scoped_secret_key(&set.slug, bank_var.key.clone(), None);
+                    if set.slug == "global"
+                        && !self
+                            .config
+                            .project
+                            .bank
+                            .sets
+                            .iter()
+                            .any(|s| s.slug == symbol)
+                    {
+                        tracker
+                            .scoped_secret_keys
+                            .insert((String::new(), symbol.clone()));
+                    }
                     let primary_ref = if set.slug == "global" {
                         format!("bank/{}", bank_var.key)
                     } else {
@@ -686,7 +760,11 @@ impl ScenarioExecutor {
                         }
                     }
                     if let Some(secret) = resolved {
-                        tracker.register_secret_key(symbol.clone(), Some(&secret));
+                        tracker.register_scoped_secret_key(
+                            &set.slug,
+                            symbol.clone(),
+                            Some(&secret),
+                        );
                         set_obj.insert(symbol.clone(), Value::String(secret.clone()));
                         if set.slug == "global"
                             && !self
@@ -722,6 +800,9 @@ impl ScenarioExecutor {
         for (k, v) in &scenario.variables {
             if tracker.value_contains_secret(v) {
                 tracker.keys.insert(k.clone());
+                tracker
+                    .scoped_secret_keys
+                    .insert((String::new(), k.clone()));
             }
             vars.insert(k.clone(), v.clone());
         }
@@ -751,10 +832,12 @@ impl ScenarioExecutor {
         let mut owned_extra;
         let effective_extra = if extra_namespaces.contains_key("env") {
             if let Some(Value::Object(env_obj)) = extra_namespaces.get("env") {
-                for key in tracker.keys.clone() {
-                    if let Some(Value::String(s)) = env_obj.get(&key) {
-                        if !s.is_empty() {
-                            tracker.register_secret_key(key, Some(s));
+                for (scope, key) in tracker.scoped_secret_keys.clone() {
+                    if scope == "env" {
+                        if let Some(Value::String(s)) = env_obj.get(&key) {
+                            if !s.is_empty() {
+                                tracker.register_scoped_secret_key("env", key, Some(s));
+                            }
                         }
                     }
                 }
@@ -2384,7 +2467,7 @@ fn resolve_active_env_slug(
     }
 }
 
-fn apply_var_mutation(
+pub(crate) fn apply_var_mutation(
     vars: &mut BTreeMap<String, Value>,
     target_set_slug: Option<&str>,
     key: &str,
@@ -4380,8 +4463,12 @@ service Commerce {
             http_config: Some(BankHttpConfigSpec {
                 method: "POST".to_owned(),
                 url: format!("http://127.0.0.1:{port}/issue"),
+                query: BTreeMap::new(),
                 headers: BTreeMap::new(),
+                body_format: None,
                 body: None,
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::new(),
                 timeout_ms: Some(2_000),
                 follow_redirects: false,
             }),
@@ -4890,5 +4977,100 @@ service Commerce {
         let ambig = resolve_bank_operation(&sets, "dup_op", None, None, "s1")
             .expect_err("ambiguous op across sets must error");
         assert!(ambig.en.contains("operation_set_slug"), "en={}", ambig.en);
+    }
+
+    #[test]
+    fn secret_tracker_isolates_same_key_across_bank_sets() {
+        let project = SimMockProjectEnvelope {
+            format: PROJECT_FORMAT.to_owned(),
+            exported_at: "2026-12-28T00:00:00Z".to_owned(),
+            project: ProjectMeta {
+                code: "tracker-iso".to_owned(),
+                name: "Tracker Iso".to_owned(),
+                description: String::new(),
+                faker_locale: "en_US".to_owned(),
+                base_path: String::new(),
+                default_port: 9000,
+                global_headers: BTreeMap::new(),
+                upstream_proxy: None,
+            },
+            directories: Vec::new(),
+            environments: Vec::new(),
+            apis: Vec::new(),
+            bank: BankSpec {
+                datasources: Vec::new(),
+                sets: vec![
+                    BankVariableSetSpec {
+                        slug: "uat".to_owned(),
+                        name: "UAT".to_owned(),
+                        description: String::new(),
+                        is_builtin: false,
+                        variables: vec![BankVariableSpec {
+                            key: "token".to_owned(),
+                            name: "token".to_owned(),
+                            value: None,
+                            is_secret: true,
+                            source: "manual".to_owned(),
+                            description: None,
+                        }],
+                        operations: Vec::new(),
+                    },
+                    BankVariableSetSpec {
+                        slug: "test".to_owned(),
+                        name: "Test".to_owned(),
+                        description: String::new(),
+                        is_builtin: false,
+                        variables: vec![BankVariableSpec {
+                            key: "token".to_owned(),
+                            name: "token".to_owned(),
+                            value: Some("public-test-token".to_owned()),
+                            is_secret: false,
+                            source: "manual".to_owned(),
+                            description: None,
+                        }],
+                        operations: Vec::new(),
+                    },
+                ],
+            },
+            scenarios: Vec::new(),
+            load_plans: Vec::new(),
+            assets_manifest: Vec::new(),
+        };
+
+        let mut vars = BTreeMap::new();
+        vars.insert("uat".to_owned(), json!({ "token": "super-secret-uat-999" }));
+        vars.insert("test".to_owned(), json!({ "token": "public-test-token" }));
+        let tracker = SecretTracker::from_project_and_vars(&project, "", &vars, None);
+
+        let mutations = vec![
+            CapturedVarMutation {
+                target_set_slug: "uat".to_owned(),
+                key: "token".to_owned(),
+                value: json!("new-uat-secret"),
+            },
+            CapturedVarMutation {
+                target_set_slug: "test".to_owned(),
+                key: "token".to_owned(),
+                value: json!("new-public-test-token"),
+            },
+        ];
+        let kept = tracker.filter_mutations(mutations);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].target_set_slug, "test");
+        assert_eq!(kept[0].key, "token");
+
+        let safe_vars = tracker.strip_final_vars(&vars);
+        assert!(safe_vars
+            .get("uat")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("token"))
+            .is_none());
+        assert_eq!(
+            safe_vars
+                .get("test")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("token")),
+            Some(&json!("public-test-token"))
+        );
     }
 }

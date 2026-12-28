@@ -31,7 +31,8 @@ pub use sync::{
 
 pub use model::{
     bank_var_symbol, builtin_global_set_spec, validate_project_code, ApiSpec, AssertionSpec,
-    AssetKind, AssetManifestEntry, BankHttpConfigSpec, BankOperationSpec, BankOperationType,
+    AssetKind, AssetManifestEntry, BankHttpConfigSpec, BankHttpFormFieldSpec, BankOperationSpec,
+    BankOperationType,
     BankSpec, BankVariableSetSpec, BankVariableSpec, CaptureRuleSpec, DataSourceSpec,
     DataSourceType, DatasetBindingSpec, DatasetSharingMode, EnvVariableSpec, EnvironmentScope,
     EnvironmentSpec, ExampleStub, ExtractRuleSpec, GrpcCallType, GrpcMethodSpec, LatencySummaryMs,

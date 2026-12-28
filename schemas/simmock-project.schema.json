@@ -212,10 +212,24 @@
             "null"
           ]
         },
+        "body_format": {
+          "description": "Optional body encoding format (`\"json\"`, `\"raw\"`, `\"form\"`, `\"urlencoded\"`, `\"multipart\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "follow_redirects": {
           "default": false,
           "description": "Whether HTTP redirects should be followed automatically.",
           "type": "boolean"
+        },
+        "form_data": {
+          "description": "Optional multipart/form-data fields when `body_format` is `\"form\"` or `\"multipart\"`.",
+          "items": {
+            "$ref": "#/definitions/BankHttpFormFieldSpec"
+          },
+          "type": "array"
         },
         "headers": {
           "additionalProperties": {
@@ -229,6 +243,13 @@
           "description": "HTTP method (`GET`, `POST`, etc.).",
           "type": "string"
         },
+        "query": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Query parameter templates appended to `url` without overwriting existing pairs.",
+          "type": "object"
+        },
         "timeout_ms": {
           "description": "Optional HTTP-specific request timeout override in milliseconds.",
           "format": "uint64",
@@ -241,11 +262,53 @@
         "url": {
           "description": "Target URL template (may reference `${env.*}` or `${vars.*}`).",
           "type": "string"
+        },
+        "urlencoded": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional `application/x-www-form-urlencoded` key/value templates when `body_format` is `\"urlencoded\"`.",
+          "type": "object"
         }
       },
       "required": [
         "method",
         "url"
+      ],
+      "type": "object"
+    },
+    "BankHttpFormFieldSpec": {
+      "description": "Multipart/form-data field definition attached to a [`BankHttpConfigSpec`].",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether this form field is active.",
+          "type": "boolean"
+        },
+        "file_path": {
+          "description": "Optional local file path (not synced / requires host content at execution time).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_file": {
+          "default": false,
+          "description": "Whether this field represents a local file upload.",
+          "type": "boolean"
+        },
+        "key": {
+          "description": "Form field key.",
+          "type": "string"
+        },
+        "value": {
+          "default": "",
+          "description": "Form field value template (for text fields).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
       ],
       "type": "object"
     },
@@ -484,7 +547,8 @@
       "description": "Variable extraction rule binding a query or HTTP result path to a named variable.",
       "properties": {
         "path": {
-          "description": "JSONPath / result selector expression.",
+          "default": "",
+          "description": "JSONPath / result selector expression (may be empty for regex-only rules).",
           "type": "string"
         },
         "regex": {
@@ -507,7 +571,6 @@
         }
       },
       "required": [
-        "path",
         "var"
       ],
       "type": "object"

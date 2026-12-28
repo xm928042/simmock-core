@@ -595,6 +595,29 @@ pub enum BankOperationType {
     HttpCall,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Multipart/form-data field definition attached to a [`BankHttpConfigSpec`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct BankHttpFormFieldSpec {
+    /// Form field key.
+    pub key: String,
+    /// Form field value template (for text fields).
+    #[serde(default)]
+    pub value: String,
+    /// Whether this form field is active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Whether this field represents a local file upload.
+    #[serde(default)]
+    pub is_file: bool,
+    /// Optional local file path (not synced / requires host content at execution time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+}
+
 /// HTTP request configuration attached to a [`BankOperationSpec`] when `op_type == HttpCall`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct BankHttpConfigSpec {
@@ -602,12 +625,24 @@ pub struct BankHttpConfigSpec {
     pub method: String,
     /// Target URL template (may reference `${env.*}` or `${vars.*}`).
     pub url: String,
+    /// Query parameter templates appended to `url` without overwriting existing pairs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query: BTreeMap<String, String>,
     /// Request headers template map.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Optional body encoding format (`"json"`, `"raw"`, `"form"`, `"urlencoded"`, `"multipart"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_format: Option<String>,
     /// Optional request body template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// Optional multipart/form-data fields when `body_format` is `"form"` or `"multipart"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_data: Vec<BankHttpFormFieldSpec>,
+    /// Optional `application/x-www-form-urlencoded` key/value templates when `body_format` is `"urlencoded"`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub urlencoded: BTreeMap<String, String>,
     /// Optional HTTP-specific request timeout override in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -621,7 +656,8 @@ pub struct BankHttpConfigSpec {
 pub struct CaptureRuleSpec {
     /// Destination variable name.
     pub var: String,
-    /// JSONPath / result selector expression.
+    /// JSONPath / result selector expression (may be empty for regex-only rules).
+    #[serde(default)]
     pub path: String,
     /// Optional regex post-extraction pattern applied to the selected value.
     #[serde(default, skip_serializing_if = "Option::is_none")]

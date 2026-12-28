@@ -14,10 +14,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
-use simmock_matcher::{eval_jsonpath, JsonPathResult};
+use simmock_matcher::{compile_linear_regex, eval_jsonpath, JsonPathResult};
 use simmock_protocol::{
-    BankOperationSpec, BankOperationType, BankVariableSetSpec, BankVariableSpec, CaptureRuleSpec,
-    DataSourceSpec, DataSourceType,
+    bank_var_symbol, BankOperationSpec, BankOperationType, BankVariableSetSpec, BankVariableSpec,
+    CaptureRuleSpec, DataSourceSpec, DataSourceType,
 };
 use simmock_template::{
     OutboundCaller, OutboundContext, OutboundPolicy, TemplateEngine, VarExpandOptions,
@@ -26,7 +26,10 @@ use tokio::sync::RwLock;
 
 use crate::bank_guard::{validate_redis_command, validate_sql_access_for_dialect, SqlDialect};
 use crate::error::{self, BilingualError};
-use crate::http_client::{RunnerHttpClient, RunnerHttpRequest};
+use crate::http_client::{
+    encode_multipart_form_data, generate_multipart_boundary, MultipartField, MultipartFieldValue,
+    RunnerHttpClient, RunnerHttpRequest,
+};
 use crate::redis_connector::{
     connect_redis, execute_redis_command_with_retry_hint, ping_redis_with_retry_hint,
     RedisConnectContext, RedisExecutionResult, RedisFailureKind, RedisPoolHandle,
@@ -42,6 +45,73 @@ use crate::sql_connector::{
 };
 
 const SERVER_MANAGED_HOST: &str = "<server-managed>";
+
+/// Default timeout in milliseconds for Data Bank `HttpCall` operations.
+pub const DEFAULT_HTTP_BANK_TIMEOUT_MS: u64 = 5_000;
+
+/// Maximum timeout in milliseconds permitted for Data Bank `HttpCall` operations (120 seconds).
+pub const MAX_HTTP_BANK_TIMEOUT_MS: u64 = 120_000;
+
+/// Clamps an HTTP Data Bank timeout to `1..=MAX_HTTP_BANK_TIMEOUT_MS`, falling back to
+/// `default_ms` (or [`DEFAULT_HTTP_BANK_TIMEOUT_MS`] when both are zero).
+#[must_use]
+pub const fn clamp_http_bank_timeout_ms(requested_ms: u64, default_ms: u64) -> u64 {
+    let raw = if requested_ms > 0 {
+        requested_ms
+    } else if default_ms > 0 {
+        default_ms
+    } else {
+        DEFAULT_HTTP_BANK_TIMEOUT_MS
+    };
+    if raw > MAX_HTTP_BANK_TIMEOUT_MS {
+        MAX_HTTP_BANK_TIMEOUT_MS
+    } else {
+        raw
+    }
+}
+
+/// Scrubs all known secret values from `text`, replacing matches with `[REDACTED]`.
+#[must_use]
+pub fn scrub_text_with_secret_values(text: &str, secrets: &[String]) -> String {
+    if secrets.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = error::scrub_secret(&out, Some(secret));
+        }
+    }
+    out
+}
+
+/// Recursively scrubs all known secret values from JSON keys and string values.
+#[must_use]
+pub fn scrub_json_with_secret_values(value: Value, secrets: &[String]) -> Value {
+    if secrets.is_empty() {
+        return value;
+    }
+    match value {
+        Value::String(s) => Value::String(scrub_text_with_secret_values(&s, secrets)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|v| scrub_json_with_secret_values(v, secrets))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    (
+                        scrub_text_with_secret_values(&k, secrets),
+                        scrub_json_with_secret_values(v, secrets),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
 
 /// Configuration for [`BankConnectorManager`].
 #[derive(Clone)]
@@ -178,6 +248,10 @@ pub struct BankHttpExecutionResult {
     /// Response headers map.
     pub headers: BTreeMap<String, String>,
     /// Parsed JSON body when valid JSON, string otherwise, or `null` when empty.
+    ///
+    /// When returned from [`BankConnectorManager::execute_operation_with_sets`], the single
+    /// parsed body lives in [`BankOperationResult::result_json`]`["body"]` and this field is
+    /// set to `Value::Null` to avoid doubling peak memory for large responses.
     pub body: serde_json::Value,
     /// HTTP request round-trip duration in milliseconds.
     pub duration_ms: f64,
@@ -638,11 +712,30 @@ impl BankConnectorManager {
         let effective_timeout =
             clamp_bank_timeout_ms(op.timeout_ms, self.config.default_timeout_ms);
 
-        let (sql, redis, http, datasource_key) = if op.op_type == BankOperationType::HttpCall {
-            let mut rendered_headers = BTreeMap::new();
-            let http_res = match self
-                .execute_http_operation(op, &effective_ctx, effective_timeout, &mut rendered_headers)
-                .await
+        let mut http_rendered_headers = BTreeMap::new();
+        let (sql, redis, mut http, datasource_key) = if op.op_type == BankOperationType::HttpCall {
+            let http_timeout = op
+                .http_config
+                .as_ref()
+                .and_then(|c| c.timeout_ms)
+                .filter(|&t| t > 0)
+                .unwrap_or_else(|| {
+                    if op.timeout_ms > 0 {
+                        op.timeout_ms
+                    } else if self.config.default_timeout_ms > 0 {
+                        self.config.default_timeout_ms
+                    } else {
+                        DEFAULT_HTTP_BANK_TIMEOUT_MS
+                    }
+                });
+            let http_timeout = clamp_http_bank_timeout_ms(http_timeout, DEFAULT_HTTP_BANK_TIMEOUT_MS);
+            let http_res = match Box::pin(self.execute_http_operation(
+                op,
+                &effective_ctx,
+                http_timeout,
+                &mut http_rendered_headers,
+            ))
+            .await
             {
                 Ok(res) => res,
                 Err(err) => {
@@ -651,7 +744,7 @@ impl BankConnectorManager {
                         op,
                         &effective_ctx,
                         var_sets.as_deref(),
-                        &rendered_headers,
+                        &http_rendered_headers,
                     )
                     .await;
                     return Err(scrub_error_secrets(err, &secrets));
@@ -826,7 +919,8 @@ impl BankConnectorManager {
         };
 
         // 4. Build unified JSON result and apply capture_rules (JSONPath + optional regex).
-        let result_json = match (&sql, &redis, &http) {
+        // For HttpCall, move `http_res.body` into `result_json["body"]` so we never hold two full copies.
+        let mut result_json = match (&sql, &redis, &mut http) {
             (Some(sql_res), None, None) => serde_json::to_value(sql_res).map_err(|err| {
                 error::protocol_error(
                     format!("SQL 结果序列化失败：{err}"),
@@ -840,18 +934,48 @@ impl BankConnectorManager {
                 "command": redis_res.command,
                 "value": redis_res.value,
             }),
-            (None, None, Some(http_res)) => json!({
-                "status_code": http_res.status_code,
-                "final_url": http_res.final_url,
-                "headers": http_res.headers,
-                "body": http_res.body,
-                "duration_ms": http_res.duration_ms,
-            }),
+            (None, None, Some(http_res)) => {
+                let single_body = std::mem::take(&mut http_res.body);
+                json!({
+                    "status_code": http_res.status_code,
+                    "final_url": http_res.final_url,
+                    "headers": http_res.headers,
+                    "body": single_body,
+                    "duration_ms": http_res.duration_ms,
+                })
+            }
             _ => Value::Null,
         };
 
         let (captured_vars, captured_mutations) =
             apply_capture_rules(&op.capture_rules, &result_json, effective_owning_set)?;
+
+        // Scrub known secret values from HttpCall success body, headers, and final_url.
+        if let Some(http_res) = http.as_mut() {
+            let secrets = collect_http_secrets(
+                self.config.secret_provider.as_ref(),
+                op,
+                &effective_ctx,
+                var_sets.as_deref(),
+                &http_rendered_headers,
+            )
+            .await;
+            if !secrets.is_empty() {
+                result_json = scrub_json_with_secret_values(result_json, &secrets);
+                http_res.final_url = scrub_text_with_secret_values(&http_res.final_url, &secrets);
+                let scrubbed_headers = http_res
+                    .headers
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            scrub_text_with_secret_values(k, &secrets),
+                            scrub_text_with_secret_values(v, &secrets),
+                        )
+                    })
+                    .collect();
+                http_res.headers = scrubbed_headers;
+            }
+        }
 
         // 5. Writeback guard: mutate var_sets ONLY when explicitly authorized.
         let persistent_writeback_applied = if allow_persistent_writeback {
@@ -908,7 +1032,37 @@ impl BankConnectorManager {
         let mut engine = TemplateEngine::new();
         let expanded_ctx = engine.expand_context_vars(template_ctx, VarExpandOptions::default())?;
 
-        let rendered_url = engine.render_text(&http_cfg.url, &expanded_ctx)?;
+        let mut rendered_url = engine.render_text(&http_cfg.url, &expanded_ctx)?;
+        if !http_cfg.query.is_empty() {
+            let mut parsed_url = url::Url::parse(rendered_url.trim()).map_err(|err| {
+                error::invalid_http_config(
+                    format!("操作 `{}` 的 URL `{rendered_url}` 无效：{err}", op.key),
+                    format!(
+                        "operation `{}` has invalid URL `{}`: {}",
+                        error::sanitize_ascii(&op.key),
+                        error::sanitize_ascii(rendered_url.trim()),
+                        error::sanitize_ascii(&err.to_string())
+                    ),
+                )
+            })?;
+            {
+                let mut pairs = parsed_url.query_pairs_mut();
+                for (raw_k, raw_v) in &http_cfg.query {
+                    let rk = if raw_k.contains("${") || raw_k.contains("$${") {
+                        engine.render_text(raw_k, &expanded_ctx)?
+                    } else {
+                        raw_k.clone()
+                    };
+                    let rv = if raw_v.contains("${") || raw_v.contains("$${") {
+                        engine.render_text(raw_v, &expanded_ctx)?
+                    } else {
+                        raw_v.clone()
+                    };
+                    pairs.append_pair(&rk, &rv);
+                }
+            }
+            rendered_url = parsed_url.into();
+        }
         let method = {
             let trimmed = http_cfg.method.trim();
             if trimmed.is_empty() {
@@ -935,44 +1089,144 @@ impl BankConnectorManager {
             headers.insert(rendered_k, rendered_v);
         }
 
-        let body_bytes = match http_cfg.body.as_deref() {
-            None => None,
-            Some(raw_body) => {
-                let rendered = if let Ok(parsed) = serde_json::from_str::<Value>(raw_body) {
-                    if parsed.is_object() || parsed.is_array() {
-                        if !headers
-                            .keys()
-                            .any(|k| k.eq_ignore_ascii_case("content-type"))
-                        {
-                            headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let body_format = http_cfg
+            .body_format
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let body_bytes = match body_format.as_deref() {
+            Some("urlencoded") => {
+                if !http_cfg.urlencoded.is_empty() {
+                    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                    for (raw_k, raw_v) in &http_cfg.urlencoded {
+                        let rk = if raw_k.contains("${") || raw_k.contains("$${") {
+                            engine.render_text(raw_k, &expanded_ctx)?
+                        } else {
+                            raw_k.clone()
+                        };
+                        let rv = if raw_v.contains("${") || raw_v.contains("$${") {
+                            engine.render_text(raw_v, &expanded_ctx)?
+                        } else {
+                            raw_v.clone()
+                        };
+                        ser.append_pair(&rk, &rv);
+                    }
+                    if !headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers.insert(
+                            "content-type".to_owned(),
+                            "application/x-www-form-urlencoded".to_owned(),
+                        );
+                    }
+                    Some(ser.finish().into_bytes())
+                } else {
+                    match http_cfg.body.as_deref() {
+                        None => None,
+                        Some(raw_body) => {
+                            let rendered =
+                                if raw_body.contains("${") || raw_body.contains("$${") {
+                                    engine.render_text(raw_body, &expanded_ctx)?
+                                } else {
+                                    raw_body.to_owned()
+                                };
+                            if !headers
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case("content-type"))
+                            {
+                                headers.insert(
+                                    "content-type".to_owned(),
+                                    "application/x-www-form-urlencoded".to_owned(),
+                                );
+                            }
+                            Some(rendered.into_bytes())
                         }
-                        let val = engine.render_json(&parsed, &expanded_ctx)?;
-                        serde_json::to_string(&val).map_err(|err| {
-                            error::protocol_error(
-                                format!("序列化 HTTP 操作请求体失败：{err}"),
-                                format!(
-                                    "failed to serialize HTTP operation body: {}",
-                                    error::sanitize_ascii(&err.to_string())
-                                ),
-                            )
-                        })?
+                    }
+                }
+            }
+            Some("form" | "multipart") => {
+                let mut fields = Vec::new();
+                for entry in &http_cfg.form_data {
+                    if !entry.enabled {
+                        continue;
+                    }
+                    let rk = if entry.key.contains("${") || entry.key.contains("$${") {
+                        engine.render_text(&entry.key, &expanded_ctx)?
+                    } else {
+                        entry.key.clone()
+                    };
+                    if entry.is_file {
+                        return Err(error::invalid_http_config(
+                            format!(
+                                "HTTP 数据银行操作 `{}` 的表单文件字段 `{rk}` 缺少本地文件内容，暂不支持直接发送文件引用",
+                                op.key
+                            ),
+                            format!(
+                                "HTTP Data Bank operation `{}` multipart file field `{}` has no inline file content",
+                                error::sanitize_ascii(&op.key),
+                                error::sanitize_ascii(&rk)
+                            ),
+                        ));
+                    }
+                    let rv = if entry.value.contains("${") || entry.value.contains("$${") {
+                        engine.render_text(&entry.value, &expanded_ctx)?
+                    } else {
+                        entry.value.clone()
+                    };
+                    fields.push(MultipartField {
+                        name: rk,
+                        value: MultipartFieldValue::Text { value: rv },
+                        content_type: None,
+                    });
+                }
+                let boundary = generate_multipart_boundary();
+                let (ct, encoded) = encode_multipart_form_data(&fields, &boundary);
+                headers.insert("content-type".to_owned(), ct);
+                Some(encoded)
+            }
+            _ => match http_cfg.body.as_deref() {
+                None => None,
+                Some(raw_body) => {
+                    let rendered = if let Ok(parsed) = serde_json::from_str::<Value>(raw_body) {
+                        if parsed.is_object() || parsed.is_array() {
+                            if !headers
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case("content-type"))
+                            {
+                                headers
+                                    .insert("content-type".to_owned(), "application/json".to_owned());
+                            }
+                            let val = engine.render_json(&parsed, &expanded_ctx)?;
+                            serde_json::to_string(&val).map_err(|err| {
+                                error::protocol_error(
+                                    format!("序列化 HTTP 操作请求体失败：{err}"),
+                                    format!(
+                                        "failed to serialize HTTP operation body: {}",
+                                        error::sanitize_ascii(&err.to_string())
+                                    ),
+                                )
+                            })?
+                        } else if raw_body.contains("${") || raw_body.contains("$${") {
+                            engine.render_text(raw_body, &expanded_ctx)?
+                        } else {
+                            raw_body.to_owned()
+                        }
                     } else if raw_body.contains("${") || raw_body.contains("$${") {
                         engine.render_text(raw_body, &expanded_ctx)?
                     } else {
                         raw_body.to_owned()
-                    }
-                } else if raw_body.contains("${") || raw_body.contains("$${") {
-                    engine.render_text(raw_body, &expanded_ctx)?
-                } else {
-                    raw_body.to_owned()
-                };
-                Some(rendered.into_bytes())
-            }
+                    };
+                    Some(rendered.into_bytes())
+                }
+            },
         };
 
-        let timeout_ms = clamp_bank_timeout_ms(
-            http_cfg.timeout_ms.filter(|&t| t > 0).unwrap_or(default_timeout_ms),
-            default_timeout_ms,
+        let timeout_ms = clamp_http_bank_timeout_ms(
+            http_cfg
+                .timeout_ms
+                .filter(|&t| t > 0)
+                .unwrap_or(default_timeout_ms),
+            DEFAULT_HTTP_BANK_TIMEOUT_MS,
         );
         let mut req = RunnerHttpRequest::new(method, rendered_url.trim().to_owned());
         req.headers = headers;
@@ -1118,14 +1372,7 @@ fn build_effective_bank_context(
                         if var.is_secret {
                             continue;
                         }
-                        let sym = {
-                            let name = var.name.trim();
-                            if name.is_empty() {
-                                var.key.trim()
-                            } else {
-                                name
-                            }
-                        };
+                        let sym = bank_var_symbol(var);
                         if sym.is_empty() {
                             continue;
                         }
@@ -1153,25 +1400,23 @@ fn apply_capture_rules(
 
     for rule in rules {
         let path = rule.path.trim();
-        if path.is_empty() {
-            continue;
-        }
-        let JsonPathResult::Present(raw_val) = eval_jsonpath(result_json, path)? else {
-            continue;
+        let regex_pattern = rule.regex.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let mut value = if path.is_empty() {
+            if regex_pattern.is_none() {
+                continue;
+            }
+            match result_json {
+                Value::String(s) => Value::String(s.clone()),
+                other => Value::String(other.to_string()),
+            }
+        } else {
+            let JsonPathResult::Present(raw_val) = eval_jsonpath(result_json, path)? else {
+                continue;
+            };
+            raw_val.into_owned()
         };
-        let mut value = raw_val.into_owned();
-        if let Some(pattern) = rule.regex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let re = regex::Regex::new(pattern).map_err(|err| {
-                error::invalid_regex(
-                    format!("规则 `{}` 正则 `{pattern}` 编译失败：{err}", rule.var),
-                    format!(
-                        "rule `{}` failed to compile regex `{}`: {}",
-                        error::sanitize_ascii(&rule.var),
-                        error::sanitize_ascii(pattern),
-                        error::sanitize_ascii(&err.to_string())
-                    ),
-                )
-            })?;
+        if let Some(pattern) = regex_pattern {
+            let re = compile_linear_regex(pattern)?;
             let text = match &value {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
@@ -1422,9 +1667,9 @@ async fn collect_http_secrets(
 }
 
 fn scrub_error_secrets(mut err: BilingualError, secrets: &[String]) -> BilingualError {
-    for secret in secrets {
-        err.zh = error::scrub_secret(&err.zh, Some(secret));
-        err.en = error::sanitize_ascii(&error::scrub_secret(&err.en, Some(secret)));
+    if !secrets.is_empty() {
+        err.zh = scrub_text_with_secret_values(&err.zh, secrets);
+        err.en = error::sanitize_ascii(&scrub_text_with_secret_values(&err.en, secrets));
     }
     err
 }
@@ -2392,8 +2637,12 @@ mod tests {
             http_config: Some(BankHttpConfigSpec {
                 method: "POST".to_owned(),
                 url: "${env.API_BASE}/token".to_owned(),
+                query: BTreeMap::new(),
                 headers: BTreeMap::from([("X-Client".to_owned(), "simmock".to_owned())]),
+                body_format: None,
                 body: Some(r#"{"scope":"${vars.uat_auth.scope}"}"#.to_owned()),
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::new(),
                 timeout_ms: Some(2_000),
                 follow_redirects: false,
             }),
@@ -2572,8 +2821,12 @@ mod tests {
             http_config: Some(BankHttpConfigSpec {
                 method: "GET".to_owned(),
                 url: format!("http://127.0.0.1:{port}/next"),
+                query: BTreeMap::new(),
                 headers: BTreeMap::new(),
+                body_format: None,
                 body: None,
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::new(),
                 timeout_ms: Some(2_000),
                 follow_redirects: false,
             }),
@@ -2704,12 +2957,16 @@ mod tests {
             http_config: Some(BankHttpConfigSpec {
                 method: "POST".to_owned(),
                 url: format!("http://127.0.0.1:{port}/echo"),
+                query: BTreeMap::new(),
                 headers: BTreeMap::new(),
                 // Intentionally no `${` anywhere in raw JSON: tests JSON AST `$set`/`$if` and `$${...}`!
+                body_format: None,
                 body: Some(
                     r#"{"$set":{"mode":"fast"},"enabled":{"$if":"mode == 'fast'","$then":true,"$else":false},"literal":"$${keep}"}"#
                         .to_owned(),
                 ),
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::new(),
                 timeout_ms: Some(2_000),
                 follow_redirects: false,
             }),
@@ -2805,11 +3062,15 @@ mod tests {
                 url: format!(
                     "http://127.0.0.1:9999/?e=${{env.API_TOKEN}}&s={set_secret}&j=${{env.MY_JWT}}&x=${{env.SESSION_VAL}}"
                 ),
+                query: BTreeMap::new(),
                 headers: BTreeMap::from([
                     ("Authorization".to_owned(), "Bearer ${env.MY_JWT}".to_owned()),
                     ("X-Auth-Token".to_owned(), "${env.SESSION_VAL}".to_owned()),
                 ]),
+                body_format: None,
                 body: None,
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::new(),
                 timeout_ms: Some(1_000),
                 follow_redirects: false,
             }),
@@ -2889,11 +3150,15 @@ mod tests {
                 http_config: Some(BankHttpConfigSpec {
                     method: "GET".to_owned(),
                     url: "http://127.0.0.1:9999/check".to_owned(),
+                    query: BTreeMap::new(),
                     headers: BTreeMap::from([(
                         "Authorization".to_owned(),
                         header_val.to_owned(),
                     )]),
+                    body_format: None,
                     body: None,
+                    form_data: Vec::new(),
+                    urlencoded: BTreeMap::new(),
                     timeout_ms: Some(1_000),
                     follow_redirects: false,
                 }),
@@ -2945,6 +3210,7 @@ mod tests {
             http_config: Some(BankHttpConfigSpec {
                 method: "GET".to_owned(),
                 url: "http://127.0.0.1:9999/check".to_owned(),
+                query: BTreeMap::new(),
                 headers: BTreeMap::from([
                     (
                         "Authorization".to_owned(),
@@ -2955,7 +3221,10 @@ mod tests {
                         "${env.dyn_hdr_secret_98765}".to_owned(),
                     ),
                 ]),
+                body_format: None,
                 body: None,
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::new(),
                 timeout_ms: Some(1_000),
                 follow_redirects: false,
             }),
@@ -2999,11 +3268,15 @@ mod tests {
             http_config: Some(BankHttpConfigSpec {
                 method: "GET".to_owned(),
                 url: "http://127.0.0.1:9999/check".to_owned(),
+                query: BTreeMap::new(),
                 headers: BTreeMap::from([(
                     "Authorization".to_owned(),
                     "Bearer ${env.MISSING_TOKEN}".to_owned(),
                 )]),
+                body_format: None,
                 body: None,
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::new(),
                 timeout_ms: Some(1_000),
                 follow_redirects: false,
             }),
@@ -3089,8 +3362,12 @@ mod tests {
             http_config: Some(BankHttpConfigSpec {
                 method: "GET".to_owned(),
                 url: format!("http://127.0.0.1:9999/?leaked={secret_val}"),
+                query: BTreeMap::new(),
                 headers: BTreeMap::new(),
+                body_format: None,
                 body: None,
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::new(),
                 timeout_ms: Some(1_000),
                 follow_redirects: false,
             }),
@@ -3128,5 +3405,140 @@ mod tests {
             err.zh.contains("[REDACTED]") && err.en.contains("[REDACTED]"),
             "expected [REDACTED] placeholder in scrubbed error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn w06_http_call_query_urlencoded_regex_capture_timeout_and_success_scrubbing() {
+        use simmock_protocol::{BankHttpConfigSpec, BankVariableSetSpec, BankVariableSpec};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert_eq!(MAX_HTTP_BANK_TIMEOUT_MS, 120_000);
+        assert_eq!(clamp_http_bank_timeout_ms(0, 0), 5_000);
+        assert_eq!(clamp_http_bank_timeout_ms(300_000, 0), 120_000);
+
+        let secret_val = "live_bank_resp_secret_8899";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp_body = format!(
+                r#"{{"echo_token":"{secret_val}","note":"session=sess_42"}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Echo: {secret_val}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+            req
+        });
+
+        let mut sets = vec![BankVariableSetSpec {
+            slug: "uat".to_owned(),
+            name: "UAT".to_owned(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![BankVariableSpec {
+                key: "api_key".to_owned(),
+                name: "api_key".to_owned(),
+                value: None,
+                is_secret: true,
+                source: "manual".to_owned(),
+                description: None,
+            }],
+            operations: Vec::new(),
+        }];
+
+        let op = BankOperationSpec {
+            key: "post_form".to_owned(),
+            name: "Post Form".to_owned(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(BankHttpConfigSpec {
+                method: "POST".to_owned(),
+                url: format!("http://127.0.0.1:{port}/submit?existing=1"),
+                query: BTreeMap::from([("extra".to_owned(), "two".to_owned())]),
+                headers: BTreeMap::new(),
+                body_format: Some("urlencoded".to_owned()),
+                body: None,
+                form_data: Vec::new(),
+                urlencoded: BTreeMap::from([("grant_type".to_owned(), "client_credentials".to_owned())]),
+                timeout_ms: Some(15_000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 0,
+            max_rows: None,
+            is_write: false,
+            capture_rules: vec![CaptureRuleSpec {
+                var: "session_id".to_owned(),
+                path: String::new(),
+                regex: Some(r"session=(sess_\d+)".to_owned()),
+                target_set_slug: None,
+            }],
+        };
+
+        let mgr = BankConnectorManager::new(BankConnectorConfig::new(
+            Arc::new(DesktopLocalPolicy::new()),
+            Arc::new(TrackingSecretProvider::new(&[("bank-set/uat/api_key", secret_val)])),
+        ));
+        let res = mgr
+            .execute_operation_with_sets(None, &op, "uat", &json!({}), &[], None, Some(&mut sets), false)
+            .await
+            .expect("http_call succeeds");
+        let raw_req = server.await.expect("server join");
+        assert!(raw_req.contains("existing=1"), "raw_req={raw_req}");
+        assert!(raw_req.contains("extra=two"), "raw_req={raw_req}");
+        assert!(raw_req.to_ascii_lowercase().contains("application/x-www-form-urlencoded"));
+        assert!(raw_req.contains("grant_type=client_credentials"));
+
+        // Regex-only capture rule worked on result_json string.
+        assert_eq!(res.captured_vars.get("session_id"), Some(&json!("sess_42")));
+        // Single-body optimization: http.body is Value::Null while result_json["body"] holds scrubbed body.
+        assert_eq!(res.http.as_ref().map(|h| &h.body), Some(&Value::Null));
+        let dumped = res.result_json.to_string();
+        assert!(!dumped.contains(secret_val), "body/headers leaked secret: {dumped}");
+        assert!(dumped.contains("[REDACTED]"));
+        let echoed_hdr = res
+            .http
+            .as_ref()
+            .and_then(|h| h.headers.get("x-echo"))
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(!echoed_hdr.contains(secret_val));
+        assert!(echoed_hdr.contains("[REDACTED]"));
+
+        // Multipart file field without inline content returns explicit error.
+        let file_op = BankOperationSpec {
+            http_config: Some(BankHttpConfigSpec {
+                method: "POST".to_owned(),
+                url: format!("http://127.0.0.1:{port}/upload"),
+                query: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                body_format: Some("multipart".to_owned()),
+                body: None,
+                form_data: vec![simmock_protocol::BankHttpFormFieldSpec {
+                    key: "avatar".to_owned(),
+                    value: String::new(),
+                    enabled: true,
+                    is_file: true,
+                    file_path: Some("/tmp/a.png".to_owned()),
+                }],
+                urlencoded: BTreeMap::new(),
+                timeout_ms: Some(1_000),
+                follow_redirects: false,
+            }),
+            ..op
+        };
+        let file_err = mgr
+            .execute_operation_with_sets(None, &file_op, "uat", &json!({}), &[], None, None, false)
+            .await
+            .expect_err("file upload without inline content must fail");
+        assert!(file_err.en.contains("inline file content"));
     }
 }

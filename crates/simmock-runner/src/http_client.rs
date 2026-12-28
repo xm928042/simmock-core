@@ -566,7 +566,7 @@ impl RunnerHttpClient {
         let max_response_bytes = req.max_response_bytes;
         let auto_decompress = req.auto_decompress;
         let fut = async move {
-            let mut opened = self.open_streaming_response(req, hop_count).await?;
+            let mut opened = Box::pin(self.open_streaming_response(req, hop_count)).await?;
             let (raw_body, raw_truncated) = read_hyper_response_body(
                 opened.body,
                 max_response_bytes,
