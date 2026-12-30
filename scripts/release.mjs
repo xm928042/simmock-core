@@ -1,19 +1,19 @@
 #!/usr/bin/env node
 /**
- * SimMock Core 统一版本控制与 CHANGELOG 生成工具（零外部依赖，Node 22+）。
+ * SimMock Core 统一版本控制与基于 Git 提交历史的 Release 说明生成工具（零外部依赖，Node 22+）。
  *
- * 版本真源：
- * - Cargo.toml (`[workspace.package].version`，6 个子 crate 通过 `version.workspace = true` 继承)
+ * 版本真源（不依赖入库 CHANGELOG.md）：
+ * - Cargo.toml (`[workspace.package].version`)
  * - Cargo.lock (同步 6 个内部 crate 版本号)
- * - CHANGELOG.md
  *
  * 用法：
  *   node scripts/release.mjs --check [--tag vX.Y.Z]
+ *   node scripts/release.mjs --generate-notes [--version X.Y.Z] [--tag vX.Y.Z] [--out release-notes.md]
  *   node scripts/release.mjs <patch|minor|major|X.Y.Z> [--dry-run] [--push] [--no-tag] [--no-commit]
  */
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -31,16 +31,8 @@ const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?
 export function parseSemver(raw) {
   const clean = String(raw ?? '').trim().replace(/^v/, '')
   const m = SEMVER_RE.exec(clean)
-  if (!m) {
-    throw new Error(`非法 SemVer 版本号: "${raw}"`)
-  }
-  return {
-    raw: clean,
-    major: Number(m[1]),
-    minor: Number(m[2]),
-    patch: Number(m[3]),
-    prerelease: m[4] ?? null,
-  }
+  if (!m) throw new Error(`非法 SemVer 版本号: "${raw}"`)
+  return { raw: clean, major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), prerelease: m[4] ?? null }
 }
 
 export function bumpVersion(current, target) {
@@ -66,20 +58,13 @@ export function updateWorkspaceVersion(cargoToml, nextVersion) {
   const nextSec = cargoToml.indexOf('\n[', secIdx + '[workspace.package]'.length)
   const endIdx = nextSec < 0 ? cargoToml.length : nextSec
   const section = cargoToml.slice(secIdx, endIdx)
-  if (!/^version\s*=\s*"[^"]+"/m.test(section)) {
-    throw new Error('Cargo.toml [workspace.package] 缺少 version 字段')
-  }
-  return (
-    cargoToml.slice(0, secIdx) +
-    section.replace(/^version\s*=\s*"[^"]+"/m, `version = "${nextVersion}"`) +
-    cargoToml.slice(endIdx)
-  )
+  if (!/^version\s*=\s*"[^"]+"/m.test(section)) throw new Error('Cargo.toml [workspace.package] 缺少 version 字段')
+  return cargoToml.slice(0, secIdx) + section.replace(/^version\s*=\s*"[^"]+"/m, `version = "${nextVersion}"`) + cargoToml.slice(endIdx)
 }
 
 export function readCargoLockCrateVersions(cargoLock) {
   const versions = {}
-  const blocks = cargoLock.split(/(?=^\[\[package\]\])/m)
-  for (const block of blocks) {
+  for (const block of cargoLock.split(/(?=^\[\[package\]\])/m)) {
     const nm = /^name\s*=\s*"([^"]+)"/m.exec(block)
     if (!nm || !WORKSPACE_CRATES.includes(nm[1])) continue
     const vm = /^version\s*=\s*"([^"]+)"/m.exec(block)
@@ -90,39 +75,57 @@ export function readCargoLockCrateVersions(cargoLock) {
 
 export function updateCargoLockCrateVersions(cargoLock, nextVersion) {
   const found = new Set()
-  const blocks = cargoLock.split(/(?=^\[\[package\]\])/m)
-  const out = blocks.map((block) => {
+  const out = cargoLock.split(/(?=^\[\[package\]\])/m).map((block) => {
     const nm = /^name\s*=\s*"([^"]+)"/m.exec(block)
-    if (!nm || !WORKSPACE_CRATES.includes(nm[1])) return block
-    if (/^source\s*=/m.test(block)) return block
+    if (!nm || !WORKSPACE_CRATES.includes(nm[1]) || /^source\s*=/m.test(block)) return block
     found.add(nm[1])
     return block.replace(/^version\s*=\s*"[^"]+"/m, `version = "${nextVersion}"`)
   })
   const missing = WORKSPACE_CRATES.filter((c) => !found.has(c))
-  if (missing.length > 0) {
-    throw new Error(`Cargo.lock 缺少内部 crate 记录: ${missing.join(', ')}`)
-  }
+  if (missing.length > 0) throw new Error(`Cargo.lock 缺少内部 crate 记录: ${missing.join(', ')}`)
   return out.join('')
 }
 
-export function hasChangelogSection(changelog, version) {
-  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`^##\\s+\\[${escaped}\\]`, 'm').test(changelog)
+export function findPreviousReleaseTag(tags, currentTag = '') {
+  const cur = String(currentTag ?? '').trim()
+  for (const raw of tags) {
+    const tag = String(raw ?? '').trim()
+    if (!tag || !tag.startsWith('v')) continue
+    if (cur && tag === cur) continue
+    return tag
+  }
+  return null
 }
 
-export function extractChangelogSection(changelog, version) {
-  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const re = new RegExp(`^##\\s+\\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^##\\s+\\[|(?![\\s\\S]))`, 'm')
-  const m = re.exec(changelog)
-  return m ? m[1].trim() : ''
+export function collectCommitsForRelease(rootDir, currentTag = '') {
+  let prevTag = null
+  try {
+    const rawTags = execFileSync('git', ['tag', '--list', 'v*', '--sort=-v:refname'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    prevTag = findPreviousReleaseTag(rawTags.split('\n'), currentTag)
+  } catch {
+    prevTag = null
+  }
+  try {
+    const args = prevTag
+      ? ['log', `${prevTag}..HEAD`, '--pretty=format:%s', '--no-merges']
+      : ['log', '-n', '50', '--pretty=format:%s', '--no-merges']
+    const out = execFileSync('git', args, { cwd: rootDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    return { prevTag, commits: out.split('\n').map((s) => s.trim()).filter(Boolean) }
+  } catch {
+    return { prevTag, commits: [] }
+  }
 }
 
-export function groupCommitsForChangelog(commits) {
+export function groupCommitsForReleaseNotes(commits) {
   const groups = { feat: [], fix: [], perf: [], security: [], docs: [], other: [] }
   for (const raw of commits) {
-    const line = raw.trim()
+    const line = String(raw ?? '').trim()
     if (!line || line.includes('[skip ci]') || /^chore\(release\):/i.test(line)) continue
-    const m = /^(feat|fix|perf|sec|security|docs|refactor|chore|test|ci)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i.exec(line)
+    const m = /^(feat|fix|perf|sec|security|docs|refactor|chore|test|ci|build)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i.exec(line)
     if (!m) {
       groups.other.push(line)
       continue
@@ -141,9 +144,7 @@ export function groupCommitsForChangelog(commits) {
 
   const sections = []
   const push = (title, items) => {
-    if (items.length > 0) {
-      sections.push(`### ${title}\n\n${items.map((item) => `- ${item}`).join('\n')}`)
-    }
+    if (items.length > 0) sections.push(`### ${title}\n\n${items.map((item) => `- ${item}`).join('\n')}`)
   }
   push('新增功能 / Features', groups.feat)
   push('问题修复 / Bug Fixes', groups.fix)
@@ -154,21 +155,9 @@ export function groupCommitsForChangelog(commits) {
   return sections.length > 0 ? sections.join('\n\n') : '### 其他维护 / Maintenance\n\n- 常规版本维护与契约更新。'
 }
 
-export function prependChangelogSection(changelog, version, date, body) {
-  if (hasChangelogSection(changelog, version)) return changelog
-  const section = `## [${version}] - ${date}\n\n${body.trim()}\n`
-  const firstIdx = changelog.search(/^##\s+\[/m)
-  if (firstIdx >= 0) {
-    return `${changelog.slice(0, firstIdx)}${section}\n${changelog.slice(firstIdx)}`
-  }
-  return `${changelog.trimEnd()}\n\n${section}`
-}
-
 export function checkConsistency(rootDir, expectedTag = null) {
   const cargoTomlPath = path.join(rootDir, 'Cargo.toml')
   const cargoLockPath = path.join(rootDir, 'Cargo.lock')
-  const changelogPath = path.join(rootDir, 'CHANGELOG.md')
-
   const baseVersion = readWorkspaceVersion(readFileSync(cargoTomlPath, 'utf8')) ?? ''
   const errors = []
   try {
@@ -176,80 +165,31 @@ export function checkConsistency(rootDir, expectedTag = null) {
   } catch (err) {
     errors.push(err.message)
   }
-
   const lockVersions = readCargoLockCrateVersions(readFileSync(cargoLockPath, 'utf8'))
   for (const crateName of WORKSPACE_CRATES) {
     if (lockVersions[crateName] !== baseVersion) {
       errors.push(`Cargo.lock 中 ${crateName} 版本为 "${lockVersions[crateName] ?? ''}"，与 Cargo.toml ("${baseVersion}") 不一致`)
     }
   }
-
   if (expectedTag) {
     const cleanTag = expectedTag.trim().replace(/^v/, '')
-    if (cleanTag !== baseVersion) {
-      errors.push(`发布标签 "${expectedTag}" 与 Cargo.toml 版本 "${baseVersion}" 不一致`)
-    }
+    if (cleanTag !== baseVersion) errors.push(`发布标签 "${expectedTag}" 与 Cargo.toml 版本 "${baseVersion}" 不一致`)
   }
-
-  if (!existsSync(changelogPath)) {
-    errors.push('缺少 CHANGELOG.md')
-  } else if (!hasChangelogSection(readFileSync(changelogPath, 'utf8'), baseVersion)) {
-    errors.push(`CHANGELOG.md 缺少 [${baseVersion}] 章节`)
-  }
-
   return { ok: errors.length === 0, version: baseVersion, lockVersions, errors }
 }
 
-function collectCommitsSinceLastTag(rootDir) {
-  let lastTag = ''
-  try {
-    lastTag = execFileSync('git', ['describe', '--tags', '--abbrev=0', '--match', 'v*'], {
-      cwd: rootDir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim()
-  } catch {
-    lastTag = ''
-  }
-  const range = lastTag ? `${lastTag}..HEAD` : 'HEAD'
-  try {
-    return execFileSync('git', ['log', range, '--pretty=format:%s', '--no-merges'], {
-      cwd: rootDir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
-      .split('\n')
-      .filter(Boolean)
-  } catch {
-    return []
-  }
-}
-
 function parseArgs(argv) {
-  const opts = {
-    check: false,
-    extractNotes: false,
-    dryRun: false,
-    push: false,
-    noTag: false,
-    noCommit: false,
-    tag: null,
-    version: null,
-    date: null,
-    out: null,
-    target: null,
-  }
+  const opts = { check: false, generateNotes: false, dryRun: false, push: false, noTag: false, noCommit: false, tag: null, version: null, out: null, target: null }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--check') opts.check = true
-    else if (arg === '--extract-notes') opts.extractNotes = true
+    else if (arg === '--generate-notes') opts.generateNotes = true
     else if (arg === '--dry-run') opts.dryRun = true
     else if (arg === '--push') opts.push = true
     else if (arg === '--no-tag') opts.noTag = true
     else if (arg === '--no-commit') opts.noCommit = true
     else if (arg === '--tag') opts.tag = argv[++i] ?? ''
     else if (arg === '--version') opts.version = argv[++i] ?? ''
-    else if (arg === '--date') opts.date = argv[++i] ?? ''
     else if (arg === '--out') opts.out = argv[++i] ?? ''
     else if (!arg.startsWith('-') && !opts.target) opts.target = arg
     else throw new Error(`未知参数: ${arg}`)
@@ -269,18 +209,18 @@ function main() {
       for (const e of res.errors) console.error(`  - ${e}`)
       process.exit(1)
     }
-    console.log(`OK: simmock-core 全部 6 个 crate 与 CHANGELOG 均已锁定至 ${res.version}`)
+    console.log(`OK: simmock-core 全部 6 个 crate 均已锁定至 ${res.version}`)
     return
   }
 
-  if (opts.extractNotes) {
+  if (opts.generateNotes) {
     const version = parseSemver(opts.version || readWorkspaceVersion(readFileSync(path.join(rootDir, 'Cargo.toml'), 'utf8'))).raw
-    const changelog = existsSync(path.join(rootDir, 'CHANGELOG.md')) ? readFileSync(path.join(rootDir, 'CHANGELOG.md'), 'utf8') : ''
-    const section = extractChangelogSection(changelog, version)
-    const content = [
-      `# SimMock Core v${version}`,
-      '',
-      section || `发布版本 \`v${version}\`。`,
+    const tag = opts.tag || `v${version}`
+    const { prevTag, commits } = collectCommitsForRelease(rootDir, tag)
+    const section = groupCommitsForReleaseNotes(commits)
+    const lines = [`# SimMock Core ${tag}`, '', section]
+    if (prevTag) lines.push('', `**Full Changelog**: https://github.com/xm928042/simmock-core/compare/${prevTag}...${tag}`)
+    lines.push(
       '',
       '## 下载 `simmock-cli` 二进制 / Downloads',
       '',
@@ -290,14 +230,15 @@ function main() {
       '- Windows (`x64`): `simmock-cli-x86_64-pc-windows-msvc.zip`',
       '- Checksums: `SHA256SUMS.txt`',
       '',
-    ].join('\n')
+    )
+    const content = lines.join('\n')
     if (opts.out) writeFileSync(opts.out, content, 'utf8')
     else process.stdout.write(content)
     return
   }
 
   if (!opts.target) {
-    console.error('请提供 --check、--extract-notes 或目标版本（patch | minor | major | X.Y.Z）')
+    console.error('请提供 --check、--generate-notes 或目标版本（patch | minor | major | X.Y.Z）')
     process.exit(1)
   }
 
@@ -311,45 +252,35 @@ function main() {
 
   const cargoTomlPath = path.join(rootDir, 'Cargo.toml')
   const cargoLockPath = path.join(rootDir, 'Cargo.lock')
-  const changelogPath = path.join(rootDir, 'CHANGELOG.md')
-
   const curVersion = readWorkspaceVersion(readFileSync(cargoTomlPath, 'utf8'))
   const nextVersion = bumpVersion(curVersion, opts.target)
-  const date = opts.date || new Date().toISOString().slice(0, 10)
-  const commits = collectCommitsSinceLastTag(rootDir)
-  const body = groupCommitsForChangelog(commits)
+  const tag = `v${nextVersion}`
+  const { prevTag, commits } = collectCommitsForRelease(rootDir, tag)
 
   if (opts.dryRun) {
-    console.log(`[dry-run] 当前版本: ${curVersion} -> 目标版本: ${nextVersion} (${date})`)
-    console.log(`[dry-run] 将生成 CHANGELOG.md 章节 (${commits.length} 条提交):\n`)
-    console.log(`## [${nextVersion}] - ${date}\n\n${body}`)
+    console.log(`[dry-run] 当前版本: ${curVersion} -> 目标版本: ${nextVersion}（对比基线: ${prevTag ?? '最近 50 条提交'}）`)
+    console.log(`[dry-run] Release 说明预览 (${commits.length} 条提交):\n`)
+    console.log(groupCommitsForReleaseNotes(commits))
     return
   }
 
   writeFileSync(cargoTomlPath, updateWorkspaceVersion(readFileSync(cargoTomlPath, 'utf8'), nextVersion), 'utf8')
   writeFileSync(cargoLockPath, updateCargoLockCrateVersions(readFileSync(cargoLockPath, 'utf8'), nextVersion), 'utf8')
-  const curChangelog = existsSync(changelogPath) ? readFileSync(changelogPath, 'utf8') : '# Changelog\n'
-  writeFileSync(changelogPath, prependChangelogSection(curChangelog, nextVersion, date, body), 'utf8')
 
-  const check = checkConsistency(rootDir, `v${nextVersion}`)
+  const check = checkConsistency(rootDir, tag)
   if (!check.ok) {
     console.error('写入后校验失败：')
     for (const e of check.errors) console.error(`  - ${e}`)
     process.exit(1)
   }
 
-  const tag = `v${nextVersion}`
   if (!opts.noCommit) {
-    execFileSync('git', ['add', 'Cargo.toml', 'Cargo.lock', 'CHANGELOG.md'], { cwd: rootDir, stdio: 'inherit' })
+    execFileSync('git', ['add', 'Cargo.toml', 'Cargo.lock'], { cwd: rootDir, stdio: 'inherit' })
     execFileSync('git', ['commit', '-m', `chore(release): release ${tag}`], { cwd: rootDir, stdio: 'inherit' })
-    if (!opts.noTag) {
-      execFileSync('git', ['tag', '-a', tag, '-m', `Release SimMock Core ${tag}`], { cwd: rootDir, stdio: 'inherit' })
-    }
+    if (!opts.noTag) execFileSync('git', ['tag', '-a', tag, '-m', `Release SimMock Core ${tag}`], { cwd: rootDir, stdio: 'inherit' })
     if (opts.push) {
       execFileSync('git', ['push', 'origin', 'HEAD'], { cwd: rootDir, stdio: 'inherit' })
-      if (!opts.noTag) {
-        execFileSync('git', ['push', 'origin', tag], { cwd: rootDir, stdio: 'inherit' })
-      }
+      if (!opts.noTag) execFileSync('git', ['push', 'origin', tag], { cwd: rootDir, stdio: 'inherit' })
     }
   }
   console.log(`OK: 已完成 ${tag} 版本同步${opts.noCommit ? '（未提交）' : ''}`)

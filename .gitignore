@@ -13,4 +13,9 @@ target/
 .env
 *.log
 
+# Internal agent rules, PRDs, and local changelogs (local-only)
+AGENTS.md
+CHANGELOG.md
+docs/prd/
+
 graphify-out

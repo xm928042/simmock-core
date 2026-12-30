@@ -142,6 +142,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -154,10 +156,11 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Extract CHANGELOG release notes
+      - name: Generate release notes from Git history
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: node scripts/release.mjs --extract-notes --version "$VERSION" --out release-notes.md
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: node scripts/release.mjs --generate-notes --version "$VERSION" --tag "$RELEASE_TAG" --out release-notes.md
 
       - name: Generate SHA256SUMS.txt
         shell: bash

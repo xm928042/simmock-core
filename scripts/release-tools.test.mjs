@@ -8,21 +8,21 @@ import {
   WORKSPACE_CRATES,
   bumpVersion,
   checkConsistency,
-  extractChangelogSection,
-  groupCommitsForChangelog,
+  findPreviousReleaseTag,
+  groupCommitsForReleaseNotes,
   parseSemver,
-  prependChangelogSection,
   readWorkspaceVersion,
   updateCargoLockCrateVersions,
   updateWorkspaceVersion,
 } from './release.mjs'
 
-test('parseSemver and bumpVersion work for core workspace versions', () => {
+test('parseSemver, bumpVersion, and findPreviousReleaseTag work for core', () => {
   assert.equal(parseSemver('v0.1.0').raw, '0.1.0')
   assert.equal(bumpVersion('0.1.0', 'patch'), '0.1.1')
   assert.equal(bumpVersion('0.1.0', 'minor'), '0.2.0')
   assert.equal(bumpVersion('0.1.0', 'major'), '1.0.0')
   assert.throws(() => parseSemver('bad'))
+  assert.equal(findPreviousReleaseTag(['v0.2.0', 'v0.1.0'], 'v0.2.0'), 'v0.1.0')
 })
 
 test('updateWorkspaceVersion and updateCargoLockCrateVersions sync all 6 crates cleanly', () => {
@@ -39,7 +39,7 @@ test('updateWorkspaceVersion and updateCargoLockCrateVersions sync all 6 crates 
   }
 })
 
-test('checkConsistency validates Cargo.toml, Cargo.lock, tag, and CHANGELOG', () => {
+test('checkConsistency passes without CHANGELOG.md and notes grouping drops release noise', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'simmock-core-rel-'))
   try {
     writeFileSync(path.join(dir, 'Cargo.toml'), `[workspace.package]\nversion = "0.1.0"\n`)
@@ -47,14 +47,12 @@ test('checkConsistency validates Cargo.toml, Cargo.lock, tag, and CHANGELOG', ()
       path.join(dir, 'Cargo.lock'),
       WORKSPACE_CRATES.map((c) => `[[package]]\nname = "${c}"\nversion = "0.1.0"\n`).join('\n'),
     )
-    writeFileSync(path.join(dir, 'CHANGELOG.md'), '# Changelog\n\n## [0.1.0] - 2026-12-30\n\nInit.\n')
     assert.equal(checkConsistency(dir, 'v0.1.0').ok, true)
     assert.equal(checkConsistency(dir, 'v0.2.0').ok, false)
 
-    const grouped = groupCommitsForChangelog(['feat(faker): add locale', 'chore(release): release v0.1.0'])
+    const grouped = groupCommitsForReleaseNotes(['feat(faker): add locale', 'chore(release): release v0.1.0'])
     assert.ok(grouped.includes('add locale'))
-    const updated = prependChangelogSection('# Changelog\n\n## [0.1.0] - 2026-12-30\n\nInit.\n', '0.2.0', '2026-12-31', grouped)
-    assert.ok(extractChangelogSection(updated, '0.2.0').includes('add locale'))
+    assert.equal(grouped.includes('chore(release)'), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
