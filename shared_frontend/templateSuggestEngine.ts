@@ -2,7 +2,7 @@
  * Single source of truth for SimMock template autocomplete & suggestion matching.
  *
  * Source location: `simmock-core/shared_frontend/templateSuggestEngine.ts`
- * Synced to `simmock-server` & `simmock-desktop` via `scripts/sync-suggest-engine.mjs`.
+ * Synced to `simmock-server` & `mengdeck` via `scripts/sync-suggest-engine.mjs`.
  *
  * Hard constraints:
  * - Zero runtime imports (runs cleanly in Node `--experimental-strip-types`, Vite, and Vitest);

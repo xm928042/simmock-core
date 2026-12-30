@@ -1064,7 +1064,7 @@ impl OutboundPolicy for ServerStrictPolicy {
     }
 }
 
-/// Local development policy for `simmock-desktop` allowing local/LAN debugging while blocking
+/// Local development policy for `mengdeck` allowing local/LAN debugging while blocking
 /// user-configured deny rules and `MockPassthrough` self-loops.
 #[derive(Debug, Clone)]
 pub struct DesktopLocalPolicy {
