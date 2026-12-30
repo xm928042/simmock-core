@@ -5,6 +5,15 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_as_draft:
+        description: Create a Draft Release instead of publishing immediately
+        type: boolean
+        default: false
+      release_tag:
+        description: Override release tag (defaults to pushed tag or v<workspace_version>)
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -13,8 +22,60 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Resolve & verify release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check version consistency
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
+
+          const toml = fs.readFileSync("Cargo.toml", "utf8");
+          const sec = toml.slice(toml.indexOf("[workspace.package]"));
+          const match = /^version\s*=\s*"([^"]+)"/m.exec(sec);
+          if (!match) throw new Error("Missing [workspace.package].version");
+          const version = match[1];
+
+          const releaseTag =
+            (process.env.INPUT_TAG || "").trim() ||
+            (process.env.EVENT_NAME === "push" && process.env.REF_NAME.startsWith("v")
+              ? process.env.REF_NAME
+              : `v${version}`);
+
+          if (process.env.EVENT_NAME === "push" && process.env.REF_NAME.startsWith("v")) {
+            execFileSync("node", ["scripts/release.mjs", "--check", "--tag", releaseTag], { stdio: "inherit" });
+          } else {
+            execFileSync("node", ["scripts/release.mjs", "--check"], { stdio: "inherit" });
+          }
+
+          const out = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(out, `version=${version}\n`);
+          fs.appendFileSync(out, `release_tag=${releaseTag}\n`);
+          fs.appendFileSync(out, `is_prerelease=${releaseTag.includes("-")}\n`);
+          EOF
+
   build:
     name: Build (${{ matrix.target }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -49,7 +110,7 @@ jobs:
       - name: Build simmock-cli release binary
         run: cargo build --release --locked -p simmock-cli --target ${{ matrix.target }}
 
-      - name: Package Unix archive
+      - name: Package Unix versionless archive
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
@@ -58,7 +119,7 @@ jobs:
           chmod +x dist/stage/simmock-cli
           tar -C dist/stage -czf "dist/simmock-cli-${{ matrix.target }}.tar.gz" simmock-cli
 
-      - name: Package Windows archive
+      - name: Package Windows versionless archive
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
@@ -75,26 +136,50 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
+      - name: Generate release notes from Git history
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: node scripts/release.mjs --generate-notes --version "$VERSION" --tag "$RELEASE_TAG" --out release-notes.md
+
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
+          set -euo pipefail
           cd release-assets
           sha256sum simmock-cli-*.tar.gz simmock-cli-*.zip > SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_as_draft || false }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: "SimMock Core ${{ needs.prepare.outputs.release_tag }}"
+          body_path: release-notes.md
+          append_body: false
           files: |
             release-assets/simmock-cli-*.tar.gz
             release-assets/simmock-cli-*.zip

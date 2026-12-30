@@ -1,0 +1,25 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: "新增功能 / Features"
+      labels:
+        - enhancement
+        - feature
+    - title: "问题修复 / Bug Fixes"
+      labels:
+        - bug
+        - fix
+    - title: "安全加固 / Security"
+      labels:
+        - security
+    - title: "性能优化 / Performance"
+      labels:
+        - performance
+    - title: "文档更新 / Documentation"
+      labels:
+        - documentation
+    - title: "其他维护 / Maintenance"
+      labels:
+        - "*"

@@ -10,6 +10,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  release-check:
+    name: Release Consistency & Tooling
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify release version consistency & tooling
+        run: |
+          node scripts/release.mjs --check
+          node --test scripts/release-tools.test.mjs
+
   check-and-test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
