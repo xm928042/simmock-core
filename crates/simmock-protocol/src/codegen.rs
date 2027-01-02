@@ -21,6 +21,43 @@ pub fn render_project_schema_json() -> String {
     rendered
 }
 
+/// Renders the deterministic JSON Schema bundle for SimMock MCP contracts.
+#[must_use]
+pub fn render_mcp_tools_schema_json() -> String {
+    use crate::mcp::{
+        CapabilityManifest, ChangeApplyRequest, ChangeApplyResult, ChangePlanRequest,
+        ChangePlanResult, ChangeUndoRequest, ChangeUndoResult, McpCallMeta, McpDomainSpec,
+        McpErrorPayload, McpToolOutput, OperationSpec,
+    };
+
+    let bundle = serde_json::json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "SimMock MCP Contracts",
+        "protocol_versions": crate::mcp::SUPPORTED_MCP_PROTOCOL_VERSIONS,
+        "endpoint_path": crate::mcp::MCP_ENDPOINT_PATH,
+        "domains": crate::mcp::canonical_mcp_domains(),
+        "schemas": {
+            "CapabilityManifest": schemars::schema_for!(CapabilityManifest),
+            "OperationSpec": schemars::schema_for!(OperationSpec),
+            "ChangePlanRequest": schemars::schema_for!(ChangePlanRequest),
+            "ChangePlanResult": schemars::schema_for!(ChangePlanResult),
+            "ChangeApplyRequest": schemars::schema_for!(ChangeApplyRequest),
+            "ChangeApplyResult": schemars::schema_for!(ChangeApplyResult),
+            "ChangeUndoRequest": schemars::schema_for!(ChangeUndoRequest),
+            "ChangeUndoResult": schemars::schema_for!(ChangeUndoResult),
+            "McpCallMeta": schemars::schema_for!(McpCallMeta),
+            "McpDomainSpec": schemars::schema_for!(McpDomainSpec),
+            "McpErrorPayload": schemars::schema_for!(McpErrorPayload),
+            "McpToolOutput": schemars::schema_for!(McpToolOutput),
+        }
+    });
+    let sorted = sort_json_value(bundle);
+    let mut rendered =
+        serde_json::to_string_pretty(&sorted).expect("Sorted MCP schema bundle must serialize");
+    rendered.push('\n');
+    rendered
+}
+
 /// Renders deterministic TypeScript interfaces and union types matching the exact
 /// Serde JSON wire shapes of `simmock-protocol`, `simmock-matcher`, and `simmock-template`.
 #[must_use]

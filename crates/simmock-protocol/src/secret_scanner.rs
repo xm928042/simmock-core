@@ -145,7 +145,7 @@ const MAX_FALLBACK_LITERAL_CHARS: usize = 3;
 const MAX_ECHOED_KEY_LEN: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HighConfidenceKind {
+pub(crate) enum HighConfidenceKind {
     SimMockToken,
     PemPrivateKey,
     VendorApiKey,
@@ -198,7 +198,7 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
-fn is_safe_display_key(key: &str) -> bool {
+pub(crate) fn is_safe_display_key(key: &str) -> bool {
     let trimmed = key.trim();
     !trimmed.is_empty()
         && trimmed.len() <= MAX_ECHOED_KEY_LEN
@@ -552,7 +552,7 @@ fn is_placeholder_chain(rest: &str) -> bool {
 }
 
 /// Form A validator: empty/whitespace, auth-scheme-only, or `[scheme ]+<placeholder_chain>`.
-fn is_safe_templated_value(input: &str) -> bool {
+pub(crate) fn is_safe_templated_value(input: &str) -> bool {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return true;
@@ -566,7 +566,7 @@ fn is_safe_templated_value(input: &str) -> bool {
 }
 
 /// Form B validator for `Cookie` and `Set-Cookie` headers.
-fn is_safe_cookie_value(input: &str) -> bool {
+pub(crate) fn is_safe_cookie_value(input: &str) -> bool {
     let trimmed = input.trim();
     if is_safe_templated_value(trimmed) {
         return true;
@@ -715,7 +715,7 @@ fn match_pem_private_key(bytes: &[u8], i: usize) -> bool {
     false
 }
 
-fn find_high_confidence_secret_in_str(s: &str) -> Option<HighConfidenceKind> {
+pub(crate) fn find_high_confidence_secret_in_str(s: &str) -> Option<HighConfidenceKind> {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;

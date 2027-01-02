@@ -1,0 +1,187 @@
+{
+  "schema": "simmock.mcp.coverage_manifest",
+  "endpoint_path": "/mcp",
+  "total_domains": 20,
+  "domains": [
+    {
+      "id": "capabilities_meta",
+      "mcp_domain": "meta",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P1/P2",
+      "rationale_zh": "双端能力协商基石，暴露宿主类型、协议版本、域清单、支持操作与写策略。",
+      "rationale_en": "Foundation for dual-host capability negotiation across Server and Desktop."
+    },
+    {
+      "id": "projects_workspaces_search",
+      "mcp_domain": "project",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2/P3",
+      "rationale_zh": "覆盖项目/工作区/个人空间寻址、目录树与全局检索。",
+      "rationale_en": "Covers project/workspace/personal addressing, directory tree, and search."
+    },
+    {
+      "id": "apis_examples_versions",
+      "mcp_domain": "api",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2/P3",
+      "rationale_zh": "全协议 API 与 Stub 管理，含历史版本快照与回滚。",
+      "rationale_en": "Multi-protocol API and example stub management including version history and rollback."
+    },
+    {
+      "id": "templates_faker_matcher_proto",
+      "mcp_domain": "template",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2",
+      "rationale_zh": "纯内存 L1 计算，提供模板校验、预览、离线匹配诊断、模板化与 Schema Diff。",
+      "rationale_en": "Pure in-memory L1 compute for validation, preview, explain match, templatize, and schema diff."
+    },
+    {
+      "id": "spec_import_export",
+      "mcp_domain": "api",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2/P3",
+      "rationale_zh": "OpenAPI/Postman/cURL/HAR/Proto/Websocat/Native 导出/预演与受控导入。",
+      "rationale_en": "Spec export/preview and controlled import via change_plan."
+    },
+    {
+      "id": "environments_non_secret_vars",
+      "mcp_domain": "change",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2/P3",
+      "rationale_zh": "仅支持非 Secret 环境变量读取与变更；严禁读取或写入真实 Secret 明文。",
+      "rationale_en": "Non-secret environment variables only; plaintext secrets remain strictly forbidden."
+    },
+    {
+      "id": "data_bank",
+      "mcp_domain": "bank",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2/P3",
+      "rationale_zh": "元数据/变量集/操作定义零密码回传；bank_execute 为 L3 受开关与 OutboundPolicy 控制。",
+      "rationale_en": "Password-free inspection; L3 execution gated by host policy and approval."
+    },
+    {
+      "id": "gateway_logs_and_to_example",
+      "mcp_domain": "logs",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2/P3",
+      "rationale_zh": "脱敏日志查询、单条离线复演与二次脱敏转桩。",
+      "rationale_en": "Redacted log queries, offline single-request diagnosis, and redacted log-to-example."
+    },
+    {
+      "id": "multiproto_debug_send",
+      "mcp_domain": "debug",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P3",
+      "rationale_zh": "HTTP/GraphQL/SSE/gRPC 及一次性脚本 WS 试发，受宿主 OutboundPolicy 保护。",
+      "rationale_en": "L3 multi-protocol debug send including one-shot WS under host OutboundPolicy."
+    },
+    {
+      "id": "traffic_capture_and_rewrite",
+      "mcp_domain": "capture",
+      "host_support": "desktop_only",
+      "status": "supported",
+      "phase": "P2/P3/P4",
+      "rationale_zh": "抓包列表、默认隐藏正文详情、broadcast 等流、gRPC 解码、转 Mock、重写与重放。",
+      "rationale_en": "Capture inspection, wait-flow, gRPC decode, redacted capture-to-mock, rewrite, and replay."
+    },
+    {
+      "id": "local_mock_gateway_control",
+      "mcp_domain": "gateway",
+      "host_support": "desktop_only",
+      "status": "planned",
+      "phase": "P4",
+      "rationale_zh": "允许本地 Agent 启停统一 Mock 网关并开关项目挂载。",
+      "rationale_en": "Lets local agents start/stop the unified local mock gateway and toggle mounts."
+    },
+    {
+      "id": "scenarios_and_load_testing",
+      "mcp_domain": "load",
+      "host_support": "desktop_only",
+      "status": "planned_missing_host_route",
+      "phase": "P4",
+      "rationale_zh": "Desktop P4 接入隔离压测与三段式场景；Server 当前尚无 simmock_load_reports 表与 HTTP 路由，预留扩展钩子。",
+      "rationale_en": "Desktop P4 connects isolated worker load tests and scenarios; Server lacks load_reports DDL and routes today."
+    },
+    {
+      "id": "docs_resources_prompts",
+      "mcp_domain": "docs",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2",
+      "rationale_zh": "暴露 llms.txt/llms-full.txt、协议指南、函数目录、按域 Schema 与工作流 Playbooks。",
+      "rationale_en": "Exposes guides, function/faker catalogs, lazy operation schemas, and playbook prompts."
+    },
+    {
+      "id": "assets_text_and_url",
+      "mcp_domain": "project",
+      "host_support": "both",
+      "status": "supported",
+      "phase": "P2/P3",
+      "rationale_zh": "支持 .proto/小 CSV 文本资产与经 OutboundPolicy 校验的 http/https URL 注册；32MiB 二进制 Blob 暂缓。",
+      "rationale_en": "Supports .proto/CSV text and policy-checked http/https URLs; 32MiB binary blobs deferred."
+    },
+    {
+      "id": "dual_track_sync",
+      "mcp_domain": "sync",
+      "host_support": "desktop_only",
+      "status": "planned",
+      "phase": "P4",
+      "rationale_zh": "三路差异预览与需审批拉推，严守 scope='local' 永不上传。",
+      "rationale_en": "Three-way sync plan and approved execution; local-scope envs never uploaded."
+    },
+    {
+      "id": "team_audit_and_comments",
+      "mcp_domain": "team",
+      "host_support": "server_only",
+      "status": "planned",
+      "phase": "P4",
+      "rationale_zh": "仅开放 Admin/Owner 只读审计追溯（禁恢复/删审计）与项目评论。",
+      "rationale_en": "Read-only Admin/Owner audit query (no restore/delete) and project comments."
+    },
+    {
+      "id": "live_interactive_sessions",
+      "mcp_domain": null,
+      "host_support": "desktop_only",
+      "status": "deferred_eval",
+      "phase": "future",
+      "rationale_zh": "在线断点拦截挂起与长连接 WS 句柄易导致 TCP 超时和泄漏，暂不开放给 LLM。",
+      "rationale_en": "Live breakpoint pauses and stateful WS handles risk timeouts and leaks."
+    },
+    {
+      "id": "identity_rbac_tokens",
+      "mcp_domain": null,
+      "host_support": "both",
+      "status": "excluded_by_policy",
+      "phase": "never",
+      "rationale_zh": "防权限提升与令牌自我扩散，永久禁止通过 MCP 管理用户、成员、角色、令牌或预设授权。",
+      "rationale_en": "Permanently excluded to prevent privilege escalation and token self-minting."
+    },
+    {
+      "id": "secrets_keyring_ai_configs",
+      "mcp_domain": null,
+      "host_support": "both",
+      "status": "excluded_by_policy",
+      "phase": "never",
+      "rationale_zh": "严守零 Secret 泄露红线，永久禁止 MCP 访问密钥库、AI Provider 秘钥或平台敏感设置。",
+      "rationale_en": "Permanently excluded by zero-secret policy."
+    },
+    {
+      "id": "os_proxy_ca_shell",
+      "mcp_domain": null,
+      "host_support": "desktop_only",
+      "status": "excluded_by_policy",
+      "phase": "never",
+      "rationale_zh": "永久禁止 MCP 篡改 OS 系统代理/TUN/Mihomo、重签/导出根 CA、改存储根目录或控制桌面壳。",
+      "rationale_en": "Permanently excluded to prevent silent OS proxy/CA/root-dir hijacking."
+    }
+  ]
+}

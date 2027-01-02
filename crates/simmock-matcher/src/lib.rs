@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use simmock_template::BilingualError;
 
 pub mod error;
+pub mod explain;
 pub mod jsonpath;
 pub mod predicate;
 pub mod protocols;
@@ -16,6 +17,7 @@ pub use error::{
     compile_linear_regex, compile_linear_regex_opts, invalid_jsonpath, invalid_regex,
     invalid_route, template_eval_failed, REGEX_SIZE_LIMIT,
 };
+pub use explain::{explain_http_match, HttpMatchExplainResult};
 pub use jsonpath::{eval_jsonpath, JsonPathResult};
 pub use predicate::{
     evaluate_operator, evaluate_operator_with_options, evaluate_rule, lookup_case_insensitive,
