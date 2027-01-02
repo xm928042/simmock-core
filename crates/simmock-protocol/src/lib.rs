@@ -5,6 +5,7 @@ pub mod canonical;
 pub mod codegen;
 pub mod exchange;
 pub mod importers;
+pub mod mcp;
 pub mod model;
 pub mod secret_ref;
 pub mod secret_scanner;
@@ -22,7 +23,9 @@ pub use secret_ref::{
 };
 
 pub use canonical::{canonical_sha256, personal_space_canonical_sha256, project_canonical_sha256};
-pub use codegen::{render_project_schema_json, render_typescript_contracts};
+pub use codegen::{
+    render_mcp_tools_schema_json, render_project_schema_json, render_typescript_contracts,
+};
 pub use exchange::{
     compute_stats, current_rfc3339, export_native_json, import_native_json,
     is_secret_variable_name, sanitize_slug, unsupported_jmx_error, ImportDiagnostic, ImportFormat,

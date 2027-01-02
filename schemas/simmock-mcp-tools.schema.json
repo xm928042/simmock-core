@@ -1,0 +1,4954 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "domains": [
+    {
+      "display_name_en": "Capabilities",
+      "display_name_zh": "能力元信息",
+      "host_support": "both",
+      "id": "meta",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Return host kind, protocol version, enabled domains, supported operations, and write policy.",
+          "destructive": false,
+          "domain": "meta",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "simmock_capabilities",
+          "risk": "l0_read",
+          "title_en": "Inspect MCP capabilities",
+          "title_zh": "查询 MCP 能力清单"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Projects & Workspaces",
+      "display_name_zh": "项目与工作区",
+      "host_support": "both",
+      "id": "project",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "List accessible projects or local workspaces and personal domain summary.",
+          "destructive": false,
+          "domain": "project",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "project_list",
+          "risk": "l0_read",
+          "title_en": "List projects/workspaces",
+          "title_zh": "列出项目/工作区"
+        },
+        {
+          "deprecated": false,
+          "description": "Fetch directory tree, API counts, non-secret environment names, and assets summary.",
+          "destructive": false,
+          "domain": "project",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "project_overview",
+          "risk": "l0_read",
+          "title_en": "Project overview",
+          "title_zh": "项目概览"
+        },
+        {
+          "deprecated": false,
+          "description": "Search APIs, examples, directories, and documentation inside scope.",
+          "destructive": false,
+          "domain": "project",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "project_search",
+          "risk": "l0_read",
+          "title_en": "Search project assets",
+          "title_zh": "检索项目资产"
+        },
+        {
+          "deprecated": false,
+          "description": "List proto, CSV, and registered asset metadata without binary blobs.",
+          "destructive": false,
+          "domain": "project",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "project_assets_list",
+          "risk": "l0_read",
+          "title_en": "List asset metadata",
+          "title_zh": "列出资产元数据"
+        }
+      ]
+    },
+    {
+      "display_name_en": "APIs & Stubs",
+      "display_name_zh": "接口与示例",
+      "host_support": "both",
+      "id": "api",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Fetch API definition and configured stub examples.",
+          "destructive": false,
+          "domain": "api",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "api_get",
+          "risk": "l0_read",
+          "title_en": "Get API detail",
+          "title_zh": "查询接口详情"
+        },
+        {
+          "deprecated": false,
+          "description": "List snapshot history for an example stub to support rollback.",
+          "destructive": false,
+          "domain": "api",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "api_versions_list",
+          "risk": "l0_read",
+          "title_en": "List example versions",
+          "title_zh": "查询示例版本"
+        },
+        {
+          "deprecated": false,
+          "description": "Parse OpenAPI/Postman/cURL/HAR/Proto/Websocat without writing state.",
+          "destructive": false,
+          "domain": "api",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "api_import_preview",
+          "risk": "l1_compute",
+          "title_en": "Preview spec import",
+          "title_zh": "预演导入规范"
+        },
+        {
+          "deprecated": false,
+          "description": "Export APIs to OpenAPI/Postman/cURL/Native JSON with secrets redacted.",
+          "destructive": false,
+          "domain": "api",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "api_export",
+          "risk": "l0_read",
+          "title_en": "Export redacted spec",
+          "title_zh": "导出脱敏规范"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Templates & Match Explain",
+      "display_name_zh": "模板与匹配诊断",
+      "host_support": "both",
+      "id": "template",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Validate template expressions, duplicate JSON keys, and sandbox rules.",
+          "destructive": false,
+          "domain": "template",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "template_validate",
+          "risk": "l1_compute",
+          "title_en": "Validate template",
+          "title_zh": "校验模板语法"
+        },
+        {
+          "deprecated": false,
+          "description": "Render a template against mock context within sandbox budgets.",
+          "destructive": false,
+          "domain": "template",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "template_preview",
+          "risk": "l1_compute",
+          "title_en": "Preview template",
+          "title_zh": "预览模板渲染"
+        },
+        {
+          "deprecated": false,
+          "description": "Diagnose route and stub match failures offline with zero value leakage.",
+          "destructive": false,
+          "domain": "template",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "template_explain_match",
+          "risk": "l1_compute",
+          "title_en": "Explain match failure",
+          "title_zh": "诊断匹配失败"
+        },
+        {
+          "deprecated": false,
+          "description": "Convert a sample payload into a dynamic Faker/conditional template.",
+          "destructive": false,
+          "domain": "template",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "template_templatize",
+          "risk": "l1_compute",
+          "title_en": "Templatize sample",
+          "title_zh": "样本模板化"
+        },
+        {
+          "deprecated": false,
+          "description": "Compare JSON payloads or schemas for breaking changes.",
+          "destructive": false,
+          "domain": "template",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "template_schema_diff",
+          "risk": "l1_compute",
+          "title_en": "Schema diff",
+          "title_zh": "契约差异检查"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Data Bank",
+      "display_name_zh": "数据银行",
+      "host_support": "both",
+      "id": "bank",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "List datasource metadata (no passwords), non-secret variable sets, and operations.",
+          "destructive": false,
+          "domain": "bank",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "bank_inspect",
+          "risk": "l0_read",
+          "title_en": "Inspect data bank",
+          "title_zh": "查看数据银行"
+        },
+        {
+          "deprecated": false,
+          "description": "Run a saved bank operation subject to OutboundPolicy and host approval.",
+          "destructive": true,
+          "domain": "bank",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "bank_execute",
+          "risk": "l3_exec",
+          "title_en": "Execute bank operation",
+          "title_zh": "执行数据银行操作"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Gateway Logs",
+      "display_name_zh": "网关日志诊断",
+      "host_support": "both",
+      "id": "logs",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Query redacted mock gateway request logs wrapped as untrusted content.",
+          "destructive": false,
+          "domain": "logs",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "logs_query",
+          "risk": "l0_read",
+          "title_en": "Query gateway logs",
+          "title_zh": "查询网关日志"
+        },
+        {
+          "deprecated": false,
+          "description": "Replay offline matching diagnostics for a single logged request.",
+          "destructive": false,
+          "domain": "logs",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "logs_inspect_request",
+          "risk": "l1_compute",
+          "title_en": "Inspect request log",
+          "title_zh": "复演单条日志"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Protocol Debug Send",
+      "display_name_zh": "多协议调试试发",
+      "host_support": "both",
+      "id": "debug",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Execute HTTP, GraphQL, SSE, gRPC, or one-shot WS request under host OutboundPolicy.",
+          "destructive": false,
+          "domain": "debug",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "debug_send",
+          "risk": "l3_exec",
+          "title_en": "Send debug request",
+          "title_zh": "试发多协议请求"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Change Engine",
+      "display_name_zh": "统一变更引擎",
+      "host_support": "both",
+      "id": "change",
+      "resource_uris": [
+        "simmock://schema/operations/{domain}"
+      ],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Validate OperationSpec batch, scan secrets, compute diff and optimistic digests.",
+          "destructive": false,
+          "domain": "change",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "change_plan",
+          "risk": "l2_write",
+          "title_en": "Plan changes",
+          "title_zh": "预演变更计划"
+        },
+        {
+          "deprecated": false,
+          "description": "Apply a planned change batch after ticket/GUI verification with atomic audit.",
+          "destructive": true,
+          "domain": "change",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "change_apply",
+          "risk": "l2_write",
+          "title_en": "Apply planned changes",
+          "title_zh": "提交变更计划"
+        },
+        {
+          "deprecated": false,
+          "description": "Revert a previously applied change batch and record compensating audit.",
+          "destructive": true,
+          "domain": "change",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "change_undo",
+          "risk": "l2_write",
+          "title_en": "Undo applied change",
+          "title_zh": "撤销已提交变更"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Docs & Guides",
+      "display_name_zh": "手册与语法知识",
+      "host_support": "both",
+      "id": "docs",
+      "resource_uris": [
+        "simmock://guides/llms",
+        "simmock://guides/llms-full",
+        "simmock://guides/protocol/{kind}",
+        "simmock://catalog/template-functions",
+        "simmock://catalog/faker-methods"
+      ],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Search SimMock user manual sections and return citations.",
+          "destructive": false,
+          "domain": "docs",
+          "host_support": "both",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "manual_search",
+          "risk": "l0_read",
+          "title_en": "Search manual",
+          "title_zh": "检索用户手册"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Traffic Capture",
+      "display_name_zh": "抓包代理",
+      "host_support": "desktop_only",
+      "id": "capture",
+      "resource_uris": [
+        "mengdeck://workspace/current"
+      ],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Return proxy port, upstream mode, CA trust state, and entry count.",
+          "destructive": false,
+          "domain": "capture",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "capture_status",
+          "risk": "l0_read",
+          "title_en": "Capture status",
+          "title_zh": "抓包状态"
+        },
+        {
+          "deprecated": false,
+          "description": "List captured flows filtered by host, path, method, status, or app.",
+          "destructive": false,
+          "domain": "capture",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "capture_list_flows",
+          "risk": "l0_read",
+          "title_en": "List captured flows",
+          "title_zh": "列出抓包流量"
+        },
+        {
+          "deprecated": false,
+          "description": "Inspect redacted flow details fenced as untrusted content; bodies gated by include_bodies.",
+          "destructive": false,
+          "domain": "capture",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "capture_get_flow",
+          "risk": "l0_read",
+          "title_en": "Get captured flow",
+          "title_zh": "查看抓包详情"
+        },
+        {
+          "deprecated": false,
+          "description": "Wait up to 60s for a matching newly captured flow (max 4 concurrent waiters).",
+          "destructive": false,
+          "domain": "capture",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "capture_wait_flow",
+          "risk": "l0_read",
+          "title_en": "Wait for captured flow",
+          "title_zh": "阻塞等待新抓包"
+        },
+        {
+          "deprecated": false,
+          "description": "Decode a captured gRPC entry using workspace .proto assets.",
+          "destructive": false,
+          "domain": "capture",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "capture_decode_grpc",
+          "risk": "l1_compute",
+          "title_en": "Decode gRPC flow",
+          "title_zh": "解码 gRPC 抓包"
+        },
+        {
+          "deprecated": false,
+          "description": "List configured rewrite and MapLocalMock rules.",
+          "destructive": false,
+          "domain": "capture",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "capture_list_rewrite_rules",
+          "risk": "l0_read",
+          "title_en": "List rewrite rules",
+          "title_zh": "列出重写规则"
+        },
+        {
+          "deprecated": false,
+          "description": "Replay a captured request under DesktopLocalPolicy.",
+          "destructive": false,
+          "domain": "capture",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "capture_replay",
+          "risk": "l3_exec",
+          "title_en": "Replay captured flow",
+          "title_zh": "重放抓包请求"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Local Mock Gateway",
+      "display_name_zh": "本地 Mock 网关",
+      "host_support": "desktop_only",
+      "id": "gateway",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Start, stop, or toggle project mounting on the local unified mock gateway.",
+          "destructive": true,
+          "domain": "gateway",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "gateway_control",
+          "risk": "l3_exec",
+          "title_en": "Control local gateway",
+          "title_zh": "控制本地网关"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Scenarios",
+      "display_name_zh": "三段式场景",
+      "host_support": "desktop_only",
+      "id": "scenario",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Execute a setup/main/teardown scenario and return assertion results.",
+          "destructive": true,
+          "domain": "scenario",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "scenario_run",
+          "risk": "l3_exec",
+          "title_en": "Run scenario",
+          "title_zh": "运行场景回归"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Load Testing",
+      "display_name_zh": "本地压测",
+      "host_support": "desktop_only",
+      "id": "load",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Start or stop an isolated simmock-cli worker load test (non-loopback requires GUI approval).",
+          "destructive": true,
+          "domain": "load",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "load_control",
+          "risk": "l3_exec",
+          "title_en": "Control load test",
+          "title_zh": "启停隔离压测"
+        },
+        {
+          "deprecated": false,
+          "description": "List or inspect local archived load test reports.",
+          "destructive": false,
+          "domain": "load",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "load_report_query",
+          "risk": "l0_read",
+          "title_en": "Query load reports",
+          "title_zh": "查询压测报告"
+        },
+        {
+          "deprecated": false,
+          "description": "Compare two load test reports for latency and SLA regressions.",
+          "destructive": false,
+          "domain": "load",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "load_report_compare",
+          "risk": "l0_read",
+          "title_en": "Compare load reports",
+          "title_zh": "对比压测报告"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Dual-Track Sync",
+      "display_name_zh": "双轨双向同步",
+      "host_support": "desktop_only",
+      "id": "sync",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Run three-way canonical hash diff without uploading local-scope envs.",
+          "destructive": false,
+          "domain": "sync",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "sync_plan",
+          "risk": "l0_read",
+          "title_en": "Compute sync plan",
+          "title_zh": "查看同步差异"
+        },
+        {
+          "deprecated": false,
+          "description": "Pull or push approved sync changes (never uploads scope='local' environments).",
+          "destructive": true,
+          "domain": "sync",
+          "host_support": "desktop_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "sync_execute",
+          "risk": "l3_exec",
+          "title_en": "Execute sync",
+          "title_zh": "执行同步拉推"
+        }
+      ]
+    },
+    {
+      "display_name_en": "Team Governance",
+      "display_name_zh": "团队治理与审计",
+      "host_support": "server_only",
+      "id": "team",
+      "resource_uris": [],
+      "tools": [
+        {
+          "deprecated": false,
+          "description": "Read-only query of project audit logs (Admin/Owner only; no raw ciphertext or restore/delete).",
+          "destructive": false,
+          "domain": "team",
+          "host_support": "server_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "audit_logs_query",
+          "risk": "l0_read",
+          "title_en": "Query project audit logs",
+          "title_zh": "查询项目审计日志"
+        },
+        {
+          "deprecated": false,
+          "description": "List collaborative review comments inside a project.",
+          "destructive": false,
+          "domain": "team",
+          "host_support": "server_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "comments_list",
+          "risk": "l0_read",
+          "title_en": "List project comments",
+          "title_zh": "列出项目评论"
+        },
+        {
+          "deprecated": false,
+          "description": "Post a diagnostic or review comment in a project (Member+).",
+          "destructive": false,
+          "domain": "team",
+          "host_support": "server_only",
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": "comment_create",
+          "risk": "l2_write",
+          "title_en": "Create project comment",
+          "title_zh": "发表项目评论"
+        }
+      ]
+    }
+  ],
+  "endpoint_path": "/mcp",
+  "protocol_versions": [
+    "2025-03-26",
+    "2025-06-18"
+  ],
+  "schemas": {
+    "CapabilityManifest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "McpHostKind": {
+          "description": "Host runtime exposing the MCP interface.",
+          "oneOf": [
+            {
+              "description": "Team collaboration server (`simmock-server`).",
+              "enum": [
+                "server"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Local-first desktop workbench (`mengdeck`).",
+              "enum": [
+                "desktop"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "McpWritePolicy": {
+          "description": "Active write-approval policy advertised by `simmock_capabilities`.",
+          "oneOf": [
+            {
+              "description": "Write tools disabled.",
+              "enum": [
+                "disabled"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Server two-phase plan/ticket + optimistic lock (with destructive writes gated by server config).",
+              "enum": [
+                "plan_confirm"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Desktop GUI approval modal required for every write.",
+              "enum": [
+                "gui_approval"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Desktop GUI approval modal, with explicit pure-additive session allowlist enabled.",
+              "enum": [
+                "gui_approval_session_non_destructive"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Runtime manifest returned by `simmock_capabilities`.",
+      "properties": {
+        "active_context": {
+          "description": "Optional active project or workspace context (never contains secrets)."
+        },
+        "auth_scope": {
+          "description": "Summary of caller auth scope (`viewer`, `member`, `smp:read`, `desktop_local`, etc.).",
+          "type": "string"
+        },
+        "host_kind": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/McpHostKind"
+            }
+          ],
+          "description": "Host runtime kind."
+        },
+        "max_body_bytes": {
+          "description": "Active body byte limit.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "protocol_version": {
+          "description": "Active MCP protocol version.",
+          "type": "string"
+        },
+        "supported_domains": {
+          "description": "Domains currently enabled for this caller.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "supported_operations": {
+          "description": "`OperationSpec` variant tags currently permitted on this host.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "warnings": {
+          "description": "Non-fatal capability warnings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "write_policy": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/McpWritePolicy"
+            }
+          ],
+          "description": "Effective write-approval policy."
+        }
+      },
+      "required": [
+        "auth_scope",
+        "host_kind",
+        "max_body_bytes",
+        "protocol_version",
+        "supported_domains",
+        "supported_operations",
+        "write_policy"
+      ],
+      "title": "CapabilityManifest",
+      "type": "object"
+    },
+    "ChangeApplyRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Request payload for `change_apply`.",
+      "properties": {
+        "confirm_token": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plan_id"
+      ],
+      "title": "ChangeApplyRequest",
+      "type": "object"
+    },
+    "ChangeApplyResult": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Response payload for `change_apply`.",
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "applied_count": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "created_ids": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "plan_id": {
+          "type": "string"
+        },
+        "undo_ref_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action_id",
+        "applied_count",
+        "created_ids",
+        "plan_id"
+      ],
+      "title": "ChangeApplyResult",
+      "type": "object"
+    },
+    "ChangePlanRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "ApiMutationPatch": {
+          "description": "Partial update payload for [`OperationSpec::UpdateApi`].",
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "directory_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "ApiMutationSpec": {
+          "description": "Creation payload for [`OperationSpec::CreateApi`].",
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "directory_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "graphql_operation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "grpc_method": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "grpc_service": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "protocol": {
+              "$ref": "#/definitions/ProtocolKind"
+            }
+          },
+          "required": [
+            "method",
+            "name",
+            "path",
+            "protocol"
+          ],
+          "type": "object"
+        },
+        "AssertionSpec": {
+          "description": "Declarative assertion checked against a response or extracted variable.",
+          "properties": {
+            "expected": {
+              "description": "Expected operand value (omitted when operator does not require one)."
+            },
+            "operator": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/MatchOperator"
+                }
+              ],
+              "description": "Comparison operator."
+            },
+            "target": {
+              "description": "Target path or metric (e.g. `\"status\"`, `\"jsonpath:$.order_no\"`, `\"grpc_status\"`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operator",
+            "target"
+          ],
+          "type": "object"
+        },
+        "AssetTextKind": {
+          "description": "Supported text-based or URL asset kinds (`32 MiB` binary blobs are excluded from MCP).",
+          "oneOf": [
+            {
+              "description": "`.proto` schema definition text.",
+              "enum": [
+                "proto"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Small CSV parameterization text.",
+              "enum": [
+                "csv"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "External `http`/`https` URL validated by host `OutboundPolicy`.",
+              "enum": [
+                "external_url"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "BankOpMutationPatch": {
+          "description": "Partial update payload for [`OperationSpec::UpdateBankOperation`].",
+          "properties": {
+            "extract_rules": {
+              "items": {
+                "$ref": "#/definitions/ExtractRuleSpec"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "read_only": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "statement": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "BankOpMutationSpec": {
+          "description": "Creation payload for [`OperationSpec::CreateBankOperation`].",
+          "properties": {
+            "datasource_key": {
+              "type": "string"
+            },
+            "extract_rules": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/ExtractRuleSpec"
+              },
+              "type": "array"
+            },
+            "key": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "op_type": {
+              "$ref": "#/definitions/BankOperationType"
+            },
+            "read_only": {
+              "type": "boolean"
+            },
+            "set_slug": {
+              "type": "string"
+            },
+            "statement": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "datasource_key",
+            "key",
+            "name",
+            "op_type",
+            "read_only",
+            "set_slug",
+            "statement"
+          ],
+          "type": "object"
+        },
+        "BankOperationType": {
+          "description": "Kind of operation executed by a [`BankOperationSpec`].",
+          "oneOf": [
+            {
+              "description": "Parameterized SQL query executed against MySQL/PostgreSQL/SQLite.",
+              "enum": [
+                "db_query"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Redis command execution.",
+              "enum": [
+                "redis_cmd"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Outbound HTTP request operation returning captured values.",
+              "enum": [
+                "http_call"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "DatasetBindingSpec": {
+          "description": "CSV dataset binding attached to a [`LoadPlanSpec`].",
+          "properties": {
+            "asset_key": {
+              "description": "Asset key referencing a CSV dataset in `assets_manifest`.",
+              "type": "string"
+            },
+            "has_header": {
+              "default": false,
+              "description": "Whether the first CSV row contains column header names.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Template namespace variable name (for example `\"csv\"` -> `${csv.sku}`).",
+              "type": "string"
+            },
+            "sharing_mode": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/DatasetSharingMode"
+                }
+              ],
+              "description": "Row distribution strategy across VUs."
+            }
+          },
+          "required": [
+            "asset_key",
+            "name",
+            "sharing_mode"
+          ],
+          "type": "object"
+        },
+        "DatasetSharingMode": {
+          "description": "Dataset row sharing mode across concurrent virtual users.",
+          "oneOf": [
+            {
+              "description": "Round-robin sequential cursor shared across workers.",
+              "enum": [
+                "sequential"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Uniform random row selection per iteration.",
+              "enum": [
+                "random"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Each row consumed at most once across the entire run.",
+              "enum": [
+                "unique_once"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "ExampleMutationPatch": {
+          "description": "Partial update payload for [`OperationSpec::UpdateExample`].",
+          "properties": {
+            "delay_ms": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "match_body": true,
+            "match_headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "match_query": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "priority": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "response_body": true,
+            "response_headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "status_code": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "ExampleMutationSpec": {
+          "description": "Creation payload for [`OperationSpec::CreateExample`].",
+          "properties": {
+            "delay_ms": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "match_body": true,
+            "match_headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "match_mode": {
+              "type": "string"
+            },
+            "match_path_params": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "match_query": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "response_body": true,
+            "response_headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "status_code": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "match_mode",
+            "name",
+            "response_body",
+            "status_code"
+          ],
+          "type": "object"
+        },
+        "ExtractRuleSpec": {
+          "description": "Extraction rule pulling a value from a step response into scenario or bank set state.",
+          "properties": {
+            "expr": {
+              "description": "Selector expression evaluated against the step output.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Extraction source (`\"jsonpath\"`, `\"header\"`, `\"regex\"`, etc.).",
+              "type": "string"
+            },
+            "target_set_slug": {
+              "description": "Optional target variable set slug (writes to scenario scope when `None`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "var": {
+              "description": "Destination variable name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "expr",
+            "source",
+            "var"
+          ],
+          "type": "object"
+        },
+        "LoadPlanSpec": {
+          "description": "Reusable load test plan targeting a [`ScenarioSpec`] and environment.",
+          "properties": {
+            "datasets": {
+              "default": [],
+              "description": "Bound CSV datasets for parameterization.",
+              "items": {
+                "$ref": "#/definitions/DatasetBindingSpec"
+              },
+              "type": "array"
+            },
+            "id": {
+              "description": "Unique load plan identifier.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Human-readable plan name.",
+              "type": "string"
+            },
+            "profile": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/LoadProfileSpec"
+                }
+              ],
+              "description": "Concurrency / arrival-rate profile."
+            },
+            "push_report_to_server": {
+              "default": false,
+              "description": "Whether completed reports should be pushed to Server archive.",
+              "type": "boolean"
+            },
+            "scenario_id": {
+              "description": "Target [`ScenarioSpec`] identifier.",
+              "type": "string"
+            },
+            "sla_rules": {
+              "default": [],
+              "description": "SLA pass/fail rules.",
+              "items": {
+                "$ref": "#/definitions/SlaRuleSpec"
+              },
+              "type": "array"
+            },
+            "target_env_slug": {
+              "description": "Target [`EnvironmentSpec`] slug supplying endpoints and variables.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "profile",
+            "scenario_id",
+            "target_env_slug"
+          ],
+          "type": "object"
+        },
+        "LoadProfileMode": {
+          "description": "Load generation profile mode.",
+          "oneOf": [
+            {
+              "description": "Fixed number of closed-loop virtual users.",
+              "enum": [
+                "fixed_vu"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Open-loop constant arrival rate in requests per second.",
+              "enum": [
+                "constant_rps"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Multi-stage ramping arrival rate or VU schedule.",
+              "enum": [
+                "ramping"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Burst spike load schedule.",
+              "enum": [
+                "spike"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "LoadProfileSpec": {
+          "description": "Load shaping profile for a [`LoadPlanSpec`].",
+          "properties": {
+            "duration_sec": {
+              "description": "Total duration in seconds for single-stage modes.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "max_vus": {
+              "description": "Upper bound on concurrent virtual users.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "mode": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/LoadProfileMode"
+                }
+              ],
+              "description": "Scheduling model (`\"fixed_vu\"`, `\"constant_rps\"`, `\"ramping\"`, `\"spike\"`)."
+            },
+            "stages": {
+              "description": "Ordered stage schedule for ramping/spike profiles.",
+              "items": {
+                "$ref": "#/definitions/LoadStageSpec"
+              },
+              "type": "array"
+            },
+            "target_rps": {
+              "description": "Constant target RPS when `mode == LoadProfileMode::ConstantRps`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "max_vus",
+            "mode"
+          ],
+          "type": "object"
+        },
+        "LoadStageSpec": {
+          "description": "Single stage in a multi-stage load profile.",
+          "properties": {
+            "duration_sec": {
+              "description": "Stage duration in seconds.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "target_rps": {
+              "description": "Target RPS at stage end, when using rate-driven scheduling.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "target_vus": {
+              "description": "Target virtual user count at stage end, when using VU scheduling.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "duration_sec"
+          ],
+          "type": "object"
+        },
+        "MatchOperator": {
+          "description": "Comparison operator for header, query, path, body, and assertion matchers.",
+          "oneOf": [
+            {
+              "description": "Value equals the expected value.",
+              "enum": [
+                "equalTo"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Value does not equal the expected value.",
+              "enum": [
+                "notEqual"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "String or collection contains the expected substring/element.",
+              "enum": [
+                "contains"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "String or collection does not contain the expected substring/element.",
+              "enum": [
+                "notContains"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Value matches a linear-time regular expression.",
+              "enum": [
+                "matches"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Target path/field exists.",
+              "enum": [
+                "exists"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Target path/field is absent.",
+              "enum": [
+                "absent"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "OperationSpec": {
+          "description": "Canonical tagged enum of ALL mutable operations exposed through `change_plan` / `change_apply`.\n\nNOTE: `DeleteProject` is permanently excluded by policy to prevent accidental total loss.",
+          "oneOf": [
+            {
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "create_project"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "name",
+                "op"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "op": {
+                  "enum": [
+                    "update_project"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "create_directory"
+                  ],
+                  "type": "string"
+                },
+                "parent_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "directory_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "op": {
+                  "enum": [
+                    "update_directory"
+                  ],
+                  "type": "string"
+                },
+                "parent_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "directory_id",
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "directory_id": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "delete_directory"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "directory_id",
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "create_api"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                },
+                "spec": {
+                  "$ref": "#/definitions/ApiMutationSpec"
+                }
+              },
+              "required": [
+                "op",
+                "project_ref",
+                "spec"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "api_id": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "update_api"
+                  ],
+                  "type": "string"
+                },
+                "patch": {
+                  "$ref": "#/definitions/ApiMutationPatch"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "api_id",
+                "op",
+                "patch",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "api_id": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "delete_api"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "api_id",
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "api_id": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "create_example"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                },
+                "spec": {
+                  "$ref": "#/definitions/ExampleMutationSpec"
+                }
+              },
+              "required": [
+                "api_id",
+                "op",
+                "project_ref",
+                "spec"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "example_id": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "update_example"
+                  ],
+                  "type": "string"
+                },
+                "patch": {
+                  "$ref": "#/definitions/ExampleMutationPatch"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "example_id",
+                "op",
+                "patch",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "example_id": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "delete_example"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "example_id",
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "example_id": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "rollback_example_version"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                },
+                "version_no": {
+                  "format": "int64",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "example_id",
+                "op",
+                "project_ref",
+                "version_no"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "create_bank_operation"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                },
+                "spec": {
+                  "$ref": "#/definitions/BankOpMutationSpec"
+                }
+              },
+              "required": [
+                "op",
+                "project_ref",
+                "spec"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "update_bank_operation"
+                  ],
+                  "type": "string"
+                },
+                "operation_id": {
+                  "type": "string"
+                },
+                "patch": {
+                  "$ref": "#/definitions/BankOpMutationPatch"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "operation_id",
+                "patch",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "delete_bank_operation"
+                  ],
+                  "type": "string"
+                },
+                "operation_id": {
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "operation_id",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "key": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "upsert_variable"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                },
+                "scope": {
+                  "$ref": "#/definitions/VariableTargetScope"
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "op",
+                "project_ref",
+                "scope",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "delete_variable"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                },
+                "scope": {
+                  "$ref": "#/definitions/VariableTargetScope"
+                }
+              },
+              "required": [
+                "key",
+                "op",
+                "project_ref",
+                "scope"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "content_or_url": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/definitions/AssetTextKind"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "register_asset_text_or_url"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "content_or_url",
+                "kind",
+                "name",
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "format": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "import_spec"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                },
+                "target_directory": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "content",
+                "format",
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "api_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "log_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "log_to_example"
+                  ],
+                  "type": "string"
+                },
+                "project_ref": {
+                  "type": "string"
+                },
+                "templatize": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "log_id",
+                "name",
+                "op",
+                "project_ref"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "save_rewrite_rule"
+                  ],
+                  "type": "string"
+                },
+                "rule": {
+                  "$ref": "#/definitions/RewriteRuleMutationSpec"
+                }
+              },
+              "required": [
+                "op",
+                "rule"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "delete_rewrite_rule"
+                  ],
+                  "type": "string"
+                },
+                "rule_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "rule_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "api_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "flow_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "capture_to_mock"
+                  ],
+                  "type": "string"
+                },
+                "templatize": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "flow_id",
+                "name",
+                "op",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "save_scenario"
+                  ],
+                  "type": "string"
+                },
+                "scenario": {
+                  "$ref": "#/definitions/ScenarioSpec"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "scenario",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "save_load_plan"
+                  ],
+                  "type": "string"
+                },
+                "plan": {
+                  "$ref": "#/definitions/LoadPlanSpec"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "plan",
+                "workspace_id"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "PlannedOperation": {
+          "description": "Single keyed step inside a [`ChangePlanRequest`].",
+          "properties": {
+            "op": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/OperationSpec"
+                }
+              ],
+              "description": "Strongly-typed operation payload."
+            },
+            "step_key": {
+              "description": "Unique lowercase identifier (`^[a-z][a-z0-9_]{0,31}$`) usable in `$step.<key>.id`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "step_key"
+          ],
+          "type": "object"
+        },
+        "ProtocolKind": {
+          "description": "Supported API wire protocol variants.",
+          "oneOf": [
+            {
+              "description": "Standard HTTP/REST endpoint.",
+              "enum": [
+                "http"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "GraphQL over HTTP endpoint.",
+              "enum": [
+                "graphql"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Server-Sent Events stream endpoint.",
+              "enum": [
+                "sse"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Full-duplex WebSocket endpoint.",
+              "enum": [
+                "websocket"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "gRPC unary or streaming RPC endpoint.",
+              "enum": [
+                "grpc"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "RewriteRuleMutationSpec": {
+          "description": "Strongly-typed rewrite / MapLocalMock rule mutation for Desktop capture proxy.",
+          "properties": {
+            "action_kind": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "host_pattern": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mock_project_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "path_pattern": {
+              "type": "string"
+            },
+            "status_code": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "target_url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action_kind",
+            "enabled",
+            "host_pattern",
+            "name",
+            "path_pattern"
+          ],
+          "type": "object"
+        },
+        "ScenarioSpec": {
+          "description": "Three-phase scenario shared by functional testing and high-QPS load generation.",
+          "properties": {
+            "description": {
+              "default": "",
+              "description": "Optional scenario description.",
+              "type": "string"
+            },
+            "id": {
+              "description": "Unique scenario identifier.",
+              "type": "string"
+            },
+            "main_steps": {
+              "default": [],
+              "description": "Core workflow steps executed once in functional mode or in a VU loop under load.",
+              "items": {
+                "$ref": "#/definitions/ScenarioStepSpec"
+              },
+              "type": "array"
+            },
+            "name": {
+              "description": "Human-readable scenario name.",
+              "type": "string"
+            },
+            "setup_steps": {
+              "default": [],
+              "description": "One-time preparation steps executed before `main_steps`.",
+              "items": {
+                "$ref": "#/definitions/ScenarioStepSpec"
+              },
+              "type": "array"
+            },
+            "teardown_steps": {
+              "default": [],
+              "description": "Cleanup steps executed after `main_steps`.",
+              "items": {
+                "$ref": "#/definitions/ScenarioStepSpec"
+              },
+              "type": "array"
+            },
+            "variables": {
+              "additionalProperties": true,
+              "default": {},
+              "description": "Scenario-scoped default variables.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "ScenarioStepKind": {
+          "description": "Kind of step inside a scenario phase or API pre/post pipeline.",
+          "oneOf": [
+            {
+              "description": "Invoke a registered API endpoint.",
+              "enum": [
+                "api_call"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Execute a registered data bank DB/Redis operation.",
+              "enum": [
+                "bank_op"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Assign a computed variable expression.",
+              "enum": [
+                "set_var"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Pause execution for a fixed duration.",
+              "enum": [
+                "delay"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "ScenarioStepSpec": {
+          "description": "Single step in a scenario phase or pre/post step pipeline.",
+          "properties": {
+            "api_key": {
+              "description": "Referenced API key when `kind == ScenarioStepKind::ApiCall`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "assertions": {
+              "default": [],
+              "description": "Assertions verified after this step completes.",
+              "items": {
+                "$ref": "#/definitions/AssertionSpec"
+              },
+              "type": "array"
+            },
+            "delay_ms": {
+              "description": "Optional delay duration when `kind == ScenarioStepKind::Delay`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "extract": {
+              "description": "Variable extractions executed after this step completes.",
+              "items": {
+                "$ref": "#/definitions/ExtractRuleSpec"
+              },
+              "type": "array"
+            },
+            "id": {
+              "description": "Unique step identifier within the scenario.",
+              "type": "string"
+            },
+            "kind": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ScenarioStepKind"
+                }
+              ],
+              "description": "Step execution kind."
+            },
+            "operation_key": {
+              "description": "Referenced bank operation key when `kind == ScenarioStepKind::BankOp`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "operation_set_slug": {
+              "description": "Optional bank variable set slug qualifying `operation_key` when `kind == ScenarioStepKind::BankOp`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "override_body": {
+              "description": "Optional body template overriding the target API default payload.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target_set_slug": {
+              "description": "Optional target variable set slug when `kind == ScenarioStepKind::SetVar`. When `None`, writes to scenario-local runtime scope inside a `Scenario` run (preventing cross-VU shared-state mutation), and defaults to `\"global\"` only in standalone single-request API debugger pre/post steps.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "description": "Expression or literal value assigned when `kind == ScenarioStepKind::SetVar`."
+            },
+            "var_name": {
+              "description": "Target variable name when `kind == ScenarioStepKind::SetVar`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "SlaOperator": {
+          "description": "Comparison operator for Service Level Agreement thresholds.",
+          "oneOf": [
+            {
+              "description": "Strictly less than threshold.",
+              "enum": [
+                "lt"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Less than or equal to threshold.",
+              "enum": [
+                "lte"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Strictly greater than threshold.",
+              "enum": [
+                "gt"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Greater than or equal to threshold.",
+              "enum": [
+                "gte"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Equal to threshold.",
+              "enum": [
+                "eq"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "SlaRuleSpec": {
+          "description": "SLA threshold rule evaluated during and after a load run.",
+          "properties": {
+            "abort_on_breach": {
+              "default": false,
+              "description": "Whether breaching this SLA aborts the active load run immediately.",
+              "type": "boolean"
+            },
+            "metric": {
+              "description": "Evaluated metric name (`\"p99_ms\"`, `\"error_rate\"`, `\"avg_rps\"`, etc.).",
+              "type": "string"
+            },
+            "operator": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SlaOperator"
+                }
+              ],
+              "description": "Comparison operator."
+            },
+            "threshold": {
+              "description": "Threshold value.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "metric",
+            "operator",
+            "threshold"
+          ],
+          "type": "object"
+        },
+        "VariableTargetScope": {
+          "description": "Target scope for variable upsert/delete operations (secret keys are always forbidden).",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Non-secret project environment variable slot.",
+              "properties": {
+                "project_env": {
+                  "properties": {
+                    "env_slug": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "env_slug"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "project_env"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Non-secret Data Bank variable set slot.",
+              "properties": {
+                "bank_set": {
+                  "properties": {
+                    "set_slug": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "set_slug"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "bank_set"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Non-secret Desktop personal environment slot.",
+              "properties": {
+                "personal_env": {
+                  "properties": {
+                    "env_slug": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "env_slug"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "personal_env"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "description": "Request payload for `change_plan`.",
+      "properties": {
+        "operations": {
+          "items": {
+            "$ref": "#/definitions/PlannedOperation"
+          },
+          "type": "array"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "operations"
+      ],
+      "title": "ChangePlanRequest",
+      "type": "object"
+    },
+    "ChangePlanResult": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "OperationDiffSummary": {
+          "description": "Human/LLM-readable diff summary for one planned operation.",
+          "properties": {
+            "destructive": {
+              "type": "boolean"
+            },
+            "diff_preview": true,
+            "op_name": {
+              "type": "string"
+            },
+            "pure_additive": {
+              "type": "boolean"
+            },
+            "step_key": {
+              "type": "string"
+            },
+            "target_summary": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "destructive",
+            "op_name",
+            "pure_additive",
+            "step_key",
+            "target_summary"
+          ],
+          "type": "object"
+        }
+      },
+      "description": "Response payload for `change_plan`.",
+      "properties": {
+        "confirm_token": {
+          "description": "Server-side lock ticket (TOCTOU/optimistic-lock ticket; NOT human Prompt-Injection approval).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "diffs": {
+          "items": {
+            "$ref": "#/definitions/OperationDiffSummary"
+          },
+          "type": "array"
+        },
+        "expected_digest": {
+          "type": "string"
+        },
+        "expires_in_secs": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "plan_id": {
+          "type": "string"
+        },
+        "requires_gui_approval": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "diffs",
+        "expected_digest",
+        "expires_in_secs",
+        "plan_id",
+        "requires_gui_approval"
+      ],
+      "title": "ChangePlanResult",
+      "type": "object"
+    },
+    "ChangeUndoRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Request payload for `change_undo`.",
+      "properties": {
+        "action_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action_id"
+      ],
+      "title": "ChangeUndoRequest",
+      "type": "object"
+    },
+    "ChangeUndoResult": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Response payload for `change_undo`.",
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "reverted_count": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "undone": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action_id",
+        "reverted_count",
+        "undone"
+      ],
+      "title": "ChangeUndoResult",
+      "type": "object"
+    },
+    "McpCallMeta": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "McpChannel": {
+          "description": "Ingress channel executing an MCP capability invocation.",
+          "oneOf": [
+            {
+              "description": "External developer agent over Streamable HTTP (`/mcp`).",
+              "enum": [
+                "mcp_http"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Server built-in Web AI assistant invoking the in-process capability engine.",
+              "enum": [
+                "web_assistant"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Cross-host tracing and audit metadata attached to every MCP capability invocation.",
+      "properties": {
+        "channel": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/McpChannel"
+            }
+          ],
+          "description": "Execution channel (`mcp_http` vs `web_assistant`)."
+        },
+        "client_name": {
+          "description": "Client product name from `initialize.clientInfo.name`, if available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_version": {
+          "description": "Client version from `initialize.clientInfo.version`, if available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol_version": {
+          "description": "Negotiated MCP protocol version.",
+          "type": "string"
+        },
+        "request_id": {
+          "description": "Correlated HTTP or internal request identifier.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "Optional MCP session UUID (`Mcp-Session-Id`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channel",
+        "protocol_version",
+        "request_id"
+      ],
+      "title": "McpCallMeta",
+      "type": "object"
+    },
+    "McpDomainSpec": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "McpHostSupport": {
+          "description": "Declares which host(s) support a domain or tool.",
+          "oneOf": [
+            {
+              "description": "Symmetric across both Server and Desktop.",
+              "enum": [
+                "both"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Available on `simmock-server` only.",
+              "enum": [
+                "server_only"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Available on `mengdeck` Desktop only.",
+              "enum": [
+                "desktop_only"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "McpToolDescriptor": {
+          "description": "Declarative descriptor for a single canonical MCP tool.",
+          "properties": {
+            "deprecated": {
+              "default": false,
+              "description": "Marks deprecated tools kept for backwards compatibility.",
+              "type": "boolean"
+            },
+            "description": {
+              "description": "LLM-facing tool description.",
+              "type": "string"
+            },
+            "destructive": {
+              "default": false,
+              "description": "Marks destructive operations (`destructiveHint: true`).",
+              "type": "boolean"
+            },
+            "domain": {
+              "description": "Owning domain identifier.",
+              "type": "string"
+            },
+            "host_support": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/McpHostSupport"
+                }
+              ],
+              "description": "Host support scope."
+            },
+            "input_schema": {
+              "description": "JSON Schema for tool arguments."
+            },
+            "name": {
+              "description": "Canonical snake_case tool identifier.",
+              "type": "string"
+            },
+            "risk": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/McpToolRisk"
+                }
+              ],
+              "description": "Risk tier."
+            },
+            "title_en": {
+              "description": "English display title.",
+              "type": "string"
+            },
+            "title_zh": {
+              "description": "Simplified Chinese display title.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "description",
+            "domain",
+            "host_support",
+            "input_schema",
+            "name",
+            "risk",
+            "title_en",
+            "title_zh"
+          ],
+          "type": "object"
+        },
+        "McpToolRisk": {
+          "description": "Risk tier governing authentication, approval, and audit persistence.",
+          "oneOf": [
+            {
+              "description": "Read-only metadata, logs, or catalog lookups.",
+              "enum": [
+                "l0_read"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Pure in-memory compute (validation, preview, match diagnosis, diff).",
+              "enum": [
+                "l1_compute"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Controlled two-phase reversible mutation (`change_plan`/`change_apply`/`change_undo`).",
+              "enum": [
+                "l2_write"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Side-effecting execution (`debug_send`, `bank_execute`, `load_control`, `sync_execute`, etc.).",
+              "enum": [
+                "l3_exec"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Declarative metadata for a logical MCP domain module.",
+      "properties": {
+        "display_name_en": {
+          "description": "English name.",
+          "type": "string"
+        },
+        "display_name_zh": {
+          "description": "Simplified Chinese name.",
+          "type": "string"
+        },
+        "host_support": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/McpHostSupport"
+            }
+          ],
+          "description": "Host support scope."
+        },
+        "id": {
+          "description": "Domain identifier (e.g. `meta`, `project`, `api`, `template`, `capture`).",
+          "type": "string"
+        },
+        "resource_uris": {
+          "default": [],
+          "description": "Resource URIs provided by this domain.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tools": {
+          "description": "Tools owned by this domain.",
+          "items": {
+            "$ref": "#/definitions/McpToolDescriptor"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "display_name_en",
+        "display_name_zh",
+        "host_support",
+        "id",
+        "tools"
+      ],
+      "title": "McpDomainSpec",
+      "type": "object"
+    },
+    "McpErrorPayload": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Structured bilingual error payload returned inside `CallToolResult` or HTTP error bodies.",
+      "properties": {
+        "code": {
+          "description": "Stable dot-delimited error identifier (e.g. `mcp.conflict_digest`).",
+          "type": "string"
+        },
+        "details": {
+          "description": "Optional redacted structured details."
+        },
+        "hint": {
+          "description": "Optional actionable hint guiding the caller or agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message_en": {
+          "description": "Concise English error message.",
+          "type": "string"
+        },
+        "message_zh": {
+          "description": "Concise Simplified Chinese error message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying the same operation after fixing state/timing may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message_en",
+        "message_zh",
+        "retryable"
+      ],
+      "title": "McpErrorPayload",
+      "type": "object"
+    },
+    "McpToolOutput": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Standardized structured payload returned by successful MCP tool invocations.",
+      "properties": {
+        "data": {
+          "description": "Primary JSON payload."
+        },
+        "ok": {
+          "description": "Always `true` on success envelopes.",
+          "type": "boolean"
+        },
+        "request_id": {
+          "description": "Optional correlation ID for tracing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warnings": {
+          "description": "Non-fatal warnings (e.g. broadcast lag, truncation, deprecation notice).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "data",
+        "ok"
+      ],
+      "title": "McpToolOutput",
+      "type": "object"
+    },
+    "OperationSpec": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "ApiMutationPatch": {
+          "description": "Partial update payload for [`OperationSpec::UpdateApi`].",
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "directory_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "ApiMutationSpec": {
+          "description": "Creation payload for [`OperationSpec::CreateApi`].",
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "directory_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "graphql_operation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "grpc_method": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "grpc_service": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "protocol": {
+              "$ref": "#/definitions/ProtocolKind"
+            }
+          },
+          "required": [
+            "method",
+            "name",
+            "path",
+            "protocol"
+          ],
+          "type": "object"
+        },
+        "AssertionSpec": {
+          "description": "Declarative assertion checked against a response or extracted variable.",
+          "properties": {
+            "expected": {
+              "description": "Expected operand value (omitted when operator does not require one)."
+            },
+            "operator": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/MatchOperator"
+                }
+              ],
+              "description": "Comparison operator."
+            },
+            "target": {
+              "description": "Target path or metric (e.g. `\"status\"`, `\"jsonpath:$.order_no\"`, `\"grpc_status\"`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operator",
+            "target"
+          ],
+          "type": "object"
+        },
+        "AssetTextKind": {
+          "description": "Supported text-based or URL asset kinds (`32 MiB` binary blobs are excluded from MCP).",
+          "oneOf": [
+            {
+              "description": "`.proto` schema definition text.",
+              "enum": [
+                "proto"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Small CSV parameterization text.",
+              "enum": [
+                "csv"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "External `http`/`https` URL validated by host `OutboundPolicy`.",
+              "enum": [
+                "external_url"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "BankOpMutationPatch": {
+          "description": "Partial update payload for [`OperationSpec::UpdateBankOperation`].",
+          "properties": {
+            "extract_rules": {
+              "items": {
+                "$ref": "#/definitions/ExtractRuleSpec"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "read_only": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "statement": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "BankOpMutationSpec": {
+          "description": "Creation payload for [`OperationSpec::CreateBankOperation`].",
+          "properties": {
+            "datasource_key": {
+              "type": "string"
+            },
+            "extract_rules": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/ExtractRuleSpec"
+              },
+              "type": "array"
+            },
+            "key": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "op_type": {
+              "$ref": "#/definitions/BankOperationType"
+            },
+            "read_only": {
+              "type": "boolean"
+            },
+            "set_slug": {
+              "type": "string"
+            },
+            "statement": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "datasource_key",
+            "key",
+            "name",
+            "op_type",
+            "read_only",
+            "set_slug",
+            "statement"
+          ],
+          "type": "object"
+        },
+        "BankOperationType": {
+          "description": "Kind of operation executed by a [`BankOperationSpec`].",
+          "oneOf": [
+            {
+              "description": "Parameterized SQL query executed against MySQL/PostgreSQL/SQLite.",
+              "enum": [
+                "db_query"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Redis command execution.",
+              "enum": [
+                "redis_cmd"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Outbound HTTP request operation returning captured values.",
+              "enum": [
+                "http_call"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "DatasetBindingSpec": {
+          "description": "CSV dataset binding attached to a [`LoadPlanSpec`].",
+          "properties": {
+            "asset_key": {
+              "description": "Asset key referencing a CSV dataset in `assets_manifest`.",
+              "type": "string"
+            },
+            "has_header": {
+              "default": false,
+              "description": "Whether the first CSV row contains column header names.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Template namespace variable name (for example `\"csv\"` -> `${csv.sku}`).",
+              "type": "string"
+            },
+            "sharing_mode": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/DatasetSharingMode"
+                }
+              ],
+              "description": "Row distribution strategy across VUs."
+            }
+          },
+          "required": [
+            "asset_key",
+            "name",
+            "sharing_mode"
+          ],
+          "type": "object"
+        },
+        "DatasetSharingMode": {
+          "description": "Dataset row sharing mode across concurrent virtual users.",
+          "oneOf": [
+            {
+              "description": "Round-robin sequential cursor shared across workers.",
+              "enum": [
+                "sequential"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Uniform random row selection per iteration.",
+              "enum": [
+                "random"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Each row consumed at most once across the entire run.",
+              "enum": [
+                "unique_once"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "ExampleMutationPatch": {
+          "description": "Partial update payload for [`OperationSpec::UpdateExample`].",
+          "properties": {
+            "delay_ms": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "match_body": true,
+            "match_headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "match_query": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "priority": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "response_body": true,
+            "response_headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "status_code": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "ExampleMutationSpec": {
+          "description": "Creation payload for [`OperationSpec::CreateExample`].",
+          "properties": {
+            "delay_ms": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "match_body": true,
+            "match_headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "match_mode": {
+              "type": "string"
+            },
+            "match_path_params": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "match_query": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "response_body": true,
+            "response_headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "status_code": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "match_mode",
+            "name",
+            "response_body",
+            "status_code"
+          ],
+          "type": "object"
+        },
+        "ExtractRuleSpec": {
+          "description": "Extraction rule pulling a value from a step response into scenario or bank set state.",
+          "properties": {
+            "expr": {
+              "description": "Selector expression evaluated against the step output.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Extraction source (`\"jsonpath\"`, `\"header\"`, `\"regex\"`, etc.).",
+              "type": "string"
+            },
+            "target_set_slug": {
+              "description": "Optional target variable set slug (writes to scenario scope when `None`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "var": {
+              "description": "Destination variable name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "expr",
+            "source",
+            "var"
+          ],
+          "type": "object"
+        },
+        "LoadPlanSpec": {
+          "description": "Reusable load test plan targeting a [`ScenarioSpec`] and environment.",
+          "properties": {
+            "datasets": {
+              "default": [],
+              "description": "Bound CSV datasets for parameterization.",
+              "items": {
+                "$ref": "#/definitions/DatasetBindingSpec"
+              },
+              "type": "array"
+            },
+            "id": {
+              "description": "Unique load plan identifier.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Human-readable plan name.",
+              "type": "string"
+            },
+            "profile": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/LoadProfileSpec"
+                }
+              ],
+              "description": "Concurrency / arrival-rate profile."
+            },
+            "push_report_to_server": {
+              "default": false,
+              "description": "Whether completed reports should be pushed to Server archive.",
+              "type": "boolean"
+            },
+            "scenario_id": {
+              "description": "Target [`ScenarioSpec`] identifier.",
+              "type": "string"
+            },
+            "sla_rules": {
+              "default": [],
+              "description": "SLA pass/fail rules.",
+              "items": {
+                "$ref": "#/definitions/SlaRuleSpec"
+              },
+              "type": "array"
+            },
+            "target_env_slug": {
+              "description": "Target [`EnvironmentSpec`] slug supplying endpoints and variables.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "profile",
+            "scenario_id",
+            "target_env_slug"
+          ],
+          "type": "object"
+        },
+        "LoadProfileMode": {
+          "description": "Load generation profile mode.",
+          "oneOf": [
+            {
+              "description": "Fixed number of closed-loop virtual users.",
+              "enum": [
+                "fixed_vu"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Open-loop constant arrival rate in requests per second.",
+              "enum": [
+                "constant_rps"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Multi-stage ramping arrival rate or VU schedule.",
+              "enum": [
+                "ramping"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Burst spike load schedule.",
+              "enum": [
+                "spike"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "LoadProfileSpec": {
+          "description": "Load shaping profile for a [`LoadPlanSpec`].",
+          "properties": {
+            "duration_sec": {
+              "description": "Total duration in seconds for single-stage modes.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "max_vus": {
+              "description": "Upper bound on concurrent virtual users.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "mode": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/LoadProfileMode"
+                }
+              ],
+              "description": "Scheduling model (`\"fixed_vu\"`, `\"constant_rps\"`, `\"ramping\"`, `\"spike\"`)."
+            },
+            "stages": {
+              "description": "Ordered stage schedule for ramping/spike profiles.",
+              "items": {
+                "$ref": "#/definitions/LoadStageSpec"
+              },
+              "type": "array"
+            },
+            "target_rps": {
+              "description": "Constant target RPS when `mode == LoadProfileMode::ConstantRps`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "max_vus",
+            "mode"
+          ],
+          "type": "object"
+        },
+        "LoadStageSpec": {
+          "description": "Single stage in a multi-stage load profile.",
+          "properties": {
+            "duration_sec": {
+              "description": "Stage duration in seconds.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "target_rps": {
+              "description": "Target RPS at stage end, when using rate-driven scheduling.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "target_vus": {
+              "description": "Target virtual user count at stage end, when using VU scheduling.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "duration_sec"
+          ],
+          "type": "object"
+        },
+        "MatchOperator": {
+          "description": "Comparison operator for header, query, path, body, and assertion matchers.",
+          "oneOf": [
+            {
+              "description": "Value equals the expected value.",
+              "enum": [
+                "equalTo"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Value does not equal the expected value.",
+              "enum": [
+                "notEqual"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "String or collection contains the expected substring/element.",
+              "enum": [
+                "contains"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "String or collection does not contain the expected substring/element.",
+              "enum": [
+                "notContains"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Value matches a linear-time regular expression.",
+              "enum": [
+                "matches"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Target path/field exists.",
+              "enum": [
+                "exists"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Target path/field is absent.",
+              "enum": [
+                "absent"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "ProtocolKind": {
+          "description": "Supported API wire protocol variants.",
+          "oneOf": [
+            {
+              "description": "Standard HTTP/REST endpoint.",
+              "enum": [
+                "http"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "GraphQL over HTTP endpoint.",
+              "enum": [
+                "graphql"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Server-Sent Events stream endpoint.",
+              "enum": [
+                "sse"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Full-duplex WebSocket endpoint.",
+              "enum": [
+                "websocket"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "gRPC unary or streaming RPC endpoint.",
+              "enum": [
+                "grpc"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "RewriteRuleMutationSpec": {
+          "description": "Strongly-typed rewrite / MapLocalMock rule mutation for Desktop capture proxy.",
+          "properties": {
+            "action_kind": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "host_pattern": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mock_project_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "path_pattern": {
+              "type": "string"
+            },
+            "status_code": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "target_url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action_kind",
+            "enabled",
+            "host_pattern",
+            "name",
+            "path_pattern"
+          ],
+          "type": "object"
+        },
+        "ScenarioSpec": {
+          "description": "Three-phase scenario shared by functional testing and high-QPS load generation.",
+          "properties": {
+            "description": {
+              "default": "",
+              "description": "Optional scenario description.",
+              "type": "string"
+            },
+            "id": {
+              "description": "Unique scenario identifier.",
+              "type": "string"
+            },
+            "main_steps": {
+              "default": [],
+              "description": "Core workflow steps executed once in functional mode or in a VU loop under load.",
+              "items": {
+                "$ref": "#/definitions/ScenarioStepSpec"
+              },
+              "type": "array"
+            },
+            "name": {
+              "description": "Human-readable scenario name.",
+              "type": "string"
+            },
+            "setup_steps": {
+              "default": [],
+              "description": "One-time preparation steps executed before `main_steps`.",
+              "items": {
+                "$ref": "#/definitions/ScenarioStepSpec"
+              },
+              "type": "array"
+            },
+            "teardown_steps": {
+              "default": [],
+              "description": "Cleanup steps executed after `main_steps`.",
+              "items": {
+                "$ref": "#/definitions/ScenarioStepSpec"
+              },
+              "type": "array"
+            },
+            "variables": {
+              "additionalProperties": true,
+              "default": {},
+              "description": "Scenario-scoped default variables.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "ScenarioStepKind": {
+          "description": "Kind of step inside a scenario phase or API pre/post pipeline.",
+          "oneOf": [
+            {
+              "description": "Invoke a registered API endpoint.",
+              "enum": [
+                "api_call"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Execute a registered data bank DB/Redis operation.",
+              "enum": [
+                "bank_op"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Assign a computed variable expression.",
+              "enum": [
+                "set_var"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Pause execution for a fixed duration.",
+              "enum": [
+                "delay"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "ScenarioStepSpec": {
+          "description": "Single step in a scenario phase or pre/post step pipeline.",
+          "properties": {
+            "api_key": {
+              "description": "Referenced API key when `kind == ScenarioStepKind::ApiCall`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "assertions": {
+              "default": [],
+              "description": "Assertions verified after this step completes.",
+              "items": {
+                "$ref": "#/definitions/AssertionSpec"
+              },
+              "type": "array"
+            },
+            "delay_ms": {
+              "description": "Optional delay duration when `kind == ScenarioStepKind::Delay`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "extract": {
+              "description": "Variable extractions executed after this step completes.",
+              "items": {
+                "$ref": "#/definitions/ExtractRuleSpec"
+              },
+              "type": "array"
+            },
+            "id": {
+              "description": "Unique step identifier within the scenario.",
+              "type": "string"
+            },
+            "kind": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ScenarioStepKind"
+                }
+              ],
+              "description": "Step execution kind."
+            },
+            "operation_key": {
+              "description": "Referenced bank operation key when `kind == ScenarioStepKind::BankOp`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "operation_set_slug": {
+              "description": "Optional bank variable set slug qualifying `operation_key` when `kind == ScenarioStepKind::BankOp`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "override_body": {
+              "description": "Optional body template overriding the target API default payload.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target_set_slug": {
+              "description": "Optional target variable set slug when `kind == ScenarioStepKind::SetVar`. When `None`, writes to scenario-local runtime scope inside a `Scenario` run (preventing cross-VU shared-state mutation), and defaults to `\"global\"` only in standalone single-request API debugger pre/post steps.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "description": "Expression or literal value assigned when `kind == ScenarioStepKind::SetVar`."
+            },
+            "var_name": {
+              "description": "Target variable name when `kind == ScenarioStepKind::SetVar`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "SlaOperator": {
+          "description": "Comparison operator for Service Level Agreement thresholds.",
+          "oneOf": [
+            {
+              "description": "Strictly less than threshold.",
+              "enum": [
+                "lt"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Less than or equal to threshold.",
+              "enum": [
+                "lte"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Strictly greater than threshold.",
+              "enum": [
+                "gt"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Greater than or equal to threshold.",
+              "enum": [
+                "gte"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Equal to threshold.",
+              "enum": [
+                "eq"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "SlaRuleSpec": {
+          "description": "SLA threshold rule evaluated during and after a load run.",
+          "properties": {
+            "abort_on_breach": {
+              "default": false,
+              "description": "Whether breaching this SLA aborts the active load run immediately.",
+              "type": "boolean"
+            },
+            "metric": {
+              "description": "Evaluated metric name (`\"p99_ms\"`, `\"error_rate\"`, `\"avg_rps\"`, etc.).",
+              "type": "string"
+            },
+            "operator": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SlaOperator"
+                }
+              ],
+              "description": "Comparison operator."
+            },
+            "threshold": {
+              "description": "Threshold value.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "metric",
+            "operator",
+            "threshold"
+          ],
+          "type": "object"
+        },
+        "VariableTargetScope": {
+          "description": "Target scope for variable upsert/delete operations (secret keys are always forbidden).",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Non-secret project environment variable slot.",
+              "properties": {
+                "project_env": {
+                  "properties": {
+                    "env_slug": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "env_slug"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "project_env"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Non-secret Data Bank variable set slot.",
+              "properties": {
+                "bank_set": {
+                  "properties": {
+                    "set_slug": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "set_slug"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "bank_set"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Non-secret Desktop personal environment slot.",
+              "properties": {
+                "personal_env": {
+                  "properties": {
+                    "env_slug": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "env_slug"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "personal_env"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "description": "Canonical tagged enum of ALL mutable operations exposed through `change_plan` / `change_apply`.\n\nNOTE: `DeleteProject` is permanently excluded by policy to prevent accidental total loss.",
+      "oneOf": [
+        {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "create_project"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "name",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "enum": [
+                "update_project"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "create_directory"
+              ],
+              "type": "string"
+            },
+            "parent_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "directory_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "enum": [
+                "update_directory"
+              ],
+              "type": "string"
+            },
+            "parent_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "directory_id",
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "directory_id": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "delete_directory"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "directory_id",
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "create_api"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            },
+            "spec": {
+              "$ref": "#/definitions/ApiMutationSpec"
+            }
+          },
+          "required": [
+            "op",
+            "project_ref",
+            "spec"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "api_id": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "update_api"
+              ],
+              "type": "string"
+            },
+            "patch": {
+              "$ref": "#/definitions/ApiMutationPatch"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_id",
+            "op",
+            "patch",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "api_id": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "delete_api"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_id",
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "api_id": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "create_example"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            },
+            "spec": {
+              "$ref": "#/definitions/ExampleMutationSpec"
+            }
+          },
+          "required": [
+            "api_id",
+            "op",
+            "project_ref",
+            "spec"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "example_id": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "update_example"
+              ],
+              "type": "string"
+            },
+            "patch": {
+              "$ref": "#/definitions/ExampleMutationPatch"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "example_id",
+            "op",
+            "patch",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "example_id": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "delete_example"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "example_id",
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "example_id": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "rollback_example_version"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            },
+            "version_no": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "example_id",
+            "op",
+            "project_ref",
+            "version_no"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "create_bank_operation"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            },
+            "spec": {
+              "$ref": "#/definitions/BankOpMutationSpec"
+            }
+          },
+          "required": [
+            "op",
+            "project_ref",
+            "spec"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "update_bank_operation"
+              ],
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "patch": {
+              "$ref": "#/definitions/BankOpMutationPatch"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "operation_id",
+            "patch",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "delete_bank_operation"
+              ],
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "operation_id",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "upsert_variable"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/definitions/VariableTargetScope"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "key",
+            "op",
+            "project_ref",
+            "scope",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "delete_variable"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/definitions/VariableTargetScope"
+            }
+          },
+          "required": [
+            "key",
+            "op",
+            "project_ref",
+            "scope"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content_or_url": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/definitions/AssetTextKind"
+            },
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "register_asset_text_or_url"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "content_or_url",
+            "kind",
+            "name",
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "format": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "import_spec"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            },
+            "target_directory": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "content",
+            "format",
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "api_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "log_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "log_to_example"
+              ],
+              "type": "string"
+            },
+            "project_ref": {
+              "type": "string"
+            },
+            "templatize": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "log_id",
+            "name",
+            "op",
+            "project_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "save_rewrite_rule"
+              ],
+              "type": "string"
+            },
+            "rule": {
+              "$ref": "#/definitions/RewriteRuleMutationSpec"
+            }
+          },
+          "required": [
+            "op",
+            "rule"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "delete_rewrite_rule"
+              ],
+              "type": "string"
+            },
+            "rule_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "rule_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "api_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "flow_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "capture_to_mock"
+              ],
+              "type": "string"
+            },
+            "templatize": {
+              "default": false,
+              "type": "boolean"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "flow_id",
+            "name",
+            "op",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "save_scenario"
+              ],
+              "type": "string"
+            },
+            "scenario": {
+              "$ref": "#/definitions/ScenarioSpec"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "scenario",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "save_load_plan"
+              ],
+              "type": "string"
+            },
+            "plan": {
+              "$ref": "#/definitions/LoadPlanSpec"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "plan",
+            "workspace_id"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "OperationSpec"
+    }
+  },
+  "title": "SimMock MCP Contracts"
+}
