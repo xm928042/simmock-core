@@ -9,7 +9,7 @@
  * 用法：
  *   node scripts/release.mjs --check [--tag vX.Y.Z]
  *   node scripts/release.mjs --generate-notes [--version X.Y.Z] [--tag vX.Y.Z] [--out release-notes.md]
- *   node scripts/release.mjs <patch|minor|major|X.Y.Z> [--dry-run] [--push] [--no-tag] [--no-commit]
+ *   node scripts/release.mjs <calver|patch|minor|major|X.Y.Z> [--dry-run] [--push] [--no-tag] [--no-commit]
  */
 
 import { execFileSync } from 'node:child_process'
@@ -26,7 +26,7 @@ export const WORKSPACE_CRATES = [
   'simmock-cli',
 ]
 
-const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/
 
 export function parseSemver(raw) {
   const clean = String(raw ?? '').trim().replace(/^v/, '')
@@ -35,7 +35,21 @@ export function parseSemver(raw) {
   return { raw: clean, major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), prerelease: m[4] ?? null }
 }
 
-export function bumpVersion(current, target) {
+export function nextCalverVersion(current, now = new Date()) {
+  const cur = parseSemver(current)
+  const year = now.getFullYear()
+  const month = now.getMonth() + 1
+  if (cur.major === year && cur.minor === month) {
+    return `${year}.${month}.${cur.patch + 1}`
+  }
+  if (cur.major < year || (cur.major === year && cur.minor < month)) {
+    return `${year}.${month}.1`
+  }
+  return `${cur.major}.${cur.minor}.${cur.patch + 1}`
+}
+
+export function bumpVersion(current, target, now = new Date()) {
+  if (target === 'calver' || target === 'next') return nextCalverVersion(current, now)
   const cur = parseSemver(current)
   if (target === 'patch') return `${cur.major}.${cur.minor}.${cur.patch + 1}`
   if (target === 'minor') return `${cur.major}.${cur.minor + 1}.0`
@@ -238,7 +252,7 @@ function main() {
   }
 
   if (!opts.target) {
-    console.error('请提供 --check、--generate-notes 或目标版本（patch | minor | major | X.Y.Z）')
+    console.error('请提供 --check、--generate-notes 或目标版本（calver | patch | minor | major | X.Y.Z）')
     process.exit(1)
   }
 
